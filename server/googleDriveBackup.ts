@@ -8,7 +8,7 @@ const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform
 const BACKUP_FILENAME = "sqlite-backup.db";
 const RETRY_UNAVAILABLE_MS = 60 * 1000;
 const BACKUP_INTERVAL_MS = 5 * 60 * 1000;
-const DAILY_ARCHIVE_LIMIT = 30;
+const DAILY_ARCHIVE_LIMIT = 31;
 
 const driveConfig = {
   clientId: process.env.GOOGLE_DRIVE_CLIENT_ID?.trim() || "",
