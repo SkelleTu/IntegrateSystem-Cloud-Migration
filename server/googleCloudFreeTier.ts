@@ -9,6 +9,7 @@ const FREE_TIER_LIMITS = {
   cloudLogging: { bytes: 50 * 1024 ** 3 },
   cloudBuild: { buildMinutes: 2_500 },
   artifactRegistry: { bytes: 0.5 * 1024 ** 3 },
+  secretManager: { activeVersions: 6 },
 };
 async function getAccessToken(): Promise<string> {
   const response = await fetch("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token", {
@@ -69,6 +70,40 @@ function metricResult(value: number | null, limit: number, unit: string) {
     remainingInProject: Math.max(0, limit - value),
     level: percent >= 100 ? "excedido" : percent >= 90 ? "critico" : percent >= 80 ? "alto" : percent >= 50 ? "atencao" : "normal",
   };
+}
+async function getSecretManagerUsage(token: string) {
+  let pageToken = "";
+  const secrets: Array<{ name: string }> = [];
+  do {
+    const url = new URL("https://secretmanager.googleapis.com/v1/projects/" + encodeURIComponent(PROJECT_ID) + "/secrets");
+    url.searchParams.set("pageSize", "1000");
+    if (pageToken) url.searchParams.set("pageToken", pageToken);
+    const response = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(12000) });
+    if (!response.ok) throw new Error("Secret Manager API recusou a consulta (HTTP " + response.status + "): " + (await response.text()).slice(0, 400));
+    const body = await response.json() as { secrets?: Array<{ name: string }>; nextPageToken?: string };
+    secrets.push(...(body.secrets || []));
+    pageToken = body.nextPageToken || "";
+  } while (pageToken);
+  let activeVersions = 0;
+  for (let i = 0; i < secrets.length; i += 5) {
+    const group = secrets.slice(i, i + 5);
+    const counts = await Promise.all(group.map(async (secret) => {
+      let tokenPage = "", count = 0;
+      do {
+        const url = new URL("https://secretmanager.googleapis.com/v1/" + secret.name + "/versions");
+        url.searchParams.set("pageSize", "1000");
+        if (tokenPage) url.searchParams.set("pageToken", tokenPage);
+        const response = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(12000) });
+        if (!response.ok) throw new Error("Não foi possível consultar versões do Secret Manager (HTTP " + response.status + ").");
+        const body = await response.json() as { versions?: Array<{ state?: string }>; nextPageToken?: string };
+        count += (body.versions || []).filter(version => version.state === "ENABLED").length;
+        tokenPage = body.nextPageToken || "";
+      } while (tokenPage);
+      return count;
+    }));
+    activeVersions += counts.reduce((sum, count) => sum + count, 0);
+  }
+  return { metric: metricResult(activeVersions, FREE_TIER_LIMITS.secretManager.activeVersions, "versões ativas"), secrets: secrets.length, activeVersions };
 }
 async function getCloudBuildUsage(token: string, monthStart: Date, now: Date) {
   let pageToken = "", totalSeconds = 0, includedBuilds = 0, excludedMachineTypes = 0, pages = 0;
@@ -150,7 +185,7 @@ export async function getCloudFreeTierUsage() {
   const token = await getAccessToken(), now = new Date();
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const startTime = monthStart.toISOString(), endTime = now.toISOString();
-  const [requests, cpu, memory, logging, artifactRegistry, buildResult, quotaResult] = await Promise.all([
+  const [requests, cpu, memory, logging, artifactRegistry, buildResult, quotaResult, secretResult] = await Promise.all([
     listMetric(token, "run.googleapis.com/request_count", "cloud_run_revision", startTime, endTime),
     listMetric(token, "run.googleapis.com/container/cpu/allocation_time", "cloud_run_revision", startTime, endTime),
     listMetric(token, "run.googleapis.com/container/memory/allocation_time", "cloud_run_revision", startTime, endTime),
@@ -158,6 +193,7 @@ export async function getCloudFreeTierUsage() {
     listMetric(token, "artifactregistry.googleapis.com/repository/size", "artifactregistry.googleapis.com/Repository", new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(), endTime, false).catch(() => []),
     getCloudBuildUsage(token, monthStart, now).then(value => ({ ok: true as const, value })).catch(error => ({ ok: false as const, error: String(error) })),
     getTechnicalQuotas(token, now).then(value => ({ ok: true as const, value })).catch(error => ({ ok: false as const, error: String(error) })),
+    getSecretManagerUsage(token).then(value => ({ ok: true as const, value })).catch(error => ({ ok: false as const, error: String(error) })),
   ]);
   const cloudRun = {
     requests: metricResult(sumDelta(requests), FREE_TIER_LIMITS.cloudRun.requests, "requests"),
@@ -183,12 +219,14 @@ export async function getCloudFreeTierUsage() {
       cloudLogging: { bytes: cloudLogging, gibibytesUsed: loggingBytes === null ? null : Number((loggingBytes / 1024 ** 3).toFixed(3)) },
       cloudBuild: buildResult.ok ? buildResult.value : { metric: metricResult(null, FREE_TIER_LIMITS.cloudBuild.buildMinutes, "minutos de build"), error: buildResult.error },
       artifactRegistry: { storageSnapshot: artifactSnapshot, gibibytesNow: artifactBytes === null ? null : Number((artifactBytes / 1024 ** 3).toFixed(3)), note: "Comparação instantânea com 0,5 GiB; faturamento real é calculado em GiB-hora e agregado pela conta de faturamento." },
+      secretManager: secretResult.ok ? secretResult.value : { metric: metricResult(null, FREE_TIER_LIMITS.secretManager.activeVersions, "versões ativas"), secrets: null, activeVersions: null, error: secretResult.error },
     },
     technicalQuotas: quotaResult.ok ? quotaResult.value : { status: "unavailable", items: [], description: "Cotas técnicas não puderam ser consultadas.", error: quotaResult.error },
     limitations: [
       "Cloud Run, Cloud Build e Artifact Registry têm franquias agregadas pela conta de faturamento. Esta leitura cobre somente este projeto; outros projetos vinculados à mesma conta não estão somados.",
       "A margem do Cloud Run e do Cloud Build é teórica para este projeto antes de considerar o consumo de outros projetos da conta de faturamento.",
       "Artifact Registry é mostrado como tamanho instantâneo; não representa a média mensal GiB-hora.",
+      "Secret Manager mostra versões ativas no momento; o faturamento é por versão ativa ao longo do mês.",
       "O painel não bloqueia serviços nem impede cobranças; os alertas de orçamento continuam sendo a proteção financeira complementar.",
     ],
   };
