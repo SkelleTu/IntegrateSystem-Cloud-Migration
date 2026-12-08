@@ -1,4 +1,4 @@
-// Final deployment marker: all monitoring layers are built from this branch head.
+// Consolidated deployment marker: free-tier, technical quota and billing integrations.
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpRight, CheckCircle2, Cloud, Gauge, ShieldCheck, Wallet, Wrench } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
