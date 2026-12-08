@@ -293,7 +293,7 @@ function AppContent() {
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 
   return (
-    <div className={`relative min-h-[100dvh] w-full bg-black ${isImmersivePage ? "overflow-hidden pb-0" : isAuthPage ? "overflow-x-hidden pb-0" : "overflow-x-hidden pb-8"}`}>
+    <div className={`relative min-h-[100dvh] w-full bg-transparent ${isImmersivePage ? "overflow-hidden pb-0" : isAuthPage ? "overflow-x-hidden pb-0" : "overflow-x-hidden pb-8"}`}>
       <BackgroundIcons />
       <div className="flex flex-col w-full bg-transparent relative z-10 min-h-screen">
         <main className={`flex-1 relative bg-transparent flex flex-col ${!isLandingPage && !isImmersivePage && !isAuthPage ? "mb-12 sm:mb-0" : ""}`}>
