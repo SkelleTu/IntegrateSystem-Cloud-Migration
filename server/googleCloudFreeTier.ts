@@ -75,7 +75,6 @@ async function getCloudBuildUsage(token: string, monthStart: Date, now: Date) {
   do {
     const url = new URL("https://cloudbuild.googleapis.com/v1/projects/" + encodeURIComponent(PROJECT_ID) + "/builds");
     url.searchParams.set("pageSize", "1000");
-    url.searchParams.set("orderBy", "createTime desc");
     if (pageToken) url.searchParams.set("pageToken", pageToken);
     const response = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(12000) });
     if (!response.ok) throw new Error("Cloud Build API recusou a consulta (HTTP " + response.status + "): " + (await response.text()).slice(0, 400));
@@ -94,8 +93,6 @@ async function getCloudBuildUsage(token: string, monthStart: Date, now: Date) {
     }
     pageToken = body.nextPageToken || "";
     pages += 1;
-    const oldest = builds.length ? Date.parse(builds[builds.length - 1].createTime || builds[builds.length - 1].startTime || "") : NaN;
-    if (Number.isFinite(oldest) && oldest < monthStart.getTime()) pageToken = "";
   } while (pageToken && pages < 20);
   return {
     metric: metricResult(totalSeconds / 60, FREE_TIER_LIMITS.cloudBuild.buildMinutes, "minutos de build"),
@@ -109,21 +106,46 @@ async function getTechnicalQuotas(token: string, now: Date) {
     listMetric(token, "serviceruntime.googleapis.com/quota/allocation/usage", "consumer_quota", start, end, false),
     listMetric(token, "serviceruntime.googleapis.com/quota/limit", "consumer_quota", start, end, false),
   ]);
-  const keyOf = (item: { metricLabels: Record<string,string>; resourceLabels: Record<string,string> }) =>
-    [item.resourceLabels.service || "", item.resourceLabels.location || "", item.metricLabels.quota_metric || "", item.metricLabels.limit_name || ""].join("|");
-  const limits = new Map(latestValues(limitSeries).map((item) => [keyOf(item), item.value]));
-  const items = latestValues(usageSeries).map((item) => {
-    const limit = limits.get(keyOf(item));
-    return {
-      service: item.resourceLabels.service || "API não identificada",
+  const baseKey = (item: { metricLabels: Record<string,string>; resourceLabels: Record<string,string> }) =>
+    [
+      item.resourceLabels.service || item.resourceLabels.service_name || "",
+      item.resourceLabels.location || "",
+      item.metricLabels.quota_metric || item.metricLabels.limit_name || "",
+    ].join("|");
+  const exactKey = (item: { metricLabels: Record<string,string>; resourceLabels: Record<string,string> }) =>
+    baseKey(item) + "|" + (item.metricLabels.limit_name || "");
+  const limitValues = latestValues(limitSeries);
+  const exactLimits = new Map(limitValues.map(item => [exactKey(item), item.value]));
+  const baseLimits = new Map<string, number>();
+  for (const item of limitValues) {
+    const key = baseKey(item);
+    baseLimits.set(key, Math.max(baseLimits.get(key) || 0, item.value));
+  }
+  const usageValues = latestValues(usageSeries);
+  const items = usageValues.map((item) => {
+    const limit = exactLimits.get(exactKey(item)) ?? baseLimits.get(baseKey(item));
+    return limit === undefined ? null : {
+      service: item.resourceLabels.service || item.resourceLabels.service_name || "API não identificada",
       location: item.resourceLabels.location || "global",
       quota: item.metricLabels.quota_metric || item.metricLabels.limit_name || "Cota técnica",
-      used: item.value, limit: limit ?? null,
-      percent: limit && limit > 0 ? Number((item.value / limit * 100).toFixed(1)) : null,
+      used: item.value, limit,
+      percent: limit > 0 ? Number((item.value / limit * 100).toFixed(1)) : null,
     };
-  }).sort((a, b) => (b.percent ?? -1) - (a.percent ?? -1)).slice(0, 12);
-  return { status: items.length ? "connected" : "no_data", items, description: "Cotas de API e limites de capacidade, independentes das franquias gratuitas." };
+  }).filter((item): item is NonNullable<typeof item> => Boolean(item))
+   .sort((a, b) => (b.percent ?? -1) - (a.percent ?? -1)).slice(0, 12);
+  return {
+    status: items.length ? "connected" : usageValues.length ? "partial" : "no_data",
+    items,
+    description: "Cotas de API e limites de capacidade, independentes das franquias gratuitas.",
+    diagnostics: {
+      usageSeries: usageValues.length,
+      limitSeries: limitValues.length,
+      usageSample: usageValues[0] ? { metric: usageValues[0].metricLabels, resource: usageValues[0].resourceLabels } : null,
+      limitSample: limitValues[0] ? { metric: limitValues[0].metricLabels, resource: limitValues[0].resourceLabels } : null,
+    },
+  };
 }
+
 export async function getCloudFreeTierUsage() {
   const token = await getAccessToken(), now = new Date();
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
@@ -133,7 +155,7 @@ export async function getCloudFreeTierUsage() {
     listMetric(token, "run.googleapis.com/container/cpu/allocation_time", "cloud_run_revision", startTime, endTime),
     listMetric(token, "run.googleapis.com/container/memory/allocation_time", "cloud_run_revision", startTime, endTime),
     listMetric(token, "logging.googleapis.com/billing/monthly_bytes_ingested", "global", startTime, endTime, false),
-    listMetric(token, "artifactregistry.googleapis.com/repository/size", "artifactregistry_repository", new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(), endTime, false).catch(() => []),
+    listMetric(token, "artifactregistry.googleapis.com/repository/size", "artifactregistry.googleapis.com/Repository", new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(), endTime, false).catch(() => []),
     getCloudBuildUsage(token, monthStart, now).then(value => ({ ok: true as const, value })).catch(error => ({ ok: false as const, error: String(error) })),
     getTechnicalQuotas(token, now).then(value => ({ ok: true as const, value })).catch(error => ({ ok: false as const, error: String(error) })),
   ]);
