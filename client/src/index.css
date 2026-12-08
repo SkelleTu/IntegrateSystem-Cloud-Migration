@@ -99,14 +99,15 @@
 
   .aura-background-grid {
     background-image:
-      linear-gradient(rgba(0,229,255,0.022) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(0,229,255,0.022) 1px, transparent 1px);
+      linear-gradient(rgba(0,229,255,0.065) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,229,255,0.065) 1px, transparent 1px);
     background-size: 44px 44px;
     mask-image: radial-gradient(ellipse at center, black 0%, rgba(0,0,0,.8) 55%, transparent 100%);
   }
 
   .aura-floating-icon {
     display: block;
+    opacity: .13 !important;
     color: rgba(0,229,255,0.95);
     filter: drop-shadow(0 0 8px rgba(0,229,255,0.20));
     animation: aura-float 22s ease-in-out infinite;
@@ -303,7 +304,7 @@
   }
 
   .aura-module-theme > *:first-child {
-    background-color: #0a0a0a !important;
+    background-color: transparent !important;
     color: #f4f4f5 !important;
   }
 
