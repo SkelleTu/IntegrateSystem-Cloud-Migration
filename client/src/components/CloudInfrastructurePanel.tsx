@@ -8,18 +8,19 @@ const billing = "0154B3-CC3C5E-DE9A6C";
 
 const services = [
   { name: "Cloud Run", detail: "Serviço da Aura System em execução · cobrança por solicitação", state: "Ativo", ok: true, url: `https://console.cloud.google.com/run?project=${project}` },
+  { name: "Artifact Registry", detail: "Repositório de imagens do Cloud Run; tamanho instantâneo monitorado separadamente", state: "Monitorado", ok: true, url: `https://console.cloud.google.com/artifacts?project=${project}` },
   { name: "Cloud Storage", detail: "Bucket de exportação ainda não criado; franquia regional não aplicável sem bucket elegível", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/storage/browser?project=${project}` },
   { name: "Cloud SQL", detail: "Nenhuma instância criada; sem consumo de instância neste projeto", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/sql/instances?project=${project}` },
   { name: "Cloud Scheduler", detail: "Nenhuma rotina de transferência criada", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/cloudscheduler?project=${project}` },
   { name: "Secret Manager", detail: "Segredo de ambiente da aplicação ativo", state: "Configurado", ok: true, url: `https://console.cloud.google.com/security/secret-manager?project=${project}` },
-  { name: "Cloud Build", detail: "API habilitada; minutos de build ainda não conectados à medição", state: "Medição pendente", ok: false, url: `https://console.cloud.google.com/cloud-build/builds?project=${project}` },
+  { name: "Cloud Build", detail: "Minutos de builds do pool padrão monitorados pela API; outros projetos da conta não estão somados", state: "Monitorado", ok: true, url: `https://console.cloud.google.com/cloud-build/builds?project=${project}` },
 ];
 
 type Metric = { available: boolean; used: number | null; limit: number; unit: string; percent: number | null; remainingInProject: number | null; level: string };
 type Usage = {
   ok: boolean; status: string; projectId: string; scope: string; accountWideCoverage: boolean; monthStart: string; measuredAt: string;
-  freeTier: { cloudRun: { requests: Metric; cpu: Metric; memory: Metric; billingMode: string; service: string }; cloudLogging: { bytes: Metric; gibibytesUsed: number | null } };
-  technicalQuotas: { status: string; description: string }; limitations: string[];
+  freeTier: { cloudRun: { requests: Metric; cpu: Metric; memory: Metric; billingMode: string; service: string }; cloudLogging: { bytes: Metric; gibibytesUsed: number | null }; cloudBuild: { metric: Metric; includedBuilds: number; excludedMachineTypes: number; scope: string; note: string } | { metric: Metric; error: string }; artifactRegistry: { storageSnapshot: Metric; gibibytesNow: number | null; note: string } };
+  technicalQuotas: { status: string; items: Array<{ service: string; location: string; quota: string; used: number; limit: number | null; percent: number | null }>; description: string; error?: string }; limitations: string[];
 };
 
 async function fetchUsage(): Promise<Usage> {
@@ -92,15 +93,17 @@ export function CloudInfrastructurePanel() {
                 <span>Projeto: {data.projectId} · início do mês: {new Date(data.monthStart).toLocaleDateString("pt-BR")}</span>
                 <span className={data.status === "connected" ? "text-emerald-300" : "text-amber-200"}>{data.status === "connected" ? "Métricas conectadas" : "Conexão parcial"}</span>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                 <UsageMetric title="Cloud Run · solicitações" metric={data.freeTier.cloudRun.requests} unitLabel="solicitações/mês" />
                 <UsageMetric title="Cloud Run · CPU" metric={data.freeTier.cloudRun.cpu} unitLabel="vCPU-s/mês" />
                 <UsageMetric title="Cloud Run · memória" metric={data.freeTier.cloudRun.memory} unitLabel="GiB-s/mês" />
                 <UsageMetric title="Cloud Logging · ingestão" metric={data.freeTier.cloudLogging.bytes} unitLabel="50 GiB/mês" />
+                <UsageMetric title="Cloud Build · minutos" metric={data.freeTier.cloudBuild.metric} unitLabel="2.500 min/mês" />
+                <UsageMetric title="Artifact Registry · tamanho atual" metric={data.freeTier.artifactRegistry.storageSnapshot} unitLabel="0,5 GiB de referência" />
               </div>
               <div className="rounded-lg border border-amber-300/15 bg-amber-300/5 p-3 text-[10px] leading-relaxed text-amber-100/90">
                 <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
-                Cobertura parcial por projeto: a franquia do Cloud Run é agregada pela conta de faturamento. O painel mede este projeto e não soma automaticamente outros projetos vinculados à mesma conta; a margem indicada não é o saldo global garantido. A métrica mensal do Cloud Logging também tem atraso de publicação.
+                Cobertura parcial por projeto: Cloud Run, Cloud Build e Artifact Registry são agregados pela conta de faturamento. O painel mede este projeto, não soma outros projetos e não representa o saldo global garantido. Artifact Registry é uma leitura instantânea de tamanho; Cloud Logging pode atrasar.
               </div>
               <p className="text-[10px] text-zinc-600">Última leitura: {new Date(data.measuredAt).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })} · atualização da tela: {dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleTimeString("pt-BR") : "—"}</p>
             </>
@@ -116,8 +119,8 @@ export function CloudInfrastructurePanel() {
             <CardDescription className="text-xs text-zinc-500">Limites de APIs, concorrência e capacidade por serviço. Não são franquias gratuitas nem valores de faturamento.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
-            <p className="text-xs text-amber-200">Consulta detalhada de cotas ainda não conectada à série de métricas da aplicação.</p>
-            <p className="text-[10px] text-zinc-500">Nenhum percentual de cota técnica é misturado aos indicadores de franquia.</p>
+            {data.technicalQuotas.status === "connected" ? <div className="space-y-2">{data.technicalQuotas.items.map((item, index) => <div key={item.service + item.quota + index} className="flex items-center justify-between gap-3 border-b border-white/5 pb-2 last:border-0"><div className="min-w-0"><p className="truncate text-[10px] font-bold text-zinc-200">{item.service}</p><p className="truncate text-[9px] text-zinc-500">{item.quota} · {item.location}</p></div><p className="shrink-0 text-[10px] tabular-nums text-violet-100">{item.percent === null || item.limit === null ? String(item.used) : item.percent + "% · " + item.used + "/" + item.limit}</p></div>)}</div> : <p className="text-xs text-amber-200">Métricas de cota técnica ainda não retornaram séries para este projeto. O painel mantém essa área separada e não inventa percentuais.</p>}
+            <p className="text-[10px] text-zinc-500">{data.technicalQuotas.description}</p>
             <ExternalLink href={`https://console.cloud.google.com/iam-admin/quotas?project=${project}`} />
           </CardContent>
         </Card>
