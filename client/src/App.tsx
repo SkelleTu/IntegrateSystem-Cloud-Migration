@@ -172,7 +172,6 @@ function Router() {
   const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
   const isRendaVariavelPage = location === "/renda-variavel";
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
-  const canSeeCloudUsage = !!user && (user.role === "owner" || String(user.username || "").trim().toLowerCase() === "skelletu");
 
   return (
     <div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
@@ -286,6 +285,7 @@ function LandingNavigation() {
 function AppContent() {
   const { data: user } = useUser();
   const [location] = useLocation();
+  const canSeeCloudUsage = !!user && (user.role === "owner" || String(user.username || "").trim().toLowerCase() === "skelletu");
   const isLandingPage = ["/", "/quem-somos", "/solucoes", "/casos-de-sucesso", "/blog", "/contato", "/privacy", "/terms"].includes(location);
   const isAuthPage = ["/login", "/register", "/setup"].includes(location);
   const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
