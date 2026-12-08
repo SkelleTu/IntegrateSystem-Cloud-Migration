@@ -1,4 +1,4 @@
-// Serialized production deployment marker: all cloud telemetry integrations included.
+// Final serialized build: Secret Manager, Artifact Registry, Cloud Build, Cloud Run, Logging and technical quotas.
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, ArrowUpRight, CheckCircle2, Cloud, Gauge, ShieldCheck, Wallet, Wrench } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
