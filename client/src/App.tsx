@@ -36,6 +36,7 @@ import { BackgroundIcons } from "@/components/BackgroundIcons";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
 import { Menu } from "lucide-react";
+import { CloudUsageNotice } from "@/components/CloudUsageNotice";
 const auraLogo = "/aura-system-logo.webp?v=1";
 
 const AboutUs = lazy(() => import("@/pages/AboutUs"));
@@ -303,6 +304,7 @@ function AppContent() {
       <Toaster />
       <MasterAuthorizationDialog />
       {user && <StatusBar />}
+      {user && <CloudUsageNotice />}
       <div className="fixed bottom-6 right-6 z-[9999] pointer-events-none opacity-20 hover:opacity-40 transition-opacity duration-500 hidden sm:block">
         <img src={auraLogo} alt="Aura Logo Overlay" className="w-12 h-auto grayscale brightness-200" />
       </div>
