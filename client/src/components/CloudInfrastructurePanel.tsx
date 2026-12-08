@@ -12,14 +12,14 @@ const services = [
   { name: "Cloud Storage", detail: "Bucket de exportação ainda não criado; franquia regional não aplicável sem bucket elegível", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/storage/browser?project=${project}` },
   { name: "Cloud SQL", detail: "Nenhuma instância criada; sem consumo de instância neste projeto", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/sql/instances?project=${project}` },
   { name: "Cloud Scheduler", detail: "Nenhuma rotina de transferência criada", state: "Não provisionado", ok: false, url: `https://console.cloud.google.com/cloudscheduler?project=${project}` },
-  { name: "Secret Manager", detail: "Segredo de ambiente da aplicação ativo", state: "Configurado", ok: true, url: `https://console.cloud.google.com/security/secret-manager?project=${project}` },
+  { name: "Secret Manager", detail: "Versões ativas e franquia gratuita monitoradas pela API", state: "Monitorado", ok: true, url: `https://console.cloud.google.com/security/secret-manager?project=${project}` },
   { name: "Cloud Build", detail: "Minutos de builds do pool padrão monitorados pela API; outros projetos da conta não estão somados", state: "Monitorado", ok: true, url: `https://console.cloud.google.com/cloud-build/builds?project=${project}` },
 ];
 
 type Metric = { available: boolean; used: number | null; limit: number; unit: string; percent: number | null; remainingInProject: number | null; level: string };
 type Usage = {
   ok: boolean; status: string; projectId: string; scope: string; accountWideCoverage: boolean; monthStart: string; measuredAt: string;
-  freeTier: { cloudRun: { requests: Metric; cpu: Metric; memory: Metric; billingMode: string; service: string }; cloudLogging: { bytes: Metric; gibibytesUsed: number | null }; cloudBuild: { metric: Metric; includedBuilds: number; excludedMachineTypes: number; scope: string; note: string } | { metric: Metric; error: string }; artifactRegistry: { storageSnapshot: Metric; gibibytesNow: number | null; note: string } };
+  freeTier: { cloudRun: { requests: Metric; cpu: Metric; memory: Metric; billingMode: string; service: string }; cloudLogging: { bytes: Metric; gibibytesUsed: number | null }; cloudBuild: { metric: Metric; includedBuilds: number; excludedMachineTypes: number; scope: string; note: string } | { metric: Metric; error: string }; artifactRegistry: { storageSnapshot: Metric; gibibytesNow: number | null; note: string }; secretManager: { metric: Metric; secrets: number | null; activeVersions: number | null; error?: string } };
   technicalQuotas: { status: string; items: Array<{ service: string; location: string; quota: string; used: number; limit: number | null; percent: number | null }>; description: string; error?: string }; limitations: string[];
 };
 
@@ -100,10 +100,11 @@ export function CloudInfrastructurePanel() {
                 <UsageMetric title="Cloud Logging · ingestão" metric={data.freeTier.cloudLogging.bytes} unitLabel="50 GiB/mês" />
                 <UsageMetric title="Cloud Build · minutos" metric={data.freeTier.cloudBuild.metric} unitLabel="2.500 min/mês" />
                 <UsageMetric title="Artifact Registry · tamanho atual" metric={data.freeTier.artifactRegistry.storageSnapshot} unitLabel="0,5 GiB de referência" />
+                <UsageMetric title="Secret Manager · versões ativas" metric={data.freeTier.secretManager.metric} unitLabel="6 versões ativas" />
               </div>
               <div className="rounded-lg border border-amber-300/15 bg-amber-300/5 p-3 text-[10px] leading-relaxed text-amber-100/90">
                 <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
-                Cobertura parcial por projeto: Cloud Run, Cloud Build e Artifact Registry são agregados pela conta de faturamento. O painel mede este projeto, não soma outros projetos e não representa o saldo global garantido. Artifact Registry é uma leitura instantânea de tamanho; Cloud Logging pode atrasar.
+                Cobertura parcial por projeto: Cloud Run, Cloud Build, Artifact Registry e Secret Manager são agregados pela conta de faturamento. O painel mede este projeto, não soma outros projetos e não representa o saldo global garantido. Artifact Registry é uma leitura instantânea de tamanho; Secret Manager mostra versões ativas no momento; Cloud Logging pode atrasar.
               </div>
               <p className="text-[10px] text-zinc-600">Última leitura: {new Date(data.measuredAt).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })} · atualização da tela: {dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleTimeString("pt-BR") : "—"}</p>
             </>
