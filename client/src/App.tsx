@@ -172,6 +172,7 @@ function Router() {
   const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
   const isRendaVariavelPage = location === "/renda-variavel";
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
+  const canSeeCloudUsage = !!user && (user.role === "owner" || String(user.username || "").trim().toLowerCase() === "skelletu");
 
   return (
     <div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
@@ -304,7 +305,7 @@ function AppContent() {
       <Toaster />
       <MasterAuthorizationDialog />
       {user && <StatusBar />}
-      {user && <CloudUsageNotice />}
+      {canSeeCloudUsage && <CloudUsageNotice />}
       <div className="fixed bottom-6 right-6 z-[9999] pointer-events-none opacity-20 hover:opacity-40 transition-opacity duration-500 hidden sm:block">
         <img src={auraLogo} alt="Aura Logo Overlay" className="w-12 h-auto grayscale brightness-200" />
       </div>
