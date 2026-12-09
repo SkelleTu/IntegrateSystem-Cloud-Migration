@@ -81,8 +81,8 @@ function getSnapshotPlan(): ReplicaTable[] {
   return plan;
 }
 
-function persistOutbox(rowCount: number, tableCount: number) {
-  const payload = JSON.stringify({ version: 1, rowCount, tableCount, generatedAt: Date.now() });
+function persistOutbox(rowCount: number, tableCount: number, syncId: string) {
+  const payload = JSON.stringify({ version: 1, rowCount, tableCount, syncId, generatedAt: Date.now() });
   const statement = localSqlite.prepare(`INSERT INTO aura_replica_outbox (id,payload,updated_at,supabase_synced_at,neon_synced_at)
     VALUES (1,?,?,NULL,NULL)
     ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at,supabase_synced_at=NULL,neon_synced_at=NULL`);
@@ -240,7 +240,7 @@ export async function runReplicaSync() {
     const plan = getSnapshotPlan();
     const rowCount = plan.reduce((sum, table) => sum + table.rowCount, 0);
     const syncId = randomUUID();
-    persistOutbox(rowCount, plan.length);
+    persistOutbox(rowCount, plan.length, syncId);
     lastSnapshotAt = Date.now();
 
     let supabaseError: string | null = null;
@@ -350,8 +350,14 @@ export function getReplicaSyncStatus() {
     "SELECT updated_at,supabase_synced_at,neon_synced_at FROM aura_replica_outbox WHERE id=1"
   );
   const row = result[0]?.values?.[0] || [];
+  let snapshotMetadata: any = null;
+  try { snapshotMetadata = row[0] ? JSON.parse(String(row[0])) : null; } catch { snapshotMetadata = null; }
   return {
     intervalMs,
+    snapshotRowCount: Number.isFinite(Number(snapshotMetadata?.rowCount)) ? Number(snapshotMetadata.rowCount) : null,
+    snapshotTableCount: Number.isFinite(Number(snapshotMetadata?.tableCount)) ? Number(snapshotMetadata.tableCount) : null,
+    snapshotSyncId: typeof snapshotMetadata?.syncId === "string" ? snapshotMetadata.syncId : null,
+    snapshotGeneratedAt: Number.isFinite(Number(snapshotMetadata?.generatedAt)) ? Number(snapshotMetadata.generatedAt) : null,
     supabaseConfigured,
     neonConfigured: Boolean(neonPool),
     queuedSnapshotAt: row[0] ? Number(row[0]) : null,
