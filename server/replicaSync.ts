@@ -306,11 +306,33 @@ export async function runReplicaSync() {
   }
 }
 
+let initialSyncRetryTimer: ReturnType<typeof setInterval> | null = null;
+
 export function startReplicaSyncScheduler() {
-  // Give the canonical Google Drive checkpoint time to finish after startup.
-  const initialTimer = setTimeout(() => { void runReplicaSync(); }, 15000);
-  initialTimer.unref?.();
-  const timer = setInterval(() => { void runReplicaSync(); }, intervalMs);
+  // The first attempt may collide with the canonical Google Drive checkpoint,
+  // which has priority and holds the shared maintenance lock. Retry every 15s
+  // until a snapshot is actually queued; do not leave Supabase pending for the
+  // full 10-minute steady-state interval after a harmless startup lock collision.
+  if (initialSyncRetryTimer) clearInterval(initialSyncRetryTimer);
+  if (lastSnapshotAt === null) {
+    initialSyncRetryTimer = setInterval(() => {
+      if (lastSnapshotAt !== null) {
+        if (initialSyncRetryTimer) clearInterval(initialSyncRetryTimer);
+        initialSyncRetryTimer = null;
+        return;
+      }
+      void runReplicaSync().catch((error: any) => {
+        console.warn("[REPLICA] Initial sync retry failed:", error?.message || String(error));
+      });
+    }, 15000);
+    initialSyncRetryTimer.unref?.();
+  }
+
+  const timer = setInterval(() => {
+    void runReplicaSync().catch((error: any) => {
+      console.warn("[REPLICA] Scheduled sync failed:", error?.message || String(error));
+    });
+  }, intervalMs);
   timer.unref?.();
 }
 
