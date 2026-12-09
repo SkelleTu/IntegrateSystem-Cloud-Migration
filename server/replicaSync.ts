@@ -369,7 +369,7 @@ export function getReplicaSyncStatus() {
     lastSupabaseError,
     lastNeonError,
     maintenanceLockOwner: getMaintenanceLockOwner(),
-    pendingSupabase: Boolean(supabaseConfigured && !row[1]),
-    pendingNeon: Boolean(neonPool && !row[2]),
+    pendingSupabase: Boolean(supabaseConfigured && !row[2]),
+    pendingNeon: Boolean(neonPool && !row[3]),
   };
 }
