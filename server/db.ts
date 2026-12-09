@@ -144,6 +144,9 @@ export function releaseMaintenanceLock(owner: string): void {
 export function isMaintenanceLocked(): boolean {
   return maintenanceLock !== null;
 }
+export function getMaintenanceLockOwner(): string | null {
+  return maintenanceLock;
+}
 // Production state is held in memory and checkpointed to Google Drive by the backup
 // scheduler. The Render filesystem is deliberately never used as database storage.
 export function persistLocalSqlite() {
