@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { localSqlite, persistLocalSqlite, tryAcquireMaintenanceLock, releaseMaintenanceLock } from "./db.js";
 import { neonPool } from "./neon-db.js";
 
-const supabaseProject = process.env.SUPABASE_PROJECT_REF?.trim() || "iporgioruideqodqzxjo";
+const supabaseProject = process.env.SUPABASE_PROJECT_REF?.trim() || "";
 const supabaseKey =
   process.env.SUPABASE_SECRET_KEY?.trim() ||
   process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
   "";
-const supabaseUrl = (process.env.SUPABASE_URL?.trim() || "https://" + supabaseProject + ".supabase.co").replace(/\/$/, "");
+const supabaseUrl = (process.env.SUPABASE_URL?.trim() || (supabaseProject ? "https://" + supabaseProject + ".supabase.co" : "")).replace(/\/$/, "");
+const supabaseConfigured = Boolean(supabaseProject && supabaseUrl && supabaseKey);
 const intervalMs = Math.max(15000, Number(process.env.AURA_REPLICA_SYNC_INTERVAL_MS || 600000));
 const BATCH_SIZE = 50;
 let running = false;
@@ -132,7 +133,7 @@ async function forEachSnapshotBatch(
 }
 
 async function publishSupabaseBatch(batch: ReplicaRow[], syncId: string) {
-  if (!supabaseKey) throw new Error("SUPABASE_SECRET_KEY (ou SUPABASE_SERVICE_ROLE_KEY) não configurada no servidor.");
+  if (!supabaseConfigured) throw new Error("SUPABASE_PROJECT_REF, SUPABASE_URL e SUPABASE_SECRET_KEY (ou SUPABASE_SERVICE_ROLE_KEY) devem estar configuradas no servidor.");
   const endpoint = supabaseUrl + "/rest/v1/rpc/aura_system_upsert_replica";
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -247,13 +248,13 @@ export async function runReplicaSync() {
       neonError = "Neon não configurado.";
     }
 
-    if (!supabaseKey) supabaseError = "Credencial privilegiada do Supabase ausente; sincronização desabilitada.";
+    if (!supabaseConfigured) supabaseError = "Projeto, URL ou credencial privilegiada do Supabase ausente; sincronização desabilitada.";
 
     // Read and publish one bounded SQLite batch at a time. The previous
     // implementation materialized every table and row in a single JS array,
     // which could exceed the 512 MiB Render instance memory limit.
     await forEachSnapshotBatch(plan, async (batch) => {
-      if (!supabaseError && supabaseKey) {
+      if (!supabaseError && supabaseConfigured) {
         try {
           await publishSupabaseBatch(batch, syncId);
         } catch (error: any) {
@@ -269,7 +270,7 @@ export async function runReplicaSync() {
       }
     });
 
-    if (!supabaseError && supabaseKey) {
+    if (!supabaseError && supabaseConfigured) {
       try {
         await finalizeSupabase(syncId);
         markSynced("supabase");
@@ -320,7 +321,7 @@ export function getReplicaSyncStatus() {
   const row = result[0]?.values?.[0] || [];
   return {
     intervalMs,
-    supabaseConfigured: Boolean(supabaseKey),
+    supabaseConfigured,
     neonConfigured: Boolean(neonPool),
     queuedSnapshotAt: row[0] ? Number(row[0]) : null,
     supabaseSyncedAt: row[1] ? Number(row[1]) : null,
@@ -330,7 +331,7 @@ export function getReplicaSyncStatus() {
     lastNeonSuccessAt,
     lastSupabaseError,
     lastNeonError,
-    pendingSupabase: Boolean(supabaseKey && !row[1]),
+    pendingSupabase: Boolean(supabaseConfigured && !row[1]),
     pendingNeon: Boolean(neonPool && !row[2]),
   };
 }
