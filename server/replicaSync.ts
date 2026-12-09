@@ -226,8 +226,16 @@ async function finalizeNeon(syncId: string) {
 }
 
 export async function runReplicaSync() {
-  if (running || !tryAcquireMaintenanceLock("replica-sync")) return;
+  if (running) {
+    console.warn("[REPLICA] Sync ignorada: já existe uma execução em andamento.");
+    return;
+  }
+  if (!tryAcquireMaintenanceLock("replica-sync")) {
+    console.warn("[REPLICA] Sync aguardando: bloqueio de manutenção ativo.");
+    return;
+  }
   running = true;
+  console.log("[REPLICA] Iniciando snapshot SQLite:", { supabaseConfigured, neonConfigured: Boolean(neonPool) });
   try {
     const plan = getSnapshotPlan();
     const rowCount = plan.reduce((sum, table) => sum + table.rowCount, 0);
@@ -309,6 +317,7 @@ export async function runReplicaSync() {
 let initialSyncRetryTimer: ReturnType<typeof setInterval> | null = null;
 
 export function startReplicaSyncScheduler() {
+  console.log("[REPLICA] Scheduler iniciado:", { supabaseConfigured, intervalMs });
   // The first attempt may collide with the canonical Google Drive checkpoint,
   // which has priority and holds the shared maintenance lock. Retry every 15s
   // until a snapshot is actually queued; do not leave Supabase pending for the
