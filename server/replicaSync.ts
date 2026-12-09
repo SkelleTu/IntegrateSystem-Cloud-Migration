@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { localSqlite, persistLocalSqlite, tryAcquireMaintenanceLock, releaseMaintenanceLock } from "./db.js";
+import { localSqlite, persistLocalSqlite, tryAcquireMaintenanceLock, releaseMaintenanceLock, getMaintenanceLockOwner } from "./db.js";
 import { neonPool } from "./neon-db.js";
 
 const supabaseProject = process.env.SUPABASE_PROJECT_REF?.trim() || "";
@@ -231,7 +231,7 @@ export async function runReplicaSync() {
     return;
   }
   if (!tryAcquireMaintenanceLock("replica-sync")) {
-    console.warn("[REPLICA] Sync aguardando: bloqueio de manutenção ativo.");
+    console.warn("[REPLICA] Sync aguardando bloqueio:", getMaintenanceLockOwner() || "desconhecido");
     return;
   }
   running = true;
@@ -320,12 +320,12 @@ export function startReplicaSyncScheduler() {
   console.log("[REPLICA] Scheduler iniciado:", { supabaseConfigured, intervalMs });
   // The first attempt may collide with the canonical Google Drive checkpoint,
   // which has priority and holds the shared maintenance lock. Retry every 15s
-  // until a snapshot is actually queued; do not leave Supabase pending for the
-  // full 10-minute steady-state interval after a harmless startup lock collision.
+  // until Supabase confirms a complete snapshot. A queued snapshot alone is not
+  // success: transient RPC/network failures must not wait for the 10-minute interval.
   if (initialSyncRetryTimer) clearInterval(initialSyncRetryTimer);
-  if (lastSnapshotAt === null) {
+  if (supabaseConfigured && lastSupabaseSuccessAt === null) {
     initialSyncRetryTimer = setInterval(() => {
-      if (lastSnapshotAt !== null) {
+      if (lastSupabaseSuccessAt !== null || !supabaseConfigured) {
         if (initialSyncRetryTimer) clearInterval(initialSyncRetryTimer);
         initialSyncRetryTimer = null;
         return;
@@ -362,6 +362,7 @@ export function getReplicaSyncStatus() {
     lastNeonSuccessAt,
     lastSupabaseError,
     lastNeonError,
+    maintenanceLockOwner: getMaintenanceLockOwner(),
     pendingSupabase: Boolean(supabaseConfigured && !row[1]),
     pendingNeon: Boolean(neonPool && !row[2]),
   };
