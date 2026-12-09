@@ -347,7 +347,7 @@ export function startReplicaSyncScheduler() {
 
 export function getReplicaSyncStatus() {
   const result = localSqlite.exec(
-    "SELECT updated_at,supabase_synced_at,neon_synced_at FROM aura_replica_outbox WHERE id=1"
+    "SELECT payload,updated_at,supabase_synced_at,neon_synced_at FROM aura_replica_outbox WHERE id=1"
   );
   const row = result[0]?.values?.[0] || [];
   let snapshotMetadata: any = null;
@@ -360,9 +360,9 @@ export function getReplicaSyncStatus() {
     snapshotGeneratedAt: Number.isFinite(Number(snapshotMetadata?.generatedAt)) ? Number(snapshotMetadata.generatedAt) : null,
     supabaseConfigured,
     neonConfigured: Boolean(neonPool),
-    queuedSnapshotAt: row[0] ? Number(row[0]) : null,
-    supabaseSyncedAt: row[1] ? Number(row[1]) : null,
-    neonSyncedAt: row[2] ? Number(row[2]) : null,
+    queuedSnapshotAt: row[1] ? Number(row[1]) : null,
+    supabaseSyncedAt: row[2] ? Number(row[2]) : null,
+    neonSyncedAt: row[3] ? Number(row[3]) : null,
     lastSnapshotAt,
     lastSupabaseSuccessAt,
     lastNeonSuccessAt,
