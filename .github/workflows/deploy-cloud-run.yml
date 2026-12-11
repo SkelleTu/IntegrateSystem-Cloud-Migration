@@ -1,0 +1,197 @@
+name: Deploy to Cloud Run (production)
+
+# Deploy automático: cada push na main ou na migration/google-cloud-run
+# constrói a imagem, envia para o GCR e publica no serviço Cloud Run
+# integratesystem-cloud-migration (projeto river-clover-517021-b7,
+# região southamerica-east1). Branches de feature (feat/*, fix/*) NÃO
+# fazem deploy: só passam pelo build de verificação quando abrem PR.
+#
+# Pré-requisitos (ver docs/deploy-cloud-run.md):
+#   - Secrets do repositório: GCP_WORKLOAD_IDENTITY_PROVIDER e
+#     GCP_SERVICE_ACCOUNT (Workload Identity Federation — sem chave JSON).
+#   - O serviço já existe no Cloud Run com o secret /etc/secrets/render.env
+#     montado; este workflow NÃO altera env vars nem secrets — o deploy
+#     preserva a configuração existente do serviço.
+
+on:
+  push:
+    branches:
+      - main
+      - migration/google-cloud-run
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package.json"
+      - "package-lock.json"
+      - "client/**"
+      - "server/**"
+      - "shared/**"
+      - "script/**"
+      - "vite.config.*"
+      - "tsconfig.json"
+      - ".github/workflows/deploy-cloud-run.yml"
+  pull_request:
+    branches:
+      - main
+      - migration/google-cloud-run
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package.json"
+      - "package-lock.json"
+      - "client/**"
+      - "server/**"
+      - "shared/**"
+      - "script/**"
+      - "vite.config.*"
+      - "tsconfig.json"
+      - ".github/workflows/deploy-cloud-run.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-cloud-run-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT_ID: river-clover-517021-b7
+  GCP_PROJECT_NUMBER: "2209374970"
+  GCP_REGION: southamerica-east1
+  CLOUD_RUN_SERVICE: integratesystem-cloud-migration
+  IMAGE: gcr.io/river-clover-517021-b7/integratesystem-cloud-migration
+
+jobs:
+  build-check:
+    name: Build check (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: ${{ env.IMAGE }}:pr-check
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Build, push and deploy
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Configure Docker for GCR
+        run: gcloud auth configure-docker gcr.io --quiet
+
+      - name: Record current production revision (rollback target)
+        id: current
+        run: |
+          echo "revision=$(gcloud run services describe "${CLOUD_RUN_SERVICE}" --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --format='value(status.latestReadyRevisionName)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image to GCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy new revision with 0% traffic
+        id: deploy
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="r-${SHORT_SHA}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          gcloud run deploy "${CLOUD_RUN_SERVICE}" \
+            --image "${IMAGE}:${GITHUB_SHA}" \
+            --project "${GCP_PROJECT_ID}" \
+            --region "${GCP_REGION}" \
+            --platform managed \
+            --no-traffic \
+            --tag "${TAG}" \
+            --quiet
+          echo "revision=$(gcloud run services describe "${CLOUD_RUN_SERVICE}" --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --format='value(status.latestCreatedRevisionName)')" >> "$GITHUB_OUTPUT"
+
+      - name: Health-check the new revision (tagged URL)
+        run: |
+          TAG_URL="https://${{ steps.deploy.outputs.tag }}---${CLOUD_RUN_SERVICE}-${GCP_PROJECT_NUMBER}.${GCP_REGION}.run.app"
+          echo "Checking ${TAG_URL}"
+          ok=0
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /tmp/tagged.html -w "%{http_code}" --max-time 30 "$TAG_URL")
+            if [ "$code" = "200" ] && grep -q "Aura System" /tmp/tagged.html; then ok=1; break; fi
+            echo "attempt $i: HTTP $code — retrying in 15s"
+            sleep 15
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Health-check failed on the new revision. Traffic was NOT moved; production still serves ${{ steps.current.outputs.revision }}."
+            exit 1
+          fi
+          echo "Health-check OK on ${TAG_URL}"
+
+      - name: Promote new revision to 100% of traffic
+        run: |
+          gcloud run services update-traffic "${CLOUD_RUN_SERVICE}" \
+            --project "${GCP_PROJECT_ID}" \
+            --region "${GCP_REGION}" \
+            --to-revisions "${{ steps.deploy.outputs.revision }}=100" \
+            --quiet
+
+      - name: Verify production URL
+        run: |
+          PROD_URL="https://${CLOUD_RUN_SERVICE}-${GCP_PROJECT_NUMBER}.${GCP_REGION}.run.app"
+          echo "Verifying ${PROD_URL}"
+          ok=0
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /tmp/prod.html -w "%{http_code}" --max-time 30 "$PROD_URL")
+            if [ "$code" = "200" ] && grep -q "Aura System" /tmp/prod.html; then ok=1; break; fi
+            echo "attempt $i: HTTP $code — retrying in 15s"
+            sleep 15
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Production URL did not become healthy after traffic promotion. Roll back with: gcloud run services update-traffic ${CLOUD_RUN_SERVICE} --project ${GCP_PROJECT_ID} --region ${GCP_REGION} --to-revisions ${{ steps.current.outputs.revision }}=100"
+            exit 1
+          fi
+          echo "Production OK: ${PROD_URL} (revision ${{ steps.deploy.outputs.revision }})"
+          echo "Previous revision (rollback target): ${{ steps.current.outputs.revision }}"
+          {
+            echo "## Deploy concluído"
+            echo ""
+            echo "- Serviço: ${CLOUD_RUN_SERVICE} (${GCP_REGION})"
+            echo "- Revisão nova: ${{ steps.deploy.outputs.revision }}"
+            echo "- Revisão anterior (rollback): ${{ steps.current.outputs.revision }}"
+            echo "- URL: ${PROD_URL}"
+            echo "- Commit: ${GITHUB_SHA}"
+          } >> "$GITHUB_STEP_SUMMARY"
