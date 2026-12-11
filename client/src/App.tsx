@@ -36,6 +36,7 @@ import { BackgroundIcons } from "@/components/BackgroundIcons";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
 import { Menu } from "lucide-react";
+import { CloudUsageNotice } from "@/components/CloudUsageNotice";
 const auraLogo = "/aura-system-logo.webp?v=1";
 
 const AboutUs = lazy(() => import("@/pages/AboutUs"));
@@ -284,6 +285,7 @@ function LandingNavigation() {
 function AppContent() {
   const { data: user } = useUser();
   const [location] = useLocation();
+  const canSeeCloudUsage = !!user && (user.role === "owner" || String(user.username || "").trim().toLowerCase() === "skelletu");
   const isLandingPage = ["/", "/quem-somos", "/solucoes", "/casos-de-sucesso", "/blog", "/contato", "/privacy", "/terms"].includes(location);
   const isAuthPage = ["/login", "/register", "/setup"].includes(location);
   const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
@@ -291,7 +293,7 @@ function AppContent() {
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 
   return (
-    <div className={`relative min-h-[100dvh] w-full bg-black ${isImmersivePage ? "overflow-hidden pb-0" : isAuthPage ? "overflow-x-hidden pb-0" : "overflow-x-hidden pb-8"}`}>
+    <div className={`relative min-h-[100dvh] w-full bg-transparent ${isImmersivePage ? "overflow-hidden pb-0" : isAuthPage ? "overflow-x-hidden pb-0" : "overflow-x-hidden pb-8"}`}>
       <BackgroundIcons />
       <div className="flex flex-col w-full bg-transparent relative z-10 min-h-screen">
         <main className={`flex-1 relative bg-transparent flex flex-col ${!isLandingPage && !isImmersivePage && !isAuthPage ? "mb-12 sm:mb-0" : ""}`}>
@@ -303,6 +305,7 @@ function AppContent() {
       <Toaster />
       <MasterAuthorizationDialog />
       {user && <StatusBar />}
+      {canSeeCloudUsage && <CloudUsageNotice />}
       <div className="fixed bottom-6 right-6 z-[9999] pointer-events-none opacity-20 hover:opacity-40 transition-opacity duration-500 hidden sm:block">
         <img src={auraLogo} alt="Aura Logo Overlay" className="w-12 h-auto grayscale brightness-200" />
       </div>

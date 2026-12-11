@@ -3,6 +3,7 @@ import { Database, Server, HardDrive, Cloud, ShieldCheck, RefreshCw, UploadCloud
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { CloudInfrastructurePanel } from "@/components/CloudInfrastructurePanel";
 
 type Status = {
   database: { primary: string; connected: boolean; latencyMs: number | null; tables: number; rows: number };
@@ -56,8 +57,8 @@ export default function DatabaseManager() {
     onSettled: () => { void queryClient.invalidateQueries({ queryKey: ["/api/database/status"] }); },
   });
 
-  if (isLoading) return <div className="min-h-screen pt-24 px-5 md:px-8 text-white"><div className="max-w-7xl mx-auto animate-pulse text-sm text-zinc-400">Carregando central de bancos de dados...</div></div>;
-  if (isError || !data) return <div className="min-h-screen pt-24 px-5 md:px-8 text-white"><Card className="max-w-2xl mx-auto bg-black/50 border-red-400/20"><CardContent className="p-6 text-red-300">Não foi possível carregar a Central de Bancos de Dados.</CardContent></Card></div>;
+  if (isLoading) return <div className="min-h-screen pt-24 px-5 md:px-8 text-white"><div className="max-w-7xl mx-auto animate-pulse text-sm text-zinc-400">Carregando Central de Dados e Infraestrutura...</div></div>;
+  if (isError || !data) return <div className="min-h-screen pt-24 px-5 md:px-8 text-white"><Card className="max-w-2xl mx-auto bg-black/50 border-red-400/20"><CardContent className="p-6 text-red-300">Não foi possível carregar a Central de Dados e Infraestrutura.</CardContent></Card></div>;
 
   const configured = data.backup.configured;
   const healthy = data.database.connected && configured;
@@ -71,16 +72,18 @@ export default function DatabaseManager() {
               <div className="w-11 h-11 rounded-2xl border border-cyan-400/20 bg-cyan-400/10 flex items-center justify-center shadow-[0_0_25px_rgba(0,229,255,.08)]"><Database className="w-5 h-5 text-cyan-300" /></div>
               <div>
                 <p className="text-[9px] uppercase tracking-[0.35em] text-cyan-300/60 font-black">Aura System · Infraestrutura</p>
-                <h1 className="text-2xl md:text-3xl font-black tracking-tight">Banco de Dados</h1>
+                <h1 className="text-2xl md:text-3xl font-black tracking-tight">Central de Dados e Infraestrutura</h1>
               </div>
             </div>
-            <p className="mt-2 text-xs text-zinc-500 max-w-2xl">SQLite como base principal, Google Drive como armazenamento durável e bancos secundários como réplicas de contingência.</p>
+            <p className="mt-2 text-xs text-zinc-500 max-w-2xl">Administração dos bancos, backups, serviços em nuvem, franquias gratuitas, custos e monitoramento tecnológico.</p>
           </div>
           <div className="flex items-center gap-2">
             <StateBadge ok={healthy}>{healthy ? "Operação protegida" : "Atenção necessária"}</StateBadge>
             <Button variant="outline" className="h-9 border-cyan-400/15 bg-black/30 text-zinc-200 hover:bg-cyan-400/5" onClick={() => void queryClient.invalidateQueries({ queryKey: ["/api/database/status"] })} disabled={isFetching}><RefreshCw className={`w-3.5 h-3.5 mr-2 ${isFetching ? "animate-spin" : ""}`} />Atualizar</Button>
           </div>
         </div>
+
+        <CloudInfrastructurePanel />
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
           <Metric icon={Server} label="Banco principal" value={data.database.primary === "sqlite-google-drive" ? "SQLite + Google Drive" : data.database.primary} sub={data.database.connected ? "Fonte principal ativa" : "Offline"} ok={data.database.connected} />
@@ -113,14 +116,14 @@ export default function DatabaseManager() {
           <Card className="xl:col-span-2 bg-black/35 border-white/8 backdrop-blur-xl">
             <CardHeader className="pb-3">
               <CardTitle className="text-sm flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-cyan-300" />Proteção e backup</CardTitle>
-              <CardDescription className="text-xs text-zinc-500">Backup binário SQLite validado por hash; o arquivo diário é atualizado no Google Drive e mantém no máximo 30 arquivos.</CardDescription>
+              <CardDescription className="text-xs text-zinc-500">Backup binário SQLite validado por hash; o arquivo diário é atualizado no Google Drive e mantém no máximo 31 arquivos.</CardDescription>
             </CardHeader>
             <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <Info label="Origem" value="SQLite principal · Google Drive" />
               <Info label="Formato" value="SQLite binário (.db)" />
               <Info label="Nome diário" value="sqlite-DD-MM-YYYY.db" />
               <Info label="Fuso" value="America/Sao_Paulo" />
-              <Info label="Retenção" value={`${data.drive.lastFiles.length}/30 arquivos`} />
+              <Info label="Retenção" value={`${data.drive.lastFiles.length}/31 arquivos`} />
               <Info label="Frequência" value={`A cada ${Math.round(data.backup.intervalMs / 60000)} min + acionamento manual`} />
               <Info label="Último arquivo" value={data.drive.lastFiles[0]?.name || data.backup.lastFileName || "Ainda não enviado"} />
               <Info label="Último sucesso" value={formatDate(data.backup.lastSuccessAt)} />
@@ -140,14 +143,14 @@ export default function DatabaseManager() {
               <Row label="SQLite principal" ok={data.database.connected} value={data.database.connected ? "ONLINE" : "OFFLINE"} />
               <Row label="Checkpoint no Drive" ok={!!data.backup.lastSuccessAt} value={data.backup.lastSuccessAt ? "ÍNTEGRO" : "PENDENTE"} />
               <Row label="Google Drive" ok={data.drive.configured} value={data.drive.configured ? "ONLINE" : "AGUARDANDO CONFIGURAÇÃO"} />
-              <Row label="Retenção" ok={data.drive.lastFiles.length <= 30} value={`${data.drive.lastFiles.length}/30 arquivos`} />
+              <Row label="Retenção" ok={data.drive.lastFiles.length <= 31} value={`${data.drive.lastFiles.length}/30 arquivos`} />
               <Row label="Arquivo diário" ok={!!data.drive.lastFiles[0]?.name} value={data.drive.lastFiles[0]?.name || "—"} />
             </CardContent>
           </Card>
         </div>
 
         <Card className="bg-black/35 border-white/8 backdrop-blur-xl">
-          <CardHeader className="pb-3"><CardTitle className="text-sm flex items-center gap-2"><FileArchive className="w-4 h-4 text-cyan-300" />Arquivos dos últimos 30 dias</CardTitle><CardDescription className="text-xs text-zinc-500">Somente arquivos no padrão diário são considerados para retenção.</CardDescription></CardHeader>
+          <CardHeader className="pb-3"><CardTitle className="text-sm flex items-center gap-2"><FileArchive className="w-4 h-4 text-cyan-300" />Arquivos diários (retenção máxima de 31)</CardTitle><CardDescription className="text-xs text-zinc-500">Somente arquivos no padrão diário são considerados para retenção, com limite de 31 arquivos.</CardDescription></CardHeader>
           <CardContent>
             {data.drive.lastFiles.length === 0 ? <div className="py-8 text-center text-xs text-zinc-600">Nenhum arquivo diário confirmado no Google Drive.</div> : <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead className="text-[9px] uppercase tracking-widest text-zinc-600"><tr><th className="py-2">Arquivo</th><th className="py-2">Tamanho</th><th className="py-2">Modificado</th><th className="py-2">ID</th></tr></thead><tbody>{data.drive.lastFiles.map((file) => <tr key={file.id} className="border-t border-white/5"><td className="py-2.5 font-mono text-cyan-100">{file.name}</td><td className="py-2.5 text-zinc-400">{file.size ? formatBytes(Number(file.size)) : "—"}</td><td className="py-2.5 text-zinc-400">{formatDate(file.modifiedTime)}</td><td className="py-2.5 font-mono text-zinc-600 max-w-[220px] truncate">{file.id}</td></tr>)}</tbody></table></div>}
           </CardContent>

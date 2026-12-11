@@ -412,6 +412,16 @@ export async function initApp() {
       next();
     };
 
+    app.get("/api/cloud/free-tier", requireDatabaseAdmin, async (_req: Request, res: Response) => {
+      try {
+        const { getCloudFreeTierUsage } = await import("./googleCloudFreeTier");
+        res.setHeader("Cache-Control", "private, no-store");
+        res.json(await getCloudFreeTierUsage());
+      } catch (error: any) {
+        res.status(503).json({ ok: false, status: "unavailable", message: error?.message || "Monitoramento Google Cloud indisponível." });
+      }
+    });
+
     app.get("/api/database/config", requireDatabaseAdmin, (_req: Request, res: Response) => {
       res.json(getDatabaseBackupConfig());
     });

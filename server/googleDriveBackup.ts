@@ -8,7 +8,7 @@ const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform
 const BACKUP_FILENAME = "sqlite-backup.db";
 const RETRY_UNAVAILABLE_MS = 60 * 1000;
 const BACKUP_INTERVAL_MS = 5 * 60 * 1000;
-const DAILY_ARCHIVE_LIMIT = 30;
+const DAILY_ARCHIVE_LIMIT = 31;
 
 const driveConfig = {
   clientId: process.env.GOOGLE_DRIVE_CLIENT_ID?.trim() || "",
@@ -57,6 +57,7 @@ async function accessToken(): Promise<string> {
 
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
+    signal: AbortSignal.timeout(60000),
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       client_id: driveConfig.clientId,
@@ -76,6 +77,7 @@ async function accessToken(): Promise<string> {
 async function driveRequest(urlPath: string, init: RequestInit, token: string) {
   const response = await fetch(`https://www.googleapis.com/drive/v3${urlPath}`, {
     ...init,
+    signal: init.signal || AbortSignal.timeout(120000),
     headers: {
       Authorization: `Bearer ${token}`,
       ...(init.headers || {}),
@@ -128,7 +130,7 @@ async function saveDailyArchive(buffer: Buffer, token: string, key: string) {
   let result:any;
   if(target) {
     if (target.name !== name) await renameDriveFile(target.id, name, token);
-    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+encodeURIComponent(target.id)+"?uploadType=media&fields=id,name,size,modifiedTime",{method:"PATCH",headers:{Authorization:"Bearer "+token,"Content-Type":"application/x-sqlite3","Content-Length":String(buffer.byteLength)},body: buffer as unknown as BodyInit });
+    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+encodeURIComponent(target.id)+"?uploadType=media&fields=id,name,size,modifiedTime",{method:"PATCH",headers:{Authorization:"Bearer "+token,"Content-Type":"application/x-sqlite3","Content-Length":String(buffer.byteLength)},body: buffer as unknown as BodyInit,signal:AbortSignal.timeout(300000) });
     if(!r.ok) throw new Error("Google Drive archive HTTP "+r.status+": "+(await r.text()).slice(0,400));
     result=await r.json();
     for(const duplicate of matches.filter(f => f.id !== target.id)) await driveRequest("/files/"+encodeURIComponent(duplicate.id),{method:"DELETE"},token);
@@ -138,7 +140,7 @@ async function saveDailyArchive(buffer: Buffer, token: string, key: string) {
     const prefix=Buffer.from("--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+metadata+"\r\n--"+boundary+"\r\nContent-Type: application/x-sqlite3\r\n\r\n");
     const suffix=Buffer.from("\r\n--"+boundary+"--\r\n");
     const body=Buffer.concat([prefix,buffer,suffix]);
-    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,modifiedTime",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"multipart/related; boundary="+boundary,"Content-Length":String(body.byteLength)},body});
+    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,modifiedTime",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"multipart/related; boundary="+boundary,"Content-Length":String(body.byteLength)},body,signal:AbortSignal.timeout(300000)});
     if(!r.ok) throw new Error("Google Drive archive HTTP "+r.status+": "+(await r.text()).slice(0,400));
     result=await r.json();
   }
@@ -212,6 +214,7 @@ async function uploadSqliteBackup(buffer: Buffer, token: string) {
           "Content-Length": String(buffer.byteLength),
         },
         body: buffer as unknown as BodyInit,
+        signal: AbortSignal.timeout(300000),
       },
     );
     if (!response.ok) {
@@ -242,6 +245,7 @@ async function uploadSqliteBackup(buffer: Buffer, token: string) {
         "Content-Length": String(body.byteLength),
       },
       body,
+      signal: AbortSignal.timeout(300000),
     },
   );
 

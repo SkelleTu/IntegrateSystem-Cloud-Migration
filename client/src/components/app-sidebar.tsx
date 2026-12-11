@@ -497,11 +497,11 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
                   </SidebarMenuItem>
                   <SidebarMenuItem>
                     <SidebarMenuButton
-                      onClick={() => { setLocation("/backup"); setOpen(false); }}
+                      onClick={() => { setLocation("/database"); setOpen(false); }}
                       className="hover:bg-primary/10 hover:text-primary transition-colors py-6"
                     >
                       <ShieldCheck className="w-5 h-5" />
-                      <span className="font-bold uppercase italic tracking-tighter">Backup & Dados</span>
+                      <span className="font-bold uppercase italic tracking-tighter">Central de Dados e Infraestrutura</span>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                 </>
