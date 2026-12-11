@@ -448,7 +448,25 @@ export async function installAuraWebMCP(): Promise<() => void> {
       queue_browser_action: { method: "POST", path: () => "/api/marketing/browser-jobs", body: p => p },
       claim_browser_job: { method: "POST", path: p => "/api/marketing/browser-jobs/" + id(p, "jobId") + "/claim", body: p => ({ executedBy: p.executedBy || "navegador conectado" }) },
       complete_browser_job: { method: "POST", path: p => "/api/marketing/browser-jobs/" + id(p, "jobId") + "/complete", body: p => p },
+      awaiting_login: { method: "POST", path: p => "/api/marketing/browser-jobs/" + id(p, "jobId") + "/awaiting-login", body: () => ({}) },
       report_browser_session: { method: "POST", path: p => "/api/marketing/browser-sessions/" + encodeURIComponent(String(p.network || "")) + "/report", body: p => p },
+    }, true),
+    managedTool("aura_read_credit_internal", "Read Aura internal credit (master account): rules/status, customers, cashier lookup, customer detail, summary, term and legal rate. Read-only.", {
+      status: { method: "GET", path: () => "/api/credit-internal/status" },
+      customers: { method: "GET", path: () => "/api/credit-internal/customers" },
+      cashier_customers: { method: "GET", path: () => "/api/credit-internal/cashier/customers" },
+      customer: { method: "GET", path: p => "/api/credit-internal/customers/" + id(p) },
+      summary: { method: "GET", path: () => "/api/credit-internal/summary" },
+      term: { method: "GET", path: p => "/api/credit-internal/customers/" + id(p) + "/term" },
+      legal_rate: { method: "GET", path: () => "/api/credit-internal/legal-rate" },
+    }, false),
+    managedTool("aura_manage_credit_internal", "Manage Aura internal credit customers (master account): create customer, post purchases/payments, authorize extra limit, delete customer, sign contract. Consequential.", {
+      create_customer: { method: "POST", path: () => "/api/credit-internal/customers", body: p => p },
+      add_purchase: { method: "POST", path: p => "/api/credit-internal/customers/" + id(p) + "/purchases", body: p => p },
+      add_payment: { method: "POST", path: p => "/api/credit-internal/customers/" + id(p) + "/payments", body: p => p },
+      authorize: { method: "POST", path: p => "/api/credit-internal/customers/" + id(p) + "/authorization", body: p => p },
+      delete_customer: { method: "DELETE", path: p => "/api/credit-internal/customers/" + id(p) },
+      sign: { method: "POST", path: p => "/api/credit-internal/customers/" + id(p) + "/signature", body: p => p },
     }, true),
   );
 
