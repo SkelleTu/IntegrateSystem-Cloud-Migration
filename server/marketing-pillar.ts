@@ -242,8 +242,28 @@ export function registerMarketingPillarRoutes(app: Express) {
       .map((network) => ({ network, lock: getPlatformLock(enterpriseId, network) }))
       .filter((item) => item.lock);
     const lastVigilance = Number(pillarState("last_vigilance_at") || 0);
+    // Regras pareadas por usuário Muse (login por usuário, 11/12/2026):
+    // import dinâmico para não criar ciclo estático (marketing-muse-users
+    // importa as constantes deste arquivo). Sem usuário conectado, o pilar
+    // segue com as regras padrão — só não está pareado a ninguém.
+    let museUser: any = null;
+    let pairedRules = 0;
+    let pairedRulesTotal = PILLAR_RULES.length + AFFILIATE_PRODUCTS.length;
+    let lastTransfer: any = null;
+    try {
+      const mod = await import("./marketing-muse-users.js");
+      museUser = mod.getConnectedMuseUser(enterpriseId);
+      if (museUser) pairedRules = mod.countPairedRules(enterpriseId, museUser.userId);
+      lastTransfer = mod.getLastRuleTransfer(enterpriseId);
+    } catch {
+      // Sem módulo de usuários Muse: o pilar segue com as regras padrão.
+    }
     return res.json({
       rules: PILLAR_RULES,
+      museUser,
+      pairedRules,
+      pairedRulesTotal,
+      lastTransfer,
       counters,
       videosToday,
       locks,

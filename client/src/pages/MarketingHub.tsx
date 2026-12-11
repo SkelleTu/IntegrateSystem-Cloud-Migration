@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: 11c83eb7f012858f4e1c64a15282cfcfa2439b9d)
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
@@ -27,15 +26,16 @@ type MarketingRecord = {
   updatedAt: string;
 };
 type Overview = { totals: Record<string, number>; recent: MarketingRecord[] };
-type MuseStatus = { id: string; name: string; configured: boolean; bridgeMode: boolean; baseUrl: string | null; model: string; mode: string; hasBridgeToken: boolean; instructions: string[] };
+type MuseUser = { userId: number; displayName: string; email: string | null; authMethod: string; mode: string; model: string; connectorId: string; status: string; connectedAt: string | null; disconnectedAt: string | null; lastSeenAt: string | null };
+type MuseStatus = { id: string; name: string; configured: boolean; bridgeMode: boolean; baseUrl: string | null; model: string; mode: string; hasBridgeToken: boolean; instructions: string[]; user: MuseUser | null; connected: boolean };
 type LiveEvent = { id: string; type: string; summary: string; createdAt: string };
 type Automation = { id: number; name: string; agent: string; prompt: string; targetType: string; intervalMinutes: number; enabled: boolean; executionMode: string; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null };
 type IntegrationItem = { id: string; name: string; detail: string; configured: boolean; status: string };
 type AnalyticsData = { totalsByType: Record<string, number>; totalsByStatus: Record<string, number>; sums: { estimatedRevenue: number; campaignBudget: number; leadValue: number; financeAmount: number; financeRevenue: number; financeExpense: number }; productMargin: { count: number; totalMargin: number; averageMargin: number; averageMarginPct: number }; leadsByStage: Record<string, number>; contentByScheduledAt: Record<string, number> };
 type BrowserSession = { network: string; status: string; accountLabel: string; lastSeenAt: string | null };
 type BrowserJob = { id: number; network: string; action: string; targetHandle: string; targetUrl: string; text: string; status: string; notBefore: string | null; resultUrl: string; error: string; executedBy: string; createdAt: string };
-type PillarStatus = { rules: Array<{ id: string; title: string; detail: string; status: string; enforcedIn: string }>; counters: Record<string, number>; videosToday: number; locks: Array<{ network: string; lock: { lockedUntil: number; reason: string } }>; affiliateProducts: Array<{ profile: string; product: string; channel: string }>; caps: Record<string, number>; windows: { allowed: string; good: string[] }; now: { saoPauloHour: number; allowedNow: boolean; goodWindowNow: boolean }; lastVigilanceAt: string | null; nextVigilanceAt: string | null };
-const LIVE_EVENT_TYPES = ["hello", "marketing.record.created", "marketing.record.updated", "marketing.record.deleted", "marketing.ai.run.started", "marketing.ai.run.finished", "marketing.ai.run.failed", "marketing.automation.started", "marketing.automation.finished", "marketing.automation.failed", "marketing.muse.connected", "marketing.muse.task.queued", "marketing.muse.task.done", "marketing.integration.status", "marketing.browser.job.queued", "marketing.browser.job.started", "marketing.browser.job.done", "marketing.browser.job.failed", "marketing.browser.job.awaiting_login", "marketing.browser.session.connected", "marketing.browser.session.expired"];
+type PillarStatus = { rules: Array<{ id: string; title: string; detail: string; status: string; enforcedIn: string }>; museUser: MuseUser | null; pairedRules: number; pairedRulesTotal: number; lastTransfer: { id: number; fromUserId: number | null; toUserId: number; rulesCopied: number; rulesConflicted: number; transferredByUserId: number; createdAt: string } | null; counters: Record<string, number>; videosToday: number; locks: Array<{ network: string; lock: { lockedUntil: number; reason: string } }>; affiliateProducts: Array<{ profile: string; product: string; channel: string }>; caps: Record<string, number>; windows: { allowed: string; good: string[] }; now: { saoPauloHour: number; allowedNow: boolean; goodWindowNow: boolean }; lastVigilanceAt: string | null; nextVigilanceAt: string | null };
+const LIVE_EVENT_TYPES = ["hello", "marketing.record.created", "marketing.record.updated", "marketing.record.deleted", "marketing.ai.run.started", "marketing.ai.run.finished", "marketing.ai.run.failed", "marketing.automation.started", "marketing.automation.finished", "marketing.automation.failed", "marketing.muse.connected", "marketing.muse.disconnected", "marketing.muse.connector.created", "marketing.muse.rules.transferred", "marketing.muse.task.queued", "marketing.muse.task.done", "marketing.integration.status", "marketing.browser.job.queued", "marketing.browser.job.started", "marketing.browser.job.done", "marketing.browser.job.failed", "marketing.browser.job.awaiting_login", "marketing.browser.session.connected", "marketing.browser.session.expired"];
 const NETWORKS = ["instagram", "facebook", "tiktok", "threads", "youtube"] as const;
 type MarketingField = { id: string; label: string; placeholder: string; type?: "text" | "number" | "url" | "date" };
 const sections = [
@@ -375,16 +375,37 @@ export default function MarketingHub() {
     } catch (error) { setMuseMsg(error instanceof Error ? error.message : "Falha no teste da Muse."); }
     finally { setMuseBusy(false); }
   };
+  // Login do usuário Muse: vincula A CONTA MUSE de quem está logado na Aura
+  // a esta empresa. O servidor cria o conector automaticamente e transfere
+  // as regras pareadas em tempo real para esse usuário. Nenhuma chave, token
+  // ou senha é digitada aqui — a identidade vem da sessão da Aura.
   const saveMuseConnect = async () => {
     setMuseBusy(true); setMuseMsg("");
     try {
-      const response = await fetch("/api/marketing/ai/muse/connect", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: museMode, baseUrl: museBaseUrl.trim() || undefined, model: museModel.trim() || undefined }) });
+      const response = await fetch("/api/marketing/ai/muse/login", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: museMode, baseUrl: museBaseUrl.trim() || undefined, model: museModel.trim() || undefined }) });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.message || "Não foi possível salvar a preferência da Muse.");
-      setMuseMsg(data.nextStep || "Preferência salva.");
+      if (!response.ok) throw new Error(data.message || "Não foi possível conectar o usuário Muse.");
+      const transfer = data.transfer ? ` Regras pareadas transferidas: ${data.transfer.copied} copiadas${data.transfer.conflicted ? `, ${data.transfer.conflicted} já existiam e foram mantidas` : ""}.` : "";
+      setMuseMsg(`Usuário Muse conectado: ${data.user?.displayName || ""} · conector ${data.connector?.id || ""} criado automaticamente.${transfer}`);
+      toast({ title: "Usuário Muse conectado", description: `Conector ${data.connector?.id || ""} criado e regras pareadas transferidas.` });
       await queryClient.invalidateQueries({ queryKey: ["/api/marketing/ai/muse/status"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/pillar-status"] });
       await queryClient.invalidateQueries({ queryKey: ["/api/marketing/ai/providers"] });
-    } catch (error) { setMuseMsg(error instanceof Error ? error.message : "Falha ao salvar."); }
+    } catch (error) { setMuseMsg(error instanceof Error ? error.message : "Falha ao conectar."); }
+    finally { setMuseBusy(false); }
+  };
+  // Logout do usuário Muse: desvincula sem apagar as regras pareadas dele.
+  const logoutMuse = async () => {
+    setMuseBusy(true); setMuseMsg("");
+    try {
+      const response = await fetch("/api/marketing/ai/muse/logout", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "Não foi possível desconectar o usuário Muse.");
+      setMuseMsg(data.message || "Usuário Muse desconectado.");
+      toast({ title: "Usuário Muse desconectado", description: "As regras pareadas foram mantidas; as ações de IA ficam em ponte/aguardando." });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/ai/muse/status"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/pillar-status"] });
+    } catch (error) { setMuseMsg(error instanceof Error ? error.message : "Falha ao desconectar."); }
     finally { setMuseBusy(false); }
   };
   const createAutomation = async () => {
@@ -659,11 +680,21 @@ export default function MarketingHub() {
                   <Badge className={museStatusQuery.data?.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data?.muse.configured ? "Conectada" : museStatusQuery.data?.muse ? "Bridge — pendente" : "Carregando…"}</Badge>
                   {museStatusQuery.data?.muse && <span className="text-xs text-zinc-400">Modo {museStatusQuery.data.muse.mode === "mcp" ? "MCP (/mcp)" : "endpoint compatível"} · modelo {museStatusQuery.data.muse.model}</span>}
                 </div>
+                {museStatusQuery.data?.muse?.user ? (
+                  <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-3 text-sm">
+                    <p className="font-bold text-emerald-100">Usuário Muse conectado: {museStatusQuery.data.muse.user.displayName}</p>
+                    <p className="mt-0.5 text-xs text-zinc-400">{museStatusQuery.data.muse.user.email || "sem e-mail registrado"} · via {museStatusQuery.data.muse.user.authMethod === "mcp" ? "MCP /mcp (OAuth)" : "sessão da Aura"} · conector {museStatusQuery.data.muse.user.connectorId}</p>
+                    <p className="mt-0.5 text-xs text-zinc-400">Conectado em {museStatusQuery.data.muse.user.connectedAt ? new Date(museStatusQuery.data.muse.user.connectedAt).toLocaleString("pt-BR") : "—"} · as redes sociais vinculadas a este usuário Muse são as que o módulo usa.</p>
+                  </div>
+                ) : (
+                  museStatusQuery.data?.muse && <p className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-3 text-sm text-amber-100">Sem usuário Muse conectado — as ações de IA ficam em ponte/aguardando. Conecte o usuário Muse para o módulo usar a Muse dele nas redes vinculadas a ele.</p>
+                )}
                 {museStatusQuery.data?.muse && !museStatusQuery.data.muse.configured && <ol className="list-decimal space-y-1 pl-5 text-xs text-zinc-300">{museStatusQuery.data.muse.instructions.map((step, i) => <li key={i}>{step}</li>)}</ol>}
                 {museMsg && <p className="text-sm text-cyan-100">{museMsg}</p>}
                 <div className="flex flex-wrap gap-2">
-                  <Button size="sm" className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400" onClick={() => setMuseConnectOpen(true)}>Conectar Muse</Button>
+                  <Button size="sm" className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400" onClick={() => setMuseConnectOpen(true)}>{museStatusQuery.data?.muse?.user ? "Trocar usuário Muse" : "Conectar Muse"}</Button>
                   <Button size="sm" variant="outline" disabled={museBusy} className="border-white/15 text-white" onClick={testMuse}>{museBusy ? "Testando…" : "Testar conexão"}</Button>
+                  {museStatusQuery.data?.muse?.user && <Button size="sm" variant="outline" disabled={museBusy} className="border-red-400/30 text-red-200" onClick={logoutMuse}>{museBusy ? "Saindo…" : "Sair (desconectar usuário)"}</Button>}
                   {museStatusQuery.data?.muse.configured && <Button size="sm" variant="outline" className="border-emerald-400/30 text-emerald-200" onClick={() => { setAiProvider("muse"); setSection("agent"); }}>Usar Muse como padrão</Button>}
                 </div>
               </CardContent>
@@ -806,7 +837,7 @@ export default function MarketingHub() {
           <div className="space-y-4">
             <Card className="border-white/10 bg-white/[0.035] text-white">
               <CardHeader><CardTitle className="text-lg">Conectores da operação</CardTitle><p className="text-sm text-zinc-400">Status real, lido do servidor (variáveis de ambiente no Render). Nenhum token ou senha é solicitado ou armazenado nesta tela.</p></CardHeader>
-              {museStatusQuery.data?.muse && <div className="mx-6 -mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4"><Bot className="h-5 w-5 text-cyan-300" /><div className="min-w-0 flex-1"><p className="font-bold">Muse Meta AI</p><p className="text-xs text-zinc-400">{museStatusQuery.data.muse.configured ? "Conectada · " + museStatusQuery.data.muse.model : "Ponte aguardando configuração — conecte via MCP /mcp ou endpoint compatível."}</p></div><Badge className={museStatusQuery.data.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data.muse.configured ? "Configurado" : "Pendente"}</Badge><Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => setMuseConnectOpen(true)}>Conectar Muse</Button></div>}
+              {museStatusQuery.data?.muse && <div className="mx-6 -mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4"><Bot className="h-5 w-5 text-cyan-300" /><div className="min-w-0 flex-1"><p className="font-bold">Muse Meta AI</p><p className="text-xs text-zinc-400">{museStatusQuery.data.muse.user ? `Usuário conectado: ${museStatusQuery.data.muse.user.displayName} · ` : "Sem usuário Muse conectado · "}{museStatusQuery.data.muse.configured ? "Conectada · " + museStatusQuery.data.muse.model : "Ponte aguardando configuração — conecte via MCP /mcp ou endpoint compatível."}</p></div><Badge className={museStatusQuery.data.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data.muse.configured ? "Configurado" : "Pendente"}</Badge><Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => setMuseConnectOpen(true)}>{museStatusQuery.data.muse.user ? "Trocar usuário Muse" : "Conectar Muse"}</Button>{museStatusQuery.data.muse.user && <Button size="sm" variant="outline" disabled={museBusy} className="border-red-400/30 text-red-200" onClick={logoutMuse}>Sair</Button>}</div>}
               <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                 {integrationList.map((item) => { const Icon = item.icon; const real = (integrationsQuery.data?.integrations || []).find((x) => x.name.toLowerCase() === item.name.toLowerCase() || x.id === item.name.toLowerCase()); return <div key={item.name} className="flex items-start gap-3 rounded-xl border border-white/10 bg-black/20 p-4"><span className="rounded-lg bg-white/5 p-2 text-cyan-300"><Icon className="h-5 w-5" /></span><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="font-bold">{item.name}</p><Badge className={real?.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{real?.configured ? "Configurado" : "Pendente"}</Badge></div><p className="mt-1 text-xs text-zinc-400">{real?.detail || item.detail}</p></div></div>; })}
               </CardContent>
@@ -912,6 +943,15 @@ export default function MarketingHub() {
             <Card className="border-cyan-400/20 bg-cyan-400/[0.04] text-white">
               <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><ShieldCheck className="h-5 w-5 text-cyan-300" /> Pilar principal do módulo</CardTitle><p className="text-sm text-zinc-400">100% das regras de marketing já criadas valem como comportamento padrão da Central de Marketing IA — não são uma lista solta: são defaults e validações dentro do módulo.</p></CardHeader>
               <CardContent className="space-y-3">
+                {pillarQuery.data?.museUser ? (
+                  <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-4 text-sm">
+                    <p className="font-bold text-emerald-100">Regras pareadas em tempo real com {pillarQuery.data.museUser.displayName}</p>
+                    <p className="mt-0.5 text-xs text-zinc-400">{pillarQuery.data.pairedRules} de {pillarQuery.data.pairedRulesTotal} regras pareadas com este usuário Muse (PAE, limites diários, janelas, produtos afiliados por perfil).</p>
+                    {pillarQuery.data.lastTransfer && <p className="mt-0.5 text-xs text-zinc-400">Última transferência: {pillarQuery.data.lastTransfer.rulesCopied} regras copiadas{typeof pillarQuery.data.lastTransfer.fromUserId === "number" ? ` do usuário #${pillarQuery.data.lastTransfer.fromUserId}` : " das regras padrão do pilar"}{pillarQuery.data.lastTransfer.rulesConflicted ? `, ${pillarQuery.data.lastTransfer.rulesConflicted} já existiam e foram mantidas` : ""} em {new Date(pillarQuery.data.lastTransfer.createdAt).toLocaleString("pt-BR")}.</p>}
+                  </div>
+                ) : (
+                  pillarQuery.data && <div className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-sm text-amber-100">Nenhum usuário Muse conectado — abaixo estão as regras padrão do pilar, ainda não pareadas a um usuário. Ao conectar um usuário Muse, elas são transferidas para ele em tempo real.</div>
+                )}
                 {pillarQuery.isLoading && <p className="text-sm text-zinc-400">Carregando regras do pilar…</p>}
                 {pillarQuery.isError && <p className="text-sm text-amber-200">Não foi possível carregar o status do pilar.</p>}
                 {(pillarQuery.data?.rules || []).map((rule) => <div key={rule.id} className="rounded-xl border border-white/10 bg-black/20 p-4"><div className="flex flex-wrap items-center gap-2"><p className="font-bold">{rule.title}</p><Badge className="border-emerald-400/20 bg-emerald-400/10 text-emerald-200">Ativa</Badge></div><p className="mt-1 text-sm text-zinc-400">{rule.detail}</p><p className="mt-1 text-xs text-zinc-500">Aplicada em: {rule.enforcedIn}</p></div>)}
@@ -956,12 +996,12 @@ export default function MarketingHub() {
       </Dialog>
       <Dialog open={museConnectOpen} onOpenChange={setMuseConnectOpen}>
         <DialogContent className="border-white/10 bg-[#10141c] text-white sm:max-w-lg">
-          <DialogHeader><DialogTitle>Conectar Muse Meta AI</DialogTitle><DialogDescription className="text-zinc-400">A Muse é a sua IA. Conecte-a ao módulo em 3 passos — nenhuma chave é digitada aqui.</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Conectar Muse Meta AI</DialogTitle><DialogDescription className="text-zinc-400">Conecta o usuário Muse de quem está logado na Aura. O conector é criado automaticamente e as regras pareadas são transferidas para esse usuário em tempo real — nenhuma chave é digitada aqui.</DialogDescription></DialogHeader>
           <div className="space-y-4 py-2">
             <ol className="list-decimal space-y-2 pl-5 text-sm text-zinc-200">
               <li><strong>Conecte a Muse ao MCP da Aura</strong> em /mcp com OAuth (escopos aura.read para leitura e aura.execute para ações).</li>
               <li><strong>Escolha o modo:</strong> MCP (a Muse opera a Aura pelas tools do MCP) ou endpoint compatível (configure MUSE_BASE_URL e MUSE_API_KEY como variáveis de ambiente no Render — a chave nunca passa por esta tela).</li>
-              <li><strong>Salve a preferência e teste a conexão</strong> abaixo.</li>
+              <li><strong>Conecte como este usuário</strong> abaixo: o conector da Marketing IA é criado automaticamente para ele e as regras pareadas (PAE, limites, janelas, produtos afiliados) são transferidas para ele na hora. Se outro usuário estava conectado, ele é desconectado — sem apagar as regras dele.</li>
             </ol>
             <div className="space-y-2"><Label>Modo</Label><select value={museMode} onChange={(e) => setMuseMode(e.target.value)} className="h-10 w-full rounded-md border border-white/10 bg-black/40 px-3 text-sm text-white"><option value="mcp">MCP da Aura (/mcp com OAuth)</option><option value="compat">Endpoint OpenAI-compatible (variáveis no Render)</option></select></div>
             {museMode === "compat" && <div className="space-y-2"><Label>Base URL do endpoint (opcional — o padrão vem do servidor)</Label><Input value={museBaseUrl} onChange={(e) => setMuseBaseUrl(e.target.value)} placeholder="https://..." className="border-white/10 bg-black/30 text-white" /></div>}
@@ -969,7 +1009,7 @@ export default function MarketingHub() {
             <div className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs text-amber-100">Nunca cole chave, token ou senha nesta tela. As chaves vivem como variáveis secretas no Render.</div>
             {museMsg && <p className="text-sm text-cyan-100">{museMsg}</p>}
           </div>
-          <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setMuseConnectOpen(false)} className="text-zinc-300">Fechar</Button><Button disabled={museBusy} onClick={testMuse} variant="outline" className="border-white/15 text-white">Testar conexão</Button><Button disabled={museBusy} onClick={saveMuseConnect} className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400">{museBusy ? "Salvando…" : "Salvar preferência"}</Button></div>
+          <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setMuseConnectOpen(false)} className="text-zinc-300">Fechar</Button><Button disabled={museBusy} onClick={testMuse} variant="outline" className="border-white/15 text-white">Testar conexão</Button><Button disabled={museBusy} onClick={saveMuseConnect} className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400">{museBusy ? "Conectando…" : "Conectar como este usuário"}</Button></div>
         </DialogContent>
       </Dialog>
     </div>
