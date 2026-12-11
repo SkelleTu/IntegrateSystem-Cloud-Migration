@@ -2149,16 +2149,22 @@ export async function registerRoutes(
       const payload: any = await upstream.json().catch(() => ({}));
       const ready = upstream.ok && payload?.status === "healthy" &&
         payload?.routesReady === true && payload?.persistenceReady === true;
+      // Correção 11/12/2026: o cliente precisa distinguir "servidor acordando"
+      // de "servidor no ar, mas banco de dados indisponível" — sem isso a tela
+      // ficava travada em "AGUARDANDO DISPONIBILIDADE DO BANCO DE DADOS".
+      const degraded = upstream.ok && payload?.persistenceReady === false;
       return res.status(ready ? 200 : 503).json({
         ready,
-        status: ready ? "ready" : String(payload?.status || "starting"),
+        status: ready ? "ready" : degraded ? "degraded" : String(payload?.status || "starting"),
+        degraded,
+        upstreamStatus: String(payload?.status || "unknown"),
         routesReady: payload?.routesReady === true,
         persistenceReady: payload?.persistenceReady === true,
         retryAfterMs: 2500,
       });
     } catch (error: any) {
       return res.status(503).json({
-        ready: false, status: "starting", retryAfterMs: 2500,
+        ready: false, status: "unreachable", degraded: false, upstreamStatus: "unreachable", retryAfterMs: 2500,
         message: error?.name === "TimeoutError" ? "A plataforma ainda está inicializando." : "Aguardando a aplicação de investimentos.",
       });
     }
