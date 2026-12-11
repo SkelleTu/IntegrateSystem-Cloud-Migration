@@ -198,6 +198,16 @@ function Router() {
             <Route path="/relatorios" component={Reports} />
             <Route path="/estoque"><Redirect to="/inventory" /></Route>
             <Route path="/inventory" component={Inventory} />
+            {/* Aliases em português (correção 11/12/2026): os nomes que o usuário
+                digita na URL não podem dar 404 do roteador — todos caem na rota
+                canônica, como /estoque → /inventory. */}
+            <Route path="/monitor"><Redirect to="/admin/monitoring" /></Route>
+            <Route path="/mestre"><Redirect to="/admin/master" /></Route>
+            <Route path="/etiquetas"><Redirect to="/admin/labels" /></Route>
+            <Route path="/banco-de-dados"><Redirect to="/database" /></Route>
+            <Route path="/dashboard"><Redirect to="/app" /></Route>
+            <Route path="/credito-interno"><Redirect to="/admin/credito-interno" /></Route>
+            <Route path="/marketing-ia"><Redirect to="/marketing" /></Route>
             <Route path="/fiscal" component={FiscalConfig} />
             <Route path="/admin/labels" component={LabelSystem} />
             <Route path="/admin/monitoring" component={Monitoring} />

@@ -6,14 +6,16 @@ import { z } from "zod";
 import { verifyMcpAccessToken } from "./mcp-oauth";
 import { getRuntimeObservability } from "./runtime-observability";
 
+// Correção 11/12/2026: a produção é o Cloud Run (o padrão antigo era o Render,
+// hoje suspenso e só contingência). O env continua tendo precedência.
 const RESOURCE_URL = String(
   process.env.AURA_MCP_RESOURCE_URL ??
     process.env.MCP_RESOURCE_URL ??
-    "https://integrated-system-1c86.onrender.com",
+    "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
 ).replace(/\/$/, "");
 
 const OAUTH_ISSUER = String(
-  process.env.MCP_OAUTH_ISSUER ?? "https://integrated-system-1c86.onrender.com",
+  process.env.MCP_OAUTH_ISSUER ?? "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
 ).replace(/\/$/, "");
 
 type McpSession = {

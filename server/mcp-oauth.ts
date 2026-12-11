@@ -2,13 +2,22 @@ import crypto from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { storage } from "./storage";
 
-const ISSUER = String(process.env.MCP_OAUTH_ISSUER ?? "https://integrated-system-1c86.onrender.com").replace(/\/$/, "");
-const RESOURCE = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? "https://integrated-system-1c86.onrender.com").replace(/\/$/, "");
+// Correção 11/12/2026: a produção é o Cloud Run — o padrão antigo apontava
+// para o Render (https://integrated-system-1c86.onrender.com), hoje suspenso e
+// só contingência. O env (AURA_MCP_RESOURCE_URL / MCP_OAUTH_ISSUER, vindo do
+// render.env montado no Cloud Run) continua tendo precedência quando definido;
+// o padrão só vale quando o env não está definido. A URL do Cloud Run entra
+// na allowlist para o fluxo OAuth aceitar o recurso descoberto por ela.
+const CLOUD_RUN_URL = "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app";
+const ISSUER = String(process.env.MCP_OAUTH_ISSUER ?? CLOUD_RUN_URL).replace(/\/$/, "");
+const RESOURCE = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? CLOUD_RUN_URL).replace(/\/$/, "");
 const MCP_RESOURCE = `${RESOURCE}/mcp`;
 const RESOURCE_ALLOWLIST = new Set(
   String(process.env.MCP_RESOURCE_URLS ?? [
     RESOURCE,
     `${RESOURCE}/mcp`,
+    CLOUD_RUN_URL,
+    `${CLOUD_RUN_URL}/mcp`,
     "https://integrated-system-1c86.onrender.com",
     "https://integrated-system-1c86.onrender.com/mcp",
     "https://aurora-agent-o9x5.onrender.com",
@@ -168,7 +177,7 @@ function htmlEscape(value: string): string {
 }
 
 
-export function verifyMcpAccessToken(raw: string, requiredScope: string, resource = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? "https://integrated-system-1c86.onrender.com").replace(/\/$/, "")) {
+export function verifyMcpAccessToken(raw: string, requiredScope: string, resource = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app").replace(/\/$/, "")) {
   if (!SECRET) return null;
   const parts = raw.split(".");
   if (parts.length !== 3) return null;

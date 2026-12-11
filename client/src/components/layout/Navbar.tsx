@@ -62,6 +62,16 @@ export function Navbar() {
     return () => document.documentElement.classList.remove("aura-performance-mode");
   }, [performanceStorageKey, user]);
 
+  // Correção 11/12/2026: a barra rola na horizontal e o item ativo pode ficar
+  // cortado na borda (foi o que truncou "Central de Marketing IA" em 1920 px).
+  // Ao trocar de módulo, rola o item ativo para dentro da área visível.
+  useEffect(() => {
+    const el = navScrollRef.current;
+    if (!el) return;
+    const active = el.querySelector('[data-active="true"]') as HTMLElement | null;
+    if (active) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [location]);
+
   const togglePerformanceMode = () => {
     const next = !performanceMode;
     setPerformanceMode(next);
@@ -114,7 +124,7 @@ export function Navbar() {
     ...(isMasterAccount ? [{ title: "Ramificação de contas", url: "/admin/account-branches", icon: Network },
       { title: "Crédito Interno", url: "/admin/credito-interno", icon: CreditCard }] : []),
     ...(["admin", "owner"].includes(String(user.role || "").trim().toLowerCase())
-      ? [{ title: "Central de Marketing IA", url: "/marketing", icon: BrainCircuit }]
+      ? [{ title: "Marketing IA", url: "/marketing", icon: BrainCircuit }]
       : []),
   ];
 
@@ -216,7 +226,8 @@ export function Navbar() {
                   <button
                     key={item.url}
                     onClick={(event) => handleNavItemClick(event, item.url)}
-                    className="relative group flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-200 shrink-0 whitespace-nowrap"
+                    className="relative group flex items-center gap-1.5 px-2 py-1.5 rounded-lg transition-all duration-200 shrink-0 whitespace-nowrap"
+                    data-active={active || undefined}
                     style={{
                       background: active
                         ? "linear-gradient(135deg, rgba(0,229,255,0.12), rgba(0,180,220,0.06))"
@@ -370,6 +381,7 @@ export function Navbar() {
                   <button
                     onClick={() => handleNavigation("/admin/master")}
                     className="relative group flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all duration-200 shrink-0 whitespace-nowrap"
+                    data-active={active || undefined}
                     style={{
                       background: active
                         ? "linear-gradient(135deg, rgba(255,60,60,0.18), rgba(200,0,80,0.08))"
