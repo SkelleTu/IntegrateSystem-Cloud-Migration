@@ -20,7 +20,8 @@ import { marketingTenantFromRequest, marketingTenantFromSession } from "./market
  *   marketing.record.created|updated|deleted
  *   marketing.ai.run.started|finished|failed
  *   marketing.automation.started|finished|failed
- *   marketing.muse.connected|task.queued|task.done
+ *   marketing.muse.connected|disconnected|task.queued|task.done
+ *   marketing.muse.connector.created|rules.transferred
  *   marketing.integration.status
  *   marketing.browser.job.queued|started|done|failed|awaiting_login
  *   marketing.browser.session.connected|expired

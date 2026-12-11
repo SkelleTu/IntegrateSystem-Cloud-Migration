@@ -1,9 +1,9 @@
-successfully downloaded text file (SHA: 85974b95766322c8eb39234ac38f8cdbbd5c8b7a)
 import type { Express, Response } from "express";
 import { neonPool } from "./neon-db.js";
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { emitMarketingEvent, registerMarketingEventRoutes } from "./marketing-events.js";
 import { verifyMcpAccessToken } from "./mcp-oauth.js";
+import { getConnectedMuseUser } from "./marketing-muse-users.js";
 
 type ProviderId = "huggingface" | "kilo" | "openai" | "gemini" | "openrouter" | "groq" | "cerebras" | "deepseek" | "mistral" | "nvidia" | "compatible" | "muse";
 type ProviderConfig = {
@@ -491,7 +491,11 @@ export function registerMarketingAIRoutes(
     const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
     const settings = readMuseSettings(enterpriseId);
     const status = getMuseStatus(enterpriseId);
-    return res.json({ muse: { ...status, mode: settings.mode, baseUrl: status.baseUrl || settings.baseUrl || null } });
+    // Login por usuário (marketing-muse-users.ts): quem é o usuário Muse
+    // conectado agora — sem ele, o status é "sem usuário Muse conectado" e
+    // as ações de IA ficam em ponte/aguardando, nunca como executadas.
+    const user = getConnectedMuseUser(enterpriseId);
+    return res.json({ muse: { ...status, mode: settings.mode, baseUrl: status.baseUrl || settings.baseUrl || null, user: user || null, connected: Boolean(user) } });
   });
 
   app.post("/api/marketing/ai/muse/connect", isAuthenticated, async (req: any, res: Response) => {
@@ -567,8 +571,12 @@ export function registerMarketingAIRoutes(
     } catch (error: any) {
       console.error("[MARKETING MUSE] espelho Neon da tarefa ignorado:", error?.message || error);
     }
-    emitMarketingEvent(enterpriseId, "marketing.muse.task.queued", `Tarefa para a Muse enfileirada (${agent}): ${message.slice(0, 120)}`, { taskId: id, agent });
-    return res.status(201).json({ task: { id, agent, message, context, status: "queued", createdAt: new Date(now).toISOString() } });
+    // Escopo por usuário Muse: a tarefa é resolvida no contexto do usuário
+    // Muse conectado (não global). Sem usuário conectado, museUserId é null
+    // e a tarefa fica na ponte aguardando — nunca finge que executou.
+    const museUser = getConnectedMuseUser(enterpriseId);
+    emitMarketingEvent(enterpriseId, "marketing.muse.task.queued", `Tarefa para a Muse enfileirada (${agent}): ${message.slice(0, 120)}`, { taskId: id, agent, museUserId: museUser?.userId ?? null });
+    return res.status(201).json({ task: { id, agent, message, context, status: "queued", museUserId: museUser?.userId ?? null, createdAt: new Date(now).toISOString() } });
   });
 
   app.get("/api/marketing/ai/muse/tasks", isAuthenticated, (req: any, res: Response) => {
