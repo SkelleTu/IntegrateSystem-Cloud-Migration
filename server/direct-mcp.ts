@@ -97,10 +97,10 @@ const EXECUTE_SECURITY = [{ type: "oauth2" as const, scopes: ["aura.execute"] }]
 
 function createServer(token: string) {
   const server = new McpServer(
-    { name: "Aura System", version: "1.1.0" },
+    { name: "Aura System", version: "1.2.0" },
     {
       instructions:
-        "Direct AI control surface for Aura System (ChatGPT, Muse / Meta AI and other MCP clients). Read before mutation. Mutating operations require aura.execute.",
+        "General AI control surface for Aura System (ChatGPT, Muse / Meta AI and other MCP clients): every real function of the system is exposed as a dedicated tool, grouped by module. Read before mutation. Mutating operations require aura.execute.",
     },
   );
 
@@ -568,6 +568,512 @@ function createServer(token: string) {
     })),
   );
 
+
+  // ---- MCP GERAL (Aura System, 100% das funções) ----
+  // Ferramentas dedicadas por módulo, além de read_api/execute_api (genéricos,
+  // que já alcançam qualquer /api/*). Cada ação chama uma rota real existente
+  // via local(); nenhuma ferramenta inventa endpoint. Leitura = aura.read,
+  // escrita/consequencial = aura.execute. O controle de acesso por módulo/ação
+  // do servidor (owner/admin/Conta Mestre) continua valendo por trás.
+  //
+  // NÃO expostas de propósito (lacunas documentadas em docs/muse-mcp-render.md):
+  // - POST /api/auth/login, /logout, /change-password, /authorize-master,
+  //   /register-fingerprint: credenciais/sessão — o MCP usa OAuth, não senha.
+  // - POST /api/public/register, /public/upload, /admin/upload e
+  //   GET /api/admin/registration-documents/:filename: cadastro público e
+  //   uploads multipart (risco de abuso; local() só envia JSON).
+  // - POST /api/audit/e2e/cash: teste E2E de caixa, bloqueado em produção.
+  // - GET /api/download/app (binário AuraPrinter.exe) e /api/windows/stream
+  //   (página placeholder): não são operações de API.
+  // - GET /api/marketing/events: stream SSE — use marketing_get_activity.
+  // - WebSocket /ws/labels e rotas OAuth /.well-known/*, /oauth/*: infra de
+  //   transporte/autenticação, não funções de negócio.
+  // - Não existem no repo (não inventar): gateway de pagamento, terminal
+  //   Deriv (só GET /api/renda-variavel/health), /api/reports,
+  //   POST /api/categories.
+
+  type ApiActionDef = {
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+    path: string;
+  };
+
+  function registerActionTool(
+    name: string,
+    title: string,
+    description: string,
+    security: typeof READ_SECURITY,
+    annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean },
+    actions: Record<string, ApiActionDef>,
+  ) {
+    server.registerTool(
+      name,
+      {
+        title,
+        description,
+        inputSchema: {
+          action: z.enum(Object.keys(actions) as [string, ...string[]]),
+          id: z.union([z.string(), z.number()]).optional(),
+          query: z.record(z.string(), z.string()).optional(),
+          body: z.record(z.string(), z.unknown()).optional(),
+        },
+        _meta: { securitySchemes: security },
+        annotations,
+      },
+      async ({ action, id, query, body }) => {
+        const def = actions[action];
+        let path = def.path;
+        if (path.includes(":id")) {
+          if (id === undefined) {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: "This action requires id." }],
+            };
+          }
+          path = path.replace(":id", encodeURIComponent(String(id)));
+        }
+        if (query) {
+          const qs = new URLSearchParams(query).toString();
+          if (qs) path += (path.includes("?") ? "&" : "?") + qs;
+        }
+        const options: RequestInit =
+          def.method === "GET"
+            ? {}
+            : {
+                method: def.method,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(body ?? {}),
+              };
+        return result(await local(path, options, token));
+      },
+    );
+  }
+
+  const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
+  const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false };
+  const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false };
+
+  // ---- Leitura: produtos, estoque e cardápio ----
+  registerActionTool(
+    "aura_products",
+    "Read Aura products, inventory and menu",
+    "Read Aura products, stock and menu: list/search products, get by id/barcode/SKU, cashier catalog, snapshot, batches, logs, menu items, categories and inventory (list/search/by barcode/restock history). Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      list: { method: "GET", path: "/api/products" },
+      get: { method: "GET", path: "/api/products/:id" },
+      search: { method: "GET", path: "/api/inventory/search" },
+      menu_search: { method: "GET", path: "/api/menu/search" },
+      barcode: { method: "GET", path: "/api/products/barcode/:id" },
+      sku: { method: "GET", path: "/api/products/sku/:id" },
+      cashier_items: { method: "GET", path: "/api/products/cashier-items" },
+      snapshot: { method: "GET", path: "/api/products/snapshot" },
+      batches: { method: "GET", path: "/api/products/:id/batches" },
+      logs: { method: "GET", path: "/api/products/:id/logs" },
+      menu_items: { method: "GET", path: "/api/menu-items" },
+      categories: { method: "GET", path: "/api/categories" },
+      inventory: { method: "GET", path: "/api/inventory" },
+      inventory_barcode: { method: "GET", path: "/api/inventory/barcode/:id" },
+      inventory_restocks: { method: "GET", path: "/api/inventory/:id/restocks" },
+      all_restocks: { method: "GET", path: "/api/inventory-restocks" },
+    },
+  );
+
+  // ---- Leitura: vendas, tickets, serviços e fila ----
+  registerActionTool(
+    "aura_sales",
+    "Read Aura sales, tickets, services and queue",
+    "Read Aura sales and service desk: list sales, ticket/command by number, financial transactions, cash register history, services and queue state. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      list: { method: "GET", path: "/api/sales" },
+      ticket: { method: "GET", path: "/api/tickets/:id" },
+      transactions: { method: "GET", path: "/api/transactions" },
+      cash_registers_history: { method: "GET", path: "/api/cash-registers/history" },
+      services: { method: "GET", path: "/api/services" },
+      service: { method: "GET", path: "/api/services/:id" },
+      queue_state: { method: "GET", path: "/api/queue/state" },
+    },
+  );
+
+  // ---- Leitura: caixa ----
+  registerActionTool(
+    "aura_cash_register",
+    "Read Aura cash register",
+    "Read the Aura cash register: currently open register, closings pending review and register history. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      open: { method: "GET", path: "/api/cash-register/open" },
+      pending_review: { method: "GET", path: "/api/cash-register/pending-review" },
+      history: { method: "GET", path: "/api/cash-registers/history" },
+    },
+  );
+
+  // ---- Leitura: financeiro e fiscal ----
+  registerActionTool(
+    "aura_finance",
+    "Read Aura finance and fiscal",
+    "Read Aura finance and fiscal data: financial transactions, COGS/costs, fiscal settings, fiscal logs and fiscal history. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      transactions: { method: "GET", path: "/api/transactions" },
+      cogs: { method: "GET", path: "/api/financial/cogs" },
+      fiscal_settings: { method: "GET", path: "/api/fiscal/settings" },
+      fiscal_logs: { method: "GET", path: "/api/fiscal/logs" },
+      fiscal_history: { method: "GET", path: "/api/fiscal/history" },
+    },
+  );
+
+  // ---- Leitura: ponto ----
+  registerActionTool(
+    "aura_time_clock",
+    "Read Aura time clock",
+    "Read Aura time clock: own history, current status and history by user (owner). Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      history: { method: "GET", path: "/api/time-clock/history" },
+      status: { method: "GET", path: "/api/time-clock/status" },
+      user_history: { method: "GET", path: "/api/admin/time-clock/history/:id" },
+    },
+  );
+
+  // ---- Leitura: empresas e contas-filiais ----
+  registerActionTool(
+    "aura_enterprises",
+    "Read Aura enterprises and account branches",
+    "Read Aura establishments: own enterprises, all enterprises (system owner) and subordinate account branches (master account). Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      mine: { method: "GET", path: "/api/my-enterprises" },
+      all: { method: "GET", path: "/api/admin/enterprises" },
+      account_branches: { method: "GET", path: "/api/admin/account-branches" },
+    },
+  );
+
+  // ---- Leitura: sistema, saúde e configurações ----
+  registerActionTool(
+    "aura_system",
+    "Read Aura system, health and settings",
+    "Read Aura system status: public health, API health, enterprise settings, database backup config/status, MCP compatibility status, variable-income upstream health and labels bridge status. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      health: { method: "GET", path: "/health" },
+      api_health: { method: "GET", path: "/api/health" },
+      settings: { method: "GET", path: "/api/settings" },
+      database_config: { method: "GET", path: "/api/database/config" },
+      database_status: { method: "GET", path: "/api/database/status" },
+      mcp_compatibility: { method: "GET", path: "/api/mcp/compatibility/status" },
+      variable_income_health: { method: "GET", path: "/api/renda-variavel/health" },
+      labels_status: { method: "GET", path: "/api/labels/status" },
+    },
+  );
+
+  // ---- Leitura: backups ----
+  registerActionTool(
+    "aura_backups",
+    "Read Aura backups",
+    "Read Aura backups (system owner only): backup status, saved backup list, export and download by filename (id). Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      status: { method: "GET", path: "/api/backup/status" },
+      list: { method: "GET", path: "/api/backup/list" },
+      export: { method: "GET", path: "/api/backup/export" },
+      download: { method: "GET", path: "/api/backup/download/:id" },
+    },
+  );
+
+  // ---- Leitura: crédito interno ----
+  registerActionTool(
+    "aura_credit_internal",
+    "Read Aura internal credit",
+    "Read Aura internal credit (master account): rules/status, credit customers, cashier customer lookup, customer detail, summary, customer term and current legal rate. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      status: { method: "GET", path: "/api/credit-internal/status" },
+      customers: { method: "GET", path: "/api/credit-internal/customers" },
+      cashier_customers: { method: "GET", path: "/api/credit-internal/cashier/customers" },
+      customer: { method: "GET", path: "/api/credit-internal/customers/:id" },
+      summary: { method: "GET", path: "/api/credit-internal/summary" },
+      term: { method: "GET", path: "/api/credit-internal/customers/:id/term" },
+      legal_rate: { method: "GET", path: "/api/credit-internal/legal-rate" },
+    },
+  );
+
+  // ---- Leitura: auditoria ----
+  registerActionTool(
+    "aura_audit",
+    "Read Aura audit",
+    "Read Aura audit events and database parity (admin/MCP claims). Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      events: { method: "GET", path: "/api/audit/events" },
+      db_parity: { method: "GET", path: "/api/audit/db-parity" },
+    },
+  );
+
+  // ---- Leitura: usuário e sessões ----
+  registerActionTool(
+    "aura_auth",
+    "Read Aura user and sessions",
+    "Read the authenticated Aura user and their active sessions. Read-only. Login/logout/password are intentionally NOT exposed here: MCP authenticates with OAuth.",
+    READ_SECURITY,
+    READ,
+    {
+      me: { method: "GET", path: "/api/user" },
+      sessions: { method: "GET", path: "/api/auth/sessions" },
+    },
+  );
+
+  // ---- Leitura: IA de marketing (provedores, memória, integrações) ----
+  registerActionTool(
+    "aura_marketing_ai",
+    "Read Aura marketing AI providers, memory and integrations",
+    "Read Marketing Hub AI configuration: configured providers, provider models, agent operational memory, data-privacy policy and integration status. Read-only.",
+    READ_SECURITY,
+    READ,
+    {
+      providers: { method: "GET", path: "/api/marketing/ai/providers" },
+      models: { method: "GET", path: "/api/marketing/ai/models" },
+      memory: { method: "GET", path: "/api/marketing/ai/memory" },
+      privacy: { method: "GET", path: "/api/marketing/ai/privacy" },
+      integrations: { method: "GET", path: "/api/marketing/integrations" },
+    },
+  );
+
+  // ---- Escrita: produtos, estoque e cardápio ----
+  registerActionTool(
+    "aura_manage_products",
+    "Manage Aura products, inventory and menu",
+    "Create/update/delete Aura products, batches, inventory items and menu adjustments. Mutating; requires aura.execute. WARNING: clear_all deletes ALL products and zero_quantities zeroes every quantity — both are destructive and irreversible.",
+    EXECUTE_SECURITY,
+    DESTRUCTIVE,
+    {
+      create_product: { method: "POST", path: "/api/products" },
+      update_product: { method: "PUT", path: "/api/products/:id" },
+      delete_product: { method: "DELETE", path: "/api/products/:id" },
+      clear_all: { method: "DELETE", path: "/api/products" },
+      restore: { method: "POST", path: "/api/products/restore" },
+      zero_quantities: { method: "POST", path: "/api/products/zero-quantities" },
+      swap_codigo: { method: "POST", path: "/api/products/swap-codigo" },
+      check_duplicate: { method: "POST", path: "/api/products/check-duplicate" },
+      deduct: { method: "POST", path: "/api/products/:id/deduct" },
+      create_batch: { method: "POST", path: "/api/products/:id/batches" },
+      update_batch: { method: "PUT", path: "/api/batches/:id" },
+      delete_batch: { method: "DELETE", path: "/api/batches/:id" },
+      adjust_menu_item: { method: "PATCH", path: "/api/menu-items/:id/adjust" },
+      create_inventory: { method: "POST", path: "/api/inventory" },
+      delete_inventory: { method: "DELETE", path: "/api/inventory/:id" },
+      restock_inventory: { method: "POST", path: "/api/inventory/:id/restock" },
+      log_inventory: { method: "POST", path: "/api/inventory/log" },
+    },
+  );
+
+  // ---- Escrita: vendas, tickets e transações ----
+  registerActionTool(
+    "aura_manage_sales",
+    "Manage Aura sales, tickets and transactions",
+    "Create real Aura sales (deducts stock, posts finance), cancel sales, emit fiscal documents, create tickets/commands and manage financial transactions. Real money operations. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      create_sale: { method: "POST", path: "/api/sales" },
+      cancel_sale: { method: "POST", path: "/api/sales/:id/cancel" },
+      emit_fiscal: { method: "POST", path: "/api/sales/:id/emit-fiscal" },
+      create_ticket: { method: "POST", path: "/api/tickets" },
+      add_ticket_items: { method: "POST", path: "/api/tickets/:id/items" },
+      create_transaction: { method: "POST", path: "/api/transactions" },
+      delete_transaction: { method: "DELETE", path: "/api/transactions/:id" },
+    },
+  );
+
+  // ---- Escrita: caixa ----
+  registerActionTool(
+    "aura_manage_cash_register",
+    "Manage Aura cash register",
+    "Open, adjust, close and review the Aura cash register. Real money operations. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      open: { method: "POST", path: "/api/cash-register/open" },
+      adjust: { method: "POST", path: "/api/cash-register/adjust" },
+      close: { method: "POST", path: "/api/cash-register/close" },
+      review: { method: "POST", path: "/api/cash-register/review" },
+    },
+  );
+
+  // ---- Escrita: fiscal ----
+  registerActionTool(
+    "aura_manage_fiscal",
+    "Manage Aura fiscal settings and emission",
+    "Save Aura fiscal settings and emit fiscal documents (admin). Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      save_settings: { method: "POST", path: "/api/fiscal/settings" },
+      emitir: { method: "POST", path: "/api/fiscal/emitir/:id" },
+    },
+  );
+
+  // ---- Escrita: serviços e fila ----
+  registerActionTool(
+    "aura_manage_services_queue",
+    "Manage Aura services and queue",
+    "Create/update/delete Aura services and operate the service queue (next/prev/reset/set). Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      create_service: { method: "POST", path: "/api/services" },
+      update_service: { method: "PUT", path: "/api/services/:id" },
+      delete_service: { method: "DELETE", path: "/api/services/:id" },
+      queue_next: { method: "POST", path: "/api/queue/next" },
+      queue_prev: { method: "POST", path: "/api/queue/prev" },
+      queue_reset: { method: "POST", path: "/api/queue/reset" },
+      queue_set: { method: "POST", path: "/api/queue/set" },
+    },
+  );
+
+  // ---- Escrita: ponto ----
+  registerActionTool(
+    "aura_manage_time_clock",
+    "Manage Aura time clock",
+    "Register Aura time clock entries (in/out/pause, with fingerprint when configured). Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      register: { method: "POST", path: "/api/time-clock/register" },
+    },
+  );
+
+  // ---- Escrita: empresas e contas-filiais ----
+  registerActionTool(
+    "aura_manage_enterprises",
+    "Manage Aura enterprises and account branches",
+    "Create/select/update/delete Aura establishments and manage subordinate account branches (master account). Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      create_mine: { method: "POST", path: "/api/my-enterprises" },
+      select_mine: { method: "PUT", path: "/api/my-enterprises/:id/select" },
+      create: { method: "POST", path: "/api/admin/enterprises" },
+      update: { method: "PUT", path: "/api/admin/enterprises/:id" },
+      update_status: { method: "PUT", path: "/api/admin/enterprises/:id/status" },
+      delete: { method: "DELETE", path: "/api/admin/enterprises/:id" },
+      create_account_branch: { method: "POST", path: "/api/admin/account-branches" },
+      link_account_branch: { method: "POST", path: "/api/admin/account-branches/link-existing" },
+      update_account_branch: { method: "PATCH", path: "/api/admin/account-branches/:id" },
+      delete_account_branch: { method: "DELETE", path: "/api/admin/account-branches/:id" },
+    },
+  );
+
+  // ---- Escrita: configurações e sistema ----
+  registerActionTool(
+    "aura_manage_settings",
+    "Manage Aura settings and system",
+    "Save Aura enterprise settings, trigger a database backup to Google Drive, run an MCP compatibility check and report a runtime event. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      save_settings: { method: "POST", path: "/api/settings" },
+      database_backup: { method: "POST", path: "/api/database/backup" },
+      mcp_compatibility_check: { method: "POST", path: "/api/mcp/compatibility/check" },
+      report_runtime_event: { method: "POST", path: "/api/runtime/event" },
+    },
+  );
+
+  // ---- Escrita: backups ----
+  registerActionTool(
+    "aura_manage_backups",
+    "Manage Aura backups",
+    "Create, import and restore Aura backups (system owner only). WARNING: restore replaces current data. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    DESTRUCTIVE,
+    {
+      save: { method: "POST", path: "/api/backup/save" },
+      import: { method: "POST", path: "/api/backup/import" },
+      restore_file: { method: "POST", path: "/api/backup/restore/:id" },
+      restore_auto: { method: "POST", path: "/api/backup/restore-auto" },
+    },
+  );
+
+  // ---- Escrita: crédito interno ----
+  registerActionTool(
+    "aura_manage_credit_internal",
+    "Manage Aura internal credit",
+    "Manage Aura internal credit customers (master account): create customer, post purchase/payment, exceptional limit authorization, delete customer and sign the contract. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      create_customer: { method: "POST", path: "/api/credit-internal/customers" },
+      add_purchase: { method: "POST", path: "/api/credit-internal/customers/:id/purchases" },
+      add_payment: { method: "POST", path: "/api/credit-internal/customers/:id/payments" },
+      authorize: { method: "POST", path: "/api/credit-internal/customers/:id/authorization" },
+      delete_customer: { method: "DELETE", path: "/api/credit-internal/customers/:id" },
+      sign: { method: "POST", path: "/api/credit-internal/customers/:id/signature" },
+    },
+  );
+
+  // ---- Escrita: etiquetas ----
+  registerActionTool(
+    "aura_manage_labels",
+    "Manage Aura labels",
+    "Send a label print job to the Aura Windows labels bridge. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      print: { method: "POST", path: "/api/labels/print" },
+    },
+  );
+
+  // ---- Escrita: IA de marketing (geração, revisão, automações, Muse, browser) ----
+  registerActionTool(
+    "aura_manage_marketing_ai",
+    "Manage Aura marketing AI, automations and Muse bridge",
+    "Marketing Hub AI writes: update/delete records, save agent memory, test a provider, generate content and growth queues, score opportunities, review content (PAE/CTA/link checklist), create/update/delete/run automations, configure/test the Muse bridge, queue Muse tasks and mark a browser job as awaiting login. Mutating; requires aura.execute.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      update_record: { method: "PATCH", path: "/api/marketing/records/:id" },
+      delete_record: { method: "DELETE", path: "/api/marketing/records/:id" },
+      update_memory: { method: "POST", path: "/api/marketing/ai/memory" },
+      test_provider: { method: "POST", path: "/api/marketing/ai/test" },
+      generate_content: { method: "POST", path: "/api/marketing/ai/generate-content" },
+      generate_growth_queue: { method: "POST", path: "/api/marketing/ai/generate-growth-queue" },
+      score_opportunity: { method: "POST", path: "/api/marketing/ai/score-opportunity" },
+      review_content: { method: "POST", path: "/api/marketing/ai/review-content" },
+      create_automation: { method: "POST", path: "/api/marketing/automations" },
+      update_automation: { method: "PATCH", path: "/api/marketing/automations/:id" },
+      delete_automation: { method: "DELETE", path: "/api/marketing/automations/:id" },
+      muse_connect: { method: "POST", path: "/api/marketing/ai/muse/connect" },
+      muse_test: { method: "POST", path: "/api/marketing/ai/muse/test" },
+      create_muse_task: { method: "POST", path: "/api/marketing/ai/muse/tasks" },
+      browser_job_awaiting_login: { method: "POST", path: "/api/marketing/browser-jobs/:id/awaiting-login" },
+    },
+  );
+
+  // ---- Escrita: sessões e usuários (admin) ----
+  registerActionTool(
+    "aura_manage_auth",
+    "Manage Aura sessions and users",
+    "Revoke Aura sessions, register employees and delete users (system owner). Mutating; requires aura.execute. Login/logout/password are intentionally NOT exposed here: MCP authenticates with OAuth.",
+    EXECUTE_SECURITY,
+    WRITE,
+    {
+      revoke_session: { method: "DELETE", path: "/api/auth/sessions/:id" },
+      revoke_other_sessions: { method: "POST", path: "/api/auth/sessions/revoke-others" },
+      register_barber: { method: "POST", path: "/api/admin/register-barber" },
+      delete_user: { method: "DELETE", path: "/api/admin/users/:id" },
+    },
+  );
+
   server.registerTool(
     "get_aura_capabilities",
     {
@@ -582,10 +1088,10 @@ function createServer(token: string) {
       production: true,
       controlSurface: "MCP",
       scopes: ["aura.read", "aura.execute"],
-      tools: ["get_conduct_status", "get_profile", "get_observability", "get_runtime_status", "get_database_status", "get_universal_status", "get_google_drive_status", "get_aura_capabilities", "read_api", "execute_api", "marketing_get_overview", "marketing_get_analytics", "marketing_get_activity", "marketing_get_pillar_status", "marketing_list_records", "marketing_create_record", "marketing_run_agent", "marketing_list_agent_runs", "marketing_list_automations", "marketing_run_automation", "marketing_get_muse_tasks", "marketing_complete_muse_task", "marketing_get_muse_status", "marketing_get_browser_sessions", "marketing_list_browser_jobs", "marketing_queue_browser_action", "marketing_claim_browser_job", "marketing_complete_browser_job", "marketing_report_browser_session"],
-      apiEndpoints: ["POST /api/labels/print","GET /api/labels/status","GET /api/db/status","GET /api/inventory/search","GET /api/menu/search","GET /api/admin/monitoring","DELETE /api/admin/users/:id","POST /api/admin/register-barber","GET /api/my-enterprises","POST /api/my-enterprises","PUT /api/my-enterprises/:id/select","GET /api/admin/enterprises","POST /api/admin/enterprises","PUT /api/admin/enterprises/:id","PUT /api/admin/enterprises/:id/status","DELETE /api/admin/enterprises/:id","GET /api/settings","POST /api/settings","POST /api/public/upload","POST /api/admin/upload","GET /api/download/app","GET /api/windows/stream","GET /api/fiscal/settings","POST /api/fiscal/settings","GET /api/fiscal/logs","POST /api/fiscal/emitir/:saleId","GET /api/fiscal/history","GET /api/categories","POST /api/inventory","GET /api/inventory","GET /api/inventory/barcode/:barcode","DELETE /api/inventory/:id","POST /api/inventory/:id/restock","GET /api/inventory/:id/restocks","GET /api/inventory-restocks","GET /api/products","GET /api/products/cashier-items","GET /api/products/barcode/:barcode","GET /api/products/sku/:sku","GET /api/products/:id","POST /api/products/swap-codigo","POST /api/products/check-duplicate","POST /api/products","PUT /api/products/:id","DELETE /api/products","GET /api/products/snapshot","POST /api/products/restore","POST /api/products/zero-quantities","DELETE /api/products/:id","GET /api/products/:id/batches","POST /api/products/:id/batches","PUT /api/batches/:id","DELETE /api/batches/:id","POST /api/products/:id/deduct","GET /api/products/:id/logs","GET /api/menu-items","PATCH /api/menu-items/:id/adjust","GET /api/cash-register/open","POST /api/cash-register/open","POST /api/cash-register/adjust","POST /api/cash-register/close","POST /api/sales","GET /api/cash-registers/history","GET /api/sales","POST /api/sales/:id/cancel","POST /api/sales/:id/emit-fiscal","GET /api/transactions","POST /api/transactions","DELETE /api/transactions/:id","POST /api/inventory/log","POST /api/tickets/:id/items","GET /api/time-clock/history","GET /api/admin/time-clock/history/:userId","GET /api/time-clock/status","POST /api/time-clock/register","POST /api/auth/register-fingerprint","GET /api/tickets/:number","GET /api/backup/status","GET /api/backup/export","POST /api/backup/save","GET /api/backup/list","GET /api/backup/download/:filename","POST /api/backup/import","POST /api/backup/restore/:filename","POST /api/backup/restore-auto","GET /api/marketing/overview","GET /api/marketing/records","POST /api/marketing/records","PATCH /api/marketing/records/:id","DELETE /api/marketing/records/:id","GET /api/marketing/ai/providers","GET /api/marketing/ai/models","GET /api/marketing/ai/runs","GET /api/marketing/ai/memory","POST /api/marketing/ai/memory","POST /api/marketing/ai/chat","POST /api/marketing/ai/test","GET /api/marketing/ai/muse/status","POST /api/marketing/ai/muse/connect","POST /api/marketing/ai/muse/test","GET /api/marketing/ai/muse/tasks","POST /api/marketing/ai/muse/tasks","POST /api/marketing/ai/muse/tasks/:id/result","GET /api/marketing/events","GET /api/marketing/activity","GET /api/marketing/analytics","GET /api/marketing/integrations","GET /api/marketing/automations","POST /api/marketing/automations","PATCH /api/marketing/automations/:id","DELETE /api/marketing/automations/:id","POST /api/marketing/automations/:id/run","POST /api/marketing/ai/generate-content","POST /api/marketing/ai/generate-growth-queue","POST /api/marketing/ai/score-opportunity","POST /api/marketing/ai/review-content","GET /api/marketing/pillar-status","GET /api/marketing/browser-sessions","POST /api/marketing/browser-sessions/:network/report","GET /api/marketing/browser-jobs","POST /api/marketing/browser-jobs","POST /api/marketing/browser-jobs/:id/claim","POST /api/marketing/browser-jobs/:id/complete","POST /api/marketing/browser-jobs/:id/awaiting-login"],
-      totalApiOperations: 124,
-      note: "execute_api is the universal authenticated execution surface for Aura /api endpoints; aura.execute is required for mutations.",
+      tools: ["get_conduct_status", "get_profile", "get_observability", "get_runtime_status", "get_database_status", "get_universal_status", "get_google_drive_status", "read_api", "execute_api", "marketing_get_overview", "marketing_get_analytics", "marketing_get_activity", "marketing_get_pillar_status", "marketing_list_records", "marketing_create_record", "marketing_run_agent", "marketing_list_agent_runs", "marketing_list_automations", "marketing_run_automation", "marketing_get_muse_tasks", "marketing_complete_muse_task", "marketing_get_muse_status", "marketing_get_browser_sessions", "marketing_list_browser_jobs", "marketing_queue_browser_action", "marketing_claim_browser_job", "marketing_complete_browser_job", "marketing_report_browser_session", "aura_products", "aura_sales", "aura_cash_register", "aura_finance", "aura_time_clock", "aura_enterprises", "aura_system", "aura_backups", "aura_credit_internal", "aura_audit", "aura_auth", "aura_marketing_ai", "aura_manage_products", "aura_manage_sales", "aura_manage_cash_register", "aura_manage_fiscal", "aura_manage_services_queue", "aura_manage_time_clock", "aura_manage_enterprises", "aura_manage_settings", "aura_manage_backups", "aura_manage_credit_internal", "aura_manage_labels", "aura_manage_marketing_ai", "aura_manage_auth", "get_aura_capabilities"],
+      apiEndpoints: ["DELETE /api/admin/account-branches/:id","DELETE /api/admin/enterprises/:id","DELETE /api/admin/users/:id","DELETE /api/auth/sessions/:sessionId","DELETE /api/batches/:id","DELETE /api/credit-internal/customers/:id","DELETE /api/inventory/:id","DELETE /api/marketing/automations/:id","DELETE /api/marketing/records/:id","DELETE /api/products","DELETE /api/products/:id","DELETE /api/services/:id","DELETE /api/transactions/:id","GET /api/*","GET /api/admin/account-branches","GET /api/admin/enterprises","GET /api/admin/monitoring","GET /api/admin/registration-documents/:filename","GET /api/admin/time-clock/history/:userId","GET /api/audit/db-parity","GET /api/audit/events","GET /api/auth/sessions","GET /api/backup/download/:filename","GET /api/backup/export","GET /api/backup/list","GET /api/backup/status","GET /api/cash-register/open","GET /api/cash-register/pending-review","GET /api/cash-registers/history","GET /api/categories","GET /api/credit-internal/cashier/customers","GET /api/credit-internal/customers","GET /api/credit-internal/customers/:id","GET /api/credit-internal/customers/:id/term","GET /api/credit-internal/legal-rate","GET /api/credit-internal/status","GET /api/credit-internal/summary","GET /api/database/config","GET /api/database/status","GET /api/db/status","GET /api/download/app","GET /api/financial/cogs","GET /api/fiscal/history","GET /api/fiscal/logs","GET /api/fiscal/settings","GET /api/google-drive/status","GET /api/health","GET /api/inventory","GET /api/inventory-restocks","GET /api/inventory/:id/restocks","GET /api/inventory/barcode/:barcode","GET /api/inventory/search","GET /api/labels/status","GET /api/marketing/activity","GET /api/marketing/ai/memory","GET /api/marketing/ai/models","GET /api/marketing/ai/muse/status","GET /api/marketing/ai/muse/tasks","GET /api/marketing/ai/privacy","GET /api/marketing/ai/providers","GET /api/marketing/ai/runs","GET /api/marketing/analytics","GET /api/marketing/automations","GET /api/marketing/browser-jobs","GET /api/marketing/browser-sessions","GET /api/marketing/events","GET /api/marketing/integrations","GET /api/marketing/overview","GET /api/marketing/pillar-status","GET /api/marketing/records","GET /api/mcp/compatibility/status","GET /api/menu-items","GET /api/menu/search","GET /api/my-enterprises","GET /api/products","GET /api/products/:id","GET /api/products/:id/batches","GET /api/products/:id/logs","GET /api/products/barcode/:barcode","GET /api/products/cashier-items","GET /api/products/sku/:sku","GET /api/products/snapshot","GET /api/queue/state","GET /api/renda-variavel/health","GET /api/runtime/observability","GET /api/runtime/status","GET /api/sales","GET /api/services","GET /api/settings","GET /api/tickets/:number","GET /api/time-clock/history","GET /api/time-clock/status","GET /api/transactions","GET /api/universal/status","GET /api/user","GET /api/windows/stream","PATCH /api/admin/account-branches/:id","PATCH /api/marketing/automations/:id","PATCH /api/marketing/records/:id","PATCH /api/menu-items/:id/adjust","POST /api/admin/account-branches","POST /api/admin/account-branches/link-existing","POST /api/admin/enterprises","POST /api/admin/register-barber","POST /api/admin/upload","POST /api/audit/e2e/cash","POST /api/auth/authorize-master","POST /api/auth/change-password","POST /api/auth/login","POST /api/auth/logout","POST /api/auth/register-fingerprint","POST /api/auth/sessions/revoke-others","POST /api/backup/import","POST /api/backup/restore*","POST /api/backup/restore-auto","POST /api/backup/restore/:filename","POST /api/backup/save","POST /api/cash-register/adjust","POST /api/cash-register/close","POST /api/cash-register/open","POST /api/cash-register/review","POST /api/categories","POST /api/credit-internal/customers","POST /api/credit-internal/customers/:id/authorization","POST /api/credit-internal/customers/:id/payments","POST /api/credit-internal/customers/:id/purchases","POST /api/credit-internal/customers/:id/signature","POST /api/database/backup","POST /api/fiscal/emitir/:saleId","POST /api/fiscal/settings","POST /api/inventory","POST /api/inventory/:id/restock","POST /api/inventory/log","POST /api/labels/print","POST /api/marketing/ai/chat","POST /api/marketing/ai/generate-content","POST /api/marketing/ai/generate-growth-queue","POST /api/marketing/ai/memory","POST /api/marketing/ai/muse/connect","POST /api/marketing/ai/muse/tasks","POST /api/marketing/ai/muse/tasks/:id/result","POST /api/marketing/ai/muse/test","POST /api/marketing/ai/review-content","POST /api/marketing/ai/score-opportunity","POST /api/marketing/ai/test","POST /api/marketing/automations","POST /api/marketing/automations/:id/run","POST /api/marketing/browser-jobs","POST /api/marketing/browser-jobs/:id/awaiting-login","POST /api/marketing/browser-jobs/:id/claim","POST /api/marketing/browser-jobs/:id/complete","POST /api/marketing/browser-sessions/:network/report","POST /api/marketing/records","POST /api/mcp/compatibility/check","POST /api/my-enterprises","POST /api/products","POST /api/products/:id/batches","POST /api/products/:id/deduct","POST /api/products/check-duplicate","POST /api/products/restore","POST /api/products/swap-codigo","POST /api/products/zero-quantities","POST /api/public/register","POST /api/public/upload","POST /api/queue/next","POST /api/queue/prev","POST /api/queue/reset","POST /api/queue/set","POST /api/runtime/event","POST /api/sales","POST /api/sales/:id/cancel","POST /api/sales/:id/emit-fiscal","POST /api/services","POST /api/settings","POST /api/tickets","POST /api/tickets/:id/items","POST /api/time-clock/register","POST /api/transactions","PUT /api/admin/enterprises/:id","PUT /api/admin/enterprises/:id/status","PUT /api/batches/:id","PUT /api/my-enterprises/:id/select","PUT /api/products/:id","PUT /api/services/:id"],
+      totalApiOperations: 184,
+      note: "Dedicated tools cover every real Aura /api operation by module (aura.read for reads, aura.execute for mutations); read_api/execute_api remain the universal fallback. Login/password, public self-registration, multipart uploads, the QA-only cash E2E test, binary downloads and the SSE marketing feed are intentionally not exposed as tools — see the header comment in the general-MCP section.",
     }),
   );
 
@@ -707,7 +1213,7 @@ export function registerAuraDirectMcp(app: Express) {
         result: {
           protocolVersion: String(req.body?.params?.protocolVersion ?? "2025-06-18"),
           capabilities: { tools: {} },
-          serverInfo: { name: "Aura System", version: "1.1.0" },
+          serverInfo: { name: "Aura System", version: "1.2.0" },
           instructions: "Public conformance surface for MCP Conduct Register.",
         },
       });
