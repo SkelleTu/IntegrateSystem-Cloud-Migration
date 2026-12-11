@@ -3,7 +3,7 @@ import { neonPool } from "./neon-db.js";
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { emitMarketingEvent, registerMarketingEventRoutes } from "./marketing-events.js";
 import { verifyMcpAccessToken } from "./mcp-oauth.js";
-import { getConnectedMuseUser } from "./marketing-muse-users.js";
+import { getConnectedMuseUser, registerMarketingMuseUserRoutes } from "./marketing-muse-users.js";
 
 type ProviderId = "huggingface" | "kilo" | "openai" | "gemini" | "openrouter" | "groq" | "cerebras" | "deepseek" | "mistral" | "nvidia" | "compatible" | "muse";
 type ProviderConfig = {
@@ -647,6 +647,12 @@ export function registerMarketingAIRoutes(
     emitMarketingEvent(enterpriseId, "marketing.muse.task.done", `Tarefa da Muse ${status === "done" ? "concluída" : "falhou"} (${String(row[2])}): ${resultText.slice(0, 150)}`, { taskId: id, status });
     return res.json({ task: { id, status, result: resultText, updatedAt: new Date(now).toISOString() } });
   });
+
+  // Login/logout por usuário Muse — as rotas de marketing-muse-users.ts
+  // (login, logout, usuário conectado, regras pareadas) só passam a
+  // existir quando registradas aqui; sem esta chamada a tela de login
+  // da MarketingHub e as tools MCP de usuário Muse retornariam 404.
+  registerMarketingMuseUserRoutes(app);
 
   // Tempo real (SSE + feed) — registrado uma única vez por processo; a
   // chamada feita a partir de marketing-sqlite.ts chega primeiro e vence.
