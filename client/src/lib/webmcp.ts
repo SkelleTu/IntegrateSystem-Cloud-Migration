@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: cdfeec7efde05f790f866e862f60c45de238872b)
 
 type WebMCPTool = {
   name: string;
@@ -427,6 +426,9 @@ export async function installAuraWebMCP(): Promise<() => void> {
       ai_runs: { method: "GET", path: p => "/api/marketing/ai/runs" + (q(p) ? "?" + q(p) : "") },
       automations: { method: "GET", path: () => "/api/marketing/automations" },
       muse_status: { method: "GET", path: () => "/api/marketing/ai/muse/status" },
+      muse_user: { method: "GET", path: () => "/api/marketing/ai/muse/user" },
+      muse_users: { method: "GET", path: () => "/api/marketing/ai/muse/users" },
+      muse_rules: { method: "GET", path: p => "/api/marketing/ai/muse/rules" + (q(p) ? "?" + q(p) : "") },
       muse_tasks: { method: "GET", path: p => "/api/marketing/ai/muse/tasks" + (q(p) ? "?" + q(p) : "") },
       pillar_status: { method: "GET", path: () => "/api/marketing/pillar-status" },
       browser_sessions: { method: "GET", path: () => "/api/marketing/browser-sessions" },
@@ -442,6 +444,9 @@ export async function installAuraWebMCP(): Promise<() => void> {
       run_automation: { method: "POST", path: p => "/api/marketing/automations/" + id(p, "automationId") + "/run", body: () => ({}) },
       create_automation: { method: "POST", path: () => "/api/marketing/automations", body: p => p },
       muse_connect: { method: "POST", path: () => "/api/marketing/ai/muse/connect", body: p => p },
+      muse_login: { method: "POST", path: () => "/api/marketing/ai/muse/login", body: p => p },
+      muse_logout: { method: "POST", path: () => "/api/marketing/ai/muse/logout", body: () => ({}) },
+      muse_transfer_rules: { method: "POST", path: () => "/api/marketing/ai/muse/rules/transfer", body: p => p },
       muse_test: { method: "POST", path: () => "/api/marketing/ai/muse/test", body: () => ({}) },
       muse_create_task: { method: "POST", path: () => "/api/marketing/ai/muse/tasks", body: p => p },
       muse_complete_task: { method: "POST", path: p => "/api/marketing/ai/muse/tasks/" + id(p, "taskId") + "/result", body: p => ({ result: p.result, status: p.status || "done" }) },
