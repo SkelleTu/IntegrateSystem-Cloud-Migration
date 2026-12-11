@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: cdfeec7efde05f790f866e862f60c45de238872b)
 
 type WebMCPTool = {
   name: string;
@@ -413,6 +414,41 @@ export async function installAuraWebMCP(): Promise<() => void> {
       import: { method: "POST", path: () => "/api/backup/import", body: p => p },
       restore_file: { method: "POST", path: p => "/api/backup/restore/" + encodeURIComponent(String(p.filename || "")), body: p => p },
       restore_auto: { method: "POST", path: () => "/api/backup/restore-auto", body: p => p },
+    }, true),
+  );
+
+  tools.push(
+    managedTool("aura_marketing", "Read the Aura Marketing Hub (Central de Marketing IA): overview KPIs, records, analytics, integrations, live activity, agent runs, automations, Muse bridge status and tasks, pillar rules and browser sessions/jobs. Read-only.", {
+      overview: { method: "GET", path: () => "/api/marketing/overview" },
+      records: { method: "GET", path: p => "/api/marketing/records" + (q(p) ? "?" + q(p) : "") },
+      analytics: { method: "GET", path: () => "/api/marketing/analytics" },
+      integrations: { method: "GET", path: () => "/api/marketing/integrations" },
+      activity: { method: "GET", path: () => "/api/marketing/activity" },
+      ai_runs: { method: "GET", path: p => "/api/marketing/ai/runs" + (q(p) ? "?" + q(p) : "") },
+      automations: { method: "GET", path: () => "/api/marketing/automations" },
+      muse_status: { method: "GET", path: () => "/api/marketing/ai/muse/status" },
+      muse_tasks: { method: "GET", path: p => "/api/marketing/ai/muse/tasks" + (q(p) ? "?" + q(p) : "") },
+      pillar_status: { method: "GET", path: () => "/api/marketing/pillar-status" },
+      browser_sessions: { method: "GET", path: () => "/api/marketing/browser-sessions" },
+      browser_jobs: { method: "GET", path: p => "/api/marketing/browser-jobs" + (q(p) ? "?" + q(p) : "") },
+    }, false),
+    managedTool("aura_manage_marketing", "Manage the Aura Marketing Hub: create records, run AI agents, generate content and growth queues, score opportunities, review content, manage automations and Muse bridge tasks, and queue/claim/complete browser actions. Browser actions only queue human-paced execution in the user's connected browser; nothing is executed by this call. Consequential.", {
+      create_record: { method: "POST", path: () => "/api/marketing/records", body: p => p },
+      run_agent: { method: "POST", path: () => "/api/marketing/ai/chat", body: p => p },
+      generate_content: { method: "POST", path: () => "/api/marketing/ai/generate-content", body: p => p },
+      generate_growth_queue: { method: "POST", path: () => "/api/marketing/ai/generate-growth-queue", body: p => p },
+      score_opportunity: { method: "POST", path: () => "/api/marketing/ai/score-opportunity", body: p => p },
+      review_content: { method: "POST", path: () => "/api/marketing/ai/review-content", body: p => p },
+      run_automation: { method: "POST", path: p => "/api/marketing/automations/" + id(p, "automationId") + "/run", body: () => ({}) },
+      create_automation: { method: "POST", path: () => "/api/marketing/automations", body: p => p },
+      muse_connect: { method: "POST", path: () => "/api/marketing/ai/muse/connect", body: p => p },
+      muse_test: { method: "POST", path: () => "/api/marketing/ai/muse/test", body: () => ({}) },
+      muse_create_task: { method: "POST", path: () => "/api/marketing/ai/muse/tasks", body: p => p },
+      muse_complete_task: { method: "POST", path: p => "/api/marketing/ai/muse/tasks/" + id(p, "taskId") + "/result", body: p => ({ result: p.result, status: p.status || "done" }) },
+      queue_browser_action: { method: "POST", path: () => "/api/marketing/browser-jobs", body: p => p },
+      claim_browser_job: { method: "POST", path: p => "/api/marketing/browser-jobs/" + id(p, "jobId") + "/claim", body: p => ({ executedBy: p.executedBy || "navegador conectado" }) },
+      complete_browser_job: { method: "POST", path: p => "/api/marketing/browser-jobs/" + id(p, "jobId") + "/complete", body: p => p },
+      report_browser_session: { method: "POST", path: p => "/api/marketing/browser-sessions/" + encodeURIComponent(String(p.network || "")) + "/report", body: p => p },
     }, true),
   );
 
