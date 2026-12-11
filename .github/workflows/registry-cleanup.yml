@@ -1,0 +1,72 @@
+name: Registry cleanup (daily)
+
+# Limpeza diária do Artifact Registry: mantém a imagem que está em
+# produção + a anterior (rollback) e apaga o resto (antigas e sem tag),
+# para o armazenamento ficar perto do nível gratuito (0,5 GiB) e o
+# custo ficar praticamente em zero. Cada deploy sobe ~366 MB, então
+# sem limpeza o registro cresce todo dia.
+#
+# Pré-requisitos: os mesmos secrets do deploy (GCP_WORKLOAD_IDENTITY_PROVIDER
+# e GCP_SERVICE_ACCOUNT, Workload Identity Federation).
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # 03:00 de Brasília, todo dia
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: registry-cleanup
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT_ID: river-clover-517021-b7
+  GCP_REGION: southamerica-east1
+  CLOUD_RUN_SERVICE: integratesystem-cloud-migration
+  REPO: cloud-run-source-deploy
+  IMAGE: integratesystem-cloud-migration
+  KEEP: "1" # além da produção, mantém só a imagem anterior (rollback)
+
+jobs:
+  cleanup:
+    name: Prune old images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Delete old images, keeping production and the previous one
+        run: |
+          set -euo pipefail
+          IMAGE_PATH="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${REPO}/${IMAGE}"
+          PROD_IMAGE="$(gcloud run services describe "${CLOUD_RUN_SERVICE}" --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --format='value(spec.template.spec.containers[0].image)')"
+          if [ -z "${PROD_IMAGE}" ]; then
+            echo "::error::Could not determine the production image. Aborting to avoid deleting it."
+            exit 1
+          fi
+          echo "Production image: ${PROD_IMAGE}"
+          mapfile -t DIGESTS < <(gcloud artifacts docker images list "${IMAGE_PATH}" --project "${GCP_PROJECT_ID}" --sort-by=~CREATE_TIME --format='value(DIGEST)')
+          echo "Found ${#DIGESTS[@]} images"
+          kept=0
+          for digest in "${DIGESTS[@]}"; do
+            img="${IMAGE_PATH}@${digest}"
+            if [ "${img}" = "${PROD_IMAGE}" ]; then
+              echo "KEEP (production): ${img}"
+              continue
+            fi
+            kept=$((kept+1))
+            if [ "${kept}" -le "${KEEP}" ]; then
+              echo "KEEP (recent #${kept}): ${img}"
+              continue
+            fi
+            echo "DELETE: ${img}"
+            gcloud artifacts docker images delete "${img}" --project "${GCP_PROJECT_ID}" --delete-tags --quiet
+          done
+          echo "Cleanup done."
