@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: f3d43f62f5bd108f1fcaecef1adbca1bc6b690b6)
 import type { Express, Request, Response } from "express";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -99,7 +100,7 @@ function createServer(token: string) {
     { name: "Aura System", version: "1.1.0" },
     {
       instructions:
-        "Direct ChatGPT control surface for Aura System. Read before mutation. Mutating operations require aura.execute.",
+        "Direct AI control surface for Aura System (ChatGPT, Muse / Meta AI and other MCP clients). Read before mutation. Mutating operations require aura.execute.",
     },
   );
 
@@ -284,6 +285,289 @@ function createServer(token: string) {
     },
   );
 
+
+  // ---- Central de Marketing IA (Aura) ----
+  // Leitura (aura.read). Escrita (aura.execute). As rotas novas do módulo
+  // aceitam sessão ou token MCP com escopo; as rotas legadas de registros
+  // usam o mesmo padrão Bearer de read_api/execute_api.
+
+  server.registerTool(
+    "marketing_get_overview",
+    {
+      title: "Get Marketing overview",
+      description: "Read the Marketing Hub overview: record totals by type and recent records. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/overview", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_get_analytics",
+    {
+      title: "Get Marketing analytics",
+      description: "Read marketing KPIs calculated from the enterprise records: totals by type/status, revenue/budget/lead/finance sums, product margin, leads by stage and content by date. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/analytics", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_get_activity",
+    {
+      title: "Get Marketing live activity",
+      description: "Read the unified live activity feed (last 30 events): agent runs, records, automations and browser jobs. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/activity", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_get_pillar_status",
+    {
+      title: "Get Marketing pillar status",
+      description: "Read the Marketing pillar rules (PAE, engagement caps, human pace, windows, affiliate products), today's counters and active platform locks. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/pillar-status", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_list_records",
+    {
+      title: "List Marketing records",
+      description: "List Marketing Hub records, optionally filtered by type (opportunity, product, brand, campaign, social, growth, community, content, audience, lead, finance, analytics, agent, automation). Read-only.",
+      inputSchema: { type: z.string().optional(), limit: z.number().int().min(1).max(200).optional() },
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ type, limit }) => {
+      const params = new URLSearchParams();
+      if (type) params.set("type", type);
+      if (limit) params.set("limit", String(limit));
+      const qs = params.toString();
+      return result(await local("/api/marketing/records" + (qs ? "?" + qs : ""), {}, token));
+    },
+  );
+
+  server.registerTool(
+    "marketing_create_record",
+    {
+      title: "Create Marketing record",
+      description: "Create a Marketing Hub record (type, title, status, payload). Mutating; requires aura.execute.",
+      inputSchema: { type: z.string(), title: z.string().max(180), status: z.string().optional(), payload: z.record(z.string(), z.unknown()).optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ type, title, status, payload }) => result(await local("/api/marketing/records", {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ type, title, status: status || "planned", payload: payload || {} }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_run_agent",
+    {
+      title: "Run Marketing AI agent",
+      description: "Run a Marketing Hub specialist agent (e.g. Market Research, Creative Director, Opportunity Scorer) with a message. The provider router applies the PAE pillar. Mutating; requires aura.execute.",
+      inputSchema: { agent: z.string(), message: z.string().max(12000), provider: z.string().optional(), model: z.string().optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ agent, message, provider, model }) => result(await local("/api/marketing/ai/chat", {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ agent, message, provider: provider || "auto", model }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_list_agent_runs",
+    {
+      title: "List Marketing agent runs",
+      description: "List recorded Marketing AI agent executions, optionally filtered by agent. Read-only.",
+      inputSchema: { agent: z.string().optional(), limit: z.number().int().min(1).max(50).optional() },
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ agent, limit }) => {
+      const params = new URLSearchParams();
+      if (agent) params.set("agent", agent);
+      if (limit) params.set("limit", String(limit));
+      const qs = params.toString();
+      return result(await local("/api/marketing/ai/runs" + (qs ? "?" + qs : ""), {}, token));
+    },
+  );
+
+  server.registerTool(
+    "marketing_list_automations",
+    {
+      title: "List Marketing automations",
+      description: "List Marketing Hub automations with schedule, mode (internal/api/browser) and last status. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/automations", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_run_automation",
+    {
+      title: "Run Marketing automation now",
+      description: "Execute a Marketing Hub automation immediately by numeric ID. Browser-mode automations only queue browser jobs; they never execute social actions directly. Mutating; requires aura.execute.",
+      inputSchema: { automationId: z.number().int().min(1) },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ automationId }) => result(await local(`/api/marketing/automations/${automationId}/run`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({}),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_get_muse_tasks",
+    {
+      title: "Get Muse bridge tasks",
+      description: "List tasks queued for Muse (Meta AI) in the Marketing Hub bridge, optionally filtered by status (queued, done, failed). Read-only.",
+      inputSchema: { status: z.string().optional(), limit: z.number().int().min(1).max(100).optional() },
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ status, limit }) => {
+      const params = new URLSearchParams();
+      if (status) params.set("status", status);
+      if (limit) params.set("limit", String(limit));
+      const qs = params.toString();
+      return result(await local("/api/marketing/ai/muse/tasks" + (qs ? "?" + qs : ""), {}, token));
+    },
+  );
+
+  server.registerTool(
+    "marketing_complete_muse_task",
+    {
+      title: "Complete Muse bridge task",
+      description: "Report the result of a Muse bridge task (done/failed). Authenticated by this MCP session (aura.execute). Mutating; requires aura.execute.",
+      inputSchema: { taskId: z.number().int().min(1), result: z.string().max(20000), status: z.enum(["done", "failed"]).optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ taskId, result: taskResult, status }) => result(await local(`/api/marketing/ai/muse/tasks/${taskId}/result`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ result: taskResult, status: status || "done" }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_get_muse_status",
+    {
+      title: "Get Muse connection status",
+      description: "Read the Muse Meta AI bridge status: configured or bridge mode, mode (mcp/compat), model and the 3 connection steps. Never returns keys. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/ai/muse/status", {}, token)),
+  );
+
+  // ---- Execução via navegador conectado ----
+  server.registerTool(
+    "marketing_get_browser_sessions",
+    {
+      title: "Get browser sessions",
+      description: "Read the connected-browser session status per social network (connected, expired or unknown). A session is authenticated once in the user's browser and stays saved. Read-only.",
+      inputSchema: {},
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async () => result(await local("/api/marketing/browser-sessions", {}, token)),
+  );
+
+  server.registerTool(
+    "marketing_list_browser_jobs",
+    {
+      title: "List browser jobs",
+      description: "List human-paced browser execution jobs (follow/unfollow/like/comment/reply/publish/repost) with status (queued, running, done, failed, awaiting_login). Read-only.",
+      inputSchema: { status: z.string().optional(), network: z.string().optional(), limit: z.number().int().min(1).max(100).optional() },
+      _meta: { securitySchemes: READ_SECURITY },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ status, network, limit }) => {
+      const params = new URLSearchParams();
+      if (status) params.set("status", status);
+      if (network) params.set("network", network);
+      if (limit) params.set("limit", String(limit));
+      const qs = params.toString();
+      return result(await local("/api/marketing/browser-jobs" + (qs ? "?" + qs : ""), {}, token));
+    },
+  );
+
+  server.registerTool(
+    "marketing_queue_browser_action",
+    {
+      title: "Queue browser action",
+      description: "Queue one human-like social action (follow, unfollow, like, comment, reply, publish, repost) for execution in the user's connected browser, at human pace (08:00-22:00 Brasilia, daily caps, one at a time per network). Nothing is executed by this call; the browser runner claims and executes it. Publishing requires an approved review. Mutating; requires aura.execute.",
+      inputSchema: { network: z.string(), action: z.string(), targetHandle: z.string().optional(), targetUrl: z.string().optional(), text: z.string().optional(), recordId: z.number().int().min(1).optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ network, action, targetHandle, targetUrl, text, recordId }) => result(await local("/api/marketing/browser-jobs", {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ network, action, targetHandle, targetUrl, text, recordId }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_claim_browser_job",
+    {
+      title: "Claim browser job",
+      description: "Claim the next queued browser job for execution in the connected browser. Enforces the human-pace window, daily caps, one running job per network and the TikTok follow lock. Mutating; requires aura.execute.",
+      inputSchema: { jobId: z.number().int().min(1), executedBy: z.string().optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ jobId, executedBy }) => result(await local(`/api/marketing/browser-jobs/${jobId}/claim`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ executedBy: executedBy || "navegador conectado" }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_complete_browser_job",
+    {
+      title: "Complete browser job",
+      description: "Report the real result of a browser job executed in the connected browser (done with proof link, or failed with the error). Records the execution in the agent run history and live feed. Mutating; requires aura.execute.",
+      inputSchema: { jobId: z.number().int().min(1), status: z.enum(["done", "failed"]), resultUrl: z.string().optional(), error: z.string().optional(), tiktokReverted: z.boolean().optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ jobId, status, resultUrl, error, tiktokReverted }) => result(await local(`/api/marketing/browser-jobs/${jobId}/complete`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ status, resultUrl, error, tiktokReverted }),
+    })),
+  );
+
+  server.registerTool(
+    "marketing_report_browser_session",
+    {
+      title: "Report browser session",
+      description: "Report the connected-browser session status for a network (connected or expired). When expired, pending jobs for that network become awaiting_login and nothing is executed until the user authenticates once in the browser. Mutating; requires aura.execute.",
+      inputSchema: { network: z.string(), status: z.enum(["connected", "expired"]), accountLabel: z.string().optional() },
+      _meta: { securitySchemes: EXECUTE_SECURITY },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ network, status, accountLabel }) => result(await local(`/api/marketing/browser-sessions/${network}/report`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ status, accountLabel }),
+    })),
+  );
+
   server.registerTool(
     "get_aura_capabilities",
     {
@@ -298,9 +582,9 @@ function createServer(token: string) {
       production: true,
       controlSurface: "MCP",
       scopes: ["aura.read", "aura.execute"],
-      tools: ["get_conduct_status", "get_profile", "get_observability", "get_runtime_status", "get_database_status", "get_universal_status", "get_google_drive_status", "get_aura_capabilities", "read_api", "execute_api"],
-      apiEndpoints: ["POST /api/labels/print","GET /api/labels/status","GET /api/db/status","GET /api/inventory/search","GET /api/menu/search","GET /api/admin/monitoring","DELETE /api/admin/users/:id","POST /api/admin/register-barber","GET /api/my-enterprises","POST /api/my-enterprises","PUT /api/my-enterprises/:id/select","GET /api/admin/enterprises","POST /api/admin/enterprises","PUT /api/admin/enterprises/:id","PUT /api/admin/enterprises/:id/status","DELETE /api/admin/enterprises/:id","GET /api/settings","POST /api/settings","POST /api/public/upload","POST /api/admin/upload","GET /api/download/app","GET /api/windows/stream","GET /api/fiscal/settings","POST /api/fiscal/settings","GET /api/fiscal/logs","POST /api/fiscal/emitir/:saleId","GET /api/fiscal/history","GET /api/categories","POST /api/inventory","GET /api/inventory","GET /api/inventory/barcode/:barcode","DELETE /api/inventory/:id","POST /api/inventory/:id/restock","GET /api/inventory/:id/restocks","GET /api/inventory-restocks","GET /api/products","GET /api/products/cashier-items","GET /api/products/barcode/:barcode","GET /api/products/sku/:sku","GET /api/products/:id","POST /api/products/swap-codigo","POST /api/products/check-duplicate","POST /api/products","PUT /api/products/:id","DELETE /api/products","GET /api/products/snapshot","POST /api/products/restore","POST /api/products/zero-quantities","DELETE /api/products/:id","GET /api/products/:id/batches","POST /api/products/:id/batches","PUT /api/batches/:id","DELETE /api/batches/:id","POST /api/products/:id/deduct","GET /api/products/:id/logs","GET /api/menu-items","PATCH /api/menu-items/:id/adjust","GET /api/cash-register/open","POST /api/cash-register/open","POST /api/cash-register/adjust","POST /api/cash-register/close","POST /api/sales","GET /api/cash-registers/history","GET /api/sales","POST /api/sales/:id/cancel","POST /api/sales/:id/emit-fiscal","GET /api/transactions","POST /api/transactions","DELETE /api/transactions/:id","POST /api/inventory/log","POST /api/tickets/:id/items","GET /api/time-clock/history","GET /api/admin/time-clock/history/:userId","GET /api/time-clock/status","POST /api/time-clock/register","POST /api/auth/register-fingerprint","GET /api/tickets/:number","GET /api/backup/status","GET /api/backup/export","POST /api/backup/save","GET /api/backup/list","GET /api/backup/download/:filename","POST /api/backup/import","POST /api/backup/restore/:filename","POST /api/backup/restore-auto"],
-      totalApiOperations: 85,
+      tools: ["get_conduct_status", "get_profile", "get_observability", "get_runtime_status", "get_database_status", "get_universal_status", "get_google_drive_status", "get_aura_capabilities", "read_api", "execute_api", "marketing_get_overview", "marketing_get_analytics", "marketing_get_activity", "marketing_get_pillar_status", "marketing_list_records", "marketing_create_record", "marketing_run_agent", "marketing_list_agent_runs", "marketing_list_automations", "marketing_run_automation", "marketing_get_muse_tasks", "marketing_complete_muse_task", "marketing_get_muse_status", "marketing_get_browser_sessions", "marketing_list_browser_jobs", "marketing_queue_browser_action", "marketing_claim_browser_job", "marketing_complete_browser_job", "marketing_report_browser_session"],
+      apiEndpoints: ["POST /api/labels/print","GET /api/labels/status","GET /api/db/status","GET /api/inventory/search","GET /api/menu/search","GET /api/admin/monitoring","DELETE /api/admin/users/:id","POST /api/admin/register-barber","GET /api/my-enterprises","POST /api/my-enterprises","PUT /api/my-enterprises/:id/select","GET /api/admin/enterprises","POST /api/admin/enterprises","PUT /api/admin/enterprises/:id","PUT /api/admin/enterprises/:id/status","DELETE /api/admin/enterprises/:id","GET /api/settings","POST /api/settings","POST /api/public/upload","POST /api/admin/upload","GET /api/download/app","GET /api/windows/stream","GET /api/fiscal/settings","POST /api/fiscal/settings","GET /api/fiscal/logs","POST /api/fiscal/emitir/:saleId","GET /api/fiscal/history","GET /api/categories","POST /api/inventory","GET /api/inventory","GET /api/inventory/barcode/:barcode","DELETE /api/inventory/:id","POST /api/inventory/:id/restock","GET /api/inventory/:id/restocks","GET /api/inventory-restocks","GET /api/products","GET /api/products/cashier-items","GET /api/products/barcode/:barcode","GET /api/products/sku/:sku","GET /api/products/:id","POST /api/products/swap-codigo","POST /api/products/check-duplicate","POST /api/products","PUT /api/products/:id","DELETE /api/products","GET /api/products/snapshot","POST /api/products/restore","POST /api/products/zero-quantities","DELETE /api/products/:id","GET /api/products/:id/batches","POST /api/products/:id/batches","PUT /api/batches/:id","DELETE /api/batches/:id","POST /api/products/:id/deduct","GET /api/products/:id/logs","GET /api/menu-items","PATCH /api/menu-items/:id/adjust","GET /api/cash-register/open","POST /api/cash-register/open","POST /api/cash-register/adjust","POST /api/cash-register/close","POST /api/sales","GET /api/cash-registers/history","GET /api/sales","POST /api/sales/:id/cancel","POST /api/sales/:id/emit-fiscal","GET /api/transactions","POST /api/transactions","DELETE /api/transactions/:id","POST /api/inventory/log","POST /api/tickets/:id/items","GET /api/time-clock/history","GET /api/admin/time-clock/history/:userId","GET /api/time-clock/status","POST /api/time-clock/register","POST /api/auth/register-fingerprint","GET /api/tickets/:number","GET /api/backup/status","GET /api/backup/export","POST /api/backup/save","GET /api/backup/list","GET /api/backup/download/:filename","POST /api/backup/import","POST /api/backup/restore/:filename","POST /api/backup/restore-auto","GET /api/marketing/overview","GET /api/marketing/records","POST /api/marketing/records","PATCH /api/marketing/records/:id","DELETE /api/marketing/records/:id","GET /api/marketing/ai/providers","GET /api/marketing/ai/models","GET /api/marketing/ai/runs","GET /api/marketing/ai/memory","POST /api/marketing/ai/memory","POST /api/marketing/ai/chat","POST /api/marketing/ai/test","GET /api/marketing/ai/muse/status","POST /api/marketing/ai/muse/connect","POST /api/marketing/ai/muse/test","GET /api/marketing/ai/muse/tasks","POST /api/marketing/ai/muse/tasks","POST /api/marketing/ai/muse/tasks/:id/result","GET /api/marketing/events","GET /api/marketing/activity","GET /api/marketing/analytics","GET /api/marketing/integrations","GET /api/marketing/automations","POST /api/marketing/automations","PATCH /api/marketing/automations/:id","DELETE /api/marketing/automations/:id","POST /api/marketing/automations/:id/run","POST /api/marketing/ai/generate-content","POST /api/marketing/ai/generate-growth-queue","POST /api/marketing/ai/score-opportunity","POST /api/marketing/ai/review-content","GET /api/marketing/pillar-status","GET /api/marketing/browser-sessions","POST /api/marketing/browser-sessions/:network/report","GET /api/marketing/browser-jobs","POST /api/marketing/browser-jobs","POST /api/marketing/browser-jobs/:id/claim","POST /api/marketing/browser-jobs/:id/complete","POST /api/marketing/browser-jobs/:id/awaiting-login"],
+      totalApiOperations: 124,
       note: "execute_api is the universal authenticated execution surface for Aura /api endpoints; aura.execute is required for mutations.",
     }),
   );
