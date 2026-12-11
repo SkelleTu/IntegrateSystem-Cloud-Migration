@@ -244,21 +244,34 @@ async function ensureMuseSchema() {
 export function getMuseStatus(enterpriseId?: number): {
   id: "muse"; name: string; configured: boolean; bridgeMode: boolean;
   baseUrl: string | null; model: string; mode: MuseMode; hasBridgeToken: boolean;
-  instructions: string[];
+  instructions: string[]; userConnected: boolean; mcpConnected: boolean;
 } {
   const configs = providerConfigs();
   const muse = configs.find((p) => p.id === "muse")!;
   const saved = enterpriseId ? museSettingsMemory.get(enterpriseId) : undefined;
+  // Correção do teste ao vivo (11/12/2026): um usuário Muse conectado via
+  // MCP já é uma Muse conectada — a IA opera a Aura pelo cliente MCP. Antes,
+  // "configured" só refletia o endpoint compatível por env (MUSE_BASE_URL +
+  // MUSE_API_KEY), então com o usuário Orquideas conectado o card ficava
+  // "Bridge — pendente" e o teste sempre devolvia 503. "configured" agora é
+  // verdadeiro quando há endpoint compatível OU usuário conectado via MCP.
+  // Sem nenhum dos dois, continua "bridge" (não configurado) — nada é
+  // inventado como conectado.
+  const user = enterpriseId ? getConnectedMuseUser(enterpriseId) : null;
+  const mcpConnected = Boolean(user && user.mode === "mcp");
+  const configured = muse.configured || mcpConnected;
   return {
     id: "muse",
     name: "Muse Meta AI",
-    configured: muse.configured,
-    bridgeMode: !muse.configured,
+    configured,
+    bridgeMode: !configured,
     baseUrl: muse.baseUrl || saved?.baseUrl || null,
     model: saved?.model || muse.model,
     mode: saved?.mode || "mcp",
     hasBridgeToken: Boolean(env("MUSE_BRIDGE_TOKEN")),
     instructions: MUSE_INSTRUCTIONS,
+    userConnected: Boolean(user),
+    mcpConnected,
   };
 }
 
@@ -530,8 +543,33 @@ export function registerMarketingAIRoutes(
   app.post("/api/marketing/ai/muse/test", isAuthenticated, async (req: any, res: Response) => {
     const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
     const muse = providerConfigs().find((p) => p.id === "muse");
+    // Correção do teste ao vivo (11/12/2026): o clique em "Testar conexão"
+    // não produzia NENHUM retorno visível — nem toast, nem evento no feed,
+    // nem mudança de status. Causas: (a) o 503 de "não configurada" não
+    // emitia evento para o feed; (b) um usuário conectado via MCP não
+    // contava como configurado, então o teste sempre falhava. Agora todo
+    // resultado do teste — sucesso ou falha — emite evento para o feed ao
+    // vivo, e o modo MCP com usuário conectado é um resultado real de
+    // sucesso: o vínculo do usuário foi autenticado (sessão/token MCP) e o
+    // conector existe; as chamadas de IA fluem pelo cliente Muse conectado
+    // ao /mcp, não por um endpoint no servidor.
+    const user = getConnectedMuseUser(enterpriseId);
+    if ((!muse || !muse.configured) && user && user.mode === "mcp") {
+      emitMarketingEvent(enterpriseId, "marketing.ai.run.finished",
+        `Muse Meta AI: teste de conexão OK via MCP — usuário ${user.displayName} conectado (conector ${user.connectorId}). As chamadas de IA fluem pelo cliente Muse conectado ao MCP /mcp.`,
+        { provider: "muse", mode: "mcp", userId: user.userId, connectorId: user.connectorId });
+      return res.json({
+        ok: true, provider: "muse", providerName: "Muse Meta AI", mode: "mcp",
+        model: user.model, userConnected: true,
+        user: { displayName: user.displayName, connectorId: user.connectorId },
+        message: `Muse conectada via MCP — usuário ${user.displayName} (conector ${user.connectorId}). As chamadas de IA fluem pelo cliente Muse conectado ao MCP /mcp.`,
+      });
+    }
     if (!muse || !muse.configured) {
-      return res.status(503).json({ ok: false, configured: false, message: "Muse não configurada: defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte a Muse ao MCP /mcp (modo MCP).", instructions: MUSE_INSTRUCTIONS });
+      emitMarketingEvent(enterpriseId, "marketing.ai.run.failed",
+        "Muse Meta AI: teste falhou — Muse não configurada. Defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte um usuário Muse ao MCP /mcp (modo MCP).",
+        { provider: "muse" });
+      return res.status(503).json({ ok: false, configured: false, userConnected: Boolean(user), message: "Muse não configurada: defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte a Muse ao MCP /mcp (modo MCP).", instructions: MUSE_INSTRUCTIONS });
     }
     try {
       const result = await complete(muse, [
@@ -539,10 +577,10 @@ export function registerMarketingAIRoutes(
         { role: "user", content: "Confirme que recebeu esta solicitação." },
       ]);
       emitMarketingEvent(enterpriseId, "marketing.ai.run.finished", `Muse Meta AI: teste de conexão OK (${result.model}).`, { provider: "muse", model: result.model });
-      return res.json({ ok: true, provider: "muse", providerName: muse.name, model: result.model, response: result.text, usage: result.usage });
+      return res.json({ ok: true, provider: "muse", providerName: muse.name, mode: "compat", model: result.model, userConnected: Boolean(user), response: result.text, usage: result.usage });
     } catch (error: any) {
       emitMarketingEvent(enterpriseId, "marketing.ai.run.failed", `Muse Meta AI: teste falhou — ${String(error?.message || error).slice(0, 200)}`, { provider: "muse" });
-      return res.status(502).json({ ok: false, configured: true, message: error?.message || "Teste da Muse falhou." });
+      return res.status(502).json({ ok: false, configured: true, userConnected: Boolean(user), message: error?.message || "Teste da Muse falhou." });
     }
   });
 

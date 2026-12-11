@@ -27,7 +27,7 @@ type MarketingRecord = {
 };
 type Overview = { totals: Record<string, number>; recent: MarketingRecord[] };
 type MuseUser = { userId: number; displayName: string; email: string | null; authMethod: string; mode: string; model: string; connectorId: string; status: string; connectedAt: string | null; disconnectedAt: string | null; lastSeenAt: string | null };
-type MuseStatus = { id: string; name: string; configured: boolean; bridgeMode: boolean; baseUrl: string | null; model: string; mode: string; hasBridgeToken: boolean; instructions: string[]; user: MuseUser | null; connected: boolean };
+type MuseStatus = { id: string; name: string; configured: boolean; bridgeMode: boolean; baseUrl: string | null; model: string; mode: string; hasBridgeToken: boolean; instructions: string[]; user: MuseUser | null; connected: boolean; userConnected: boolean; mcpConnected: boolean };
 type LiveEvent = { id: string; type: string; summary: string; createdAt: string };
 type Automation = { id: number; name: string; agent: string; prompt: string; targetType: string; intervalMinutes: number; enabled: boolean; executionMode: string; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null };
 type IntegrationItem = { id: string; name: string; detail: string; configured: boolean; status: string };
@@ -204,6 +204,10 @@ export default function MarketingHub() {
   const [museModel, setMuseModel] = useState("muse-spark-1.3");
   const [museBusy, setMuseBusy] = useState(false);
   const [museMsg, setMuseMsg] = useState("");
+  // Resultado do último "Testar conexão" (correção 11/12/2026): o clique
+  // não produzia retorno visível. Agora o resultado fica numa caixa
+  // destacada no card e no diálogo, com toast nos dois casos.
+  const [museTest, setMuseTest] = useState<{ ok: boolean; message: string; at: string } | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [liveOn, setLiveOn] = useState(false);
   const liveFallbackRef = useRef<number | null>(null);
@@ -365,14 +369,29 @@ export default function MarketingHub() {
     return () => { source?.close(); if (liveFallbackRef.current) window.clearInterval(liveFallbackRef.current); };
   }, [queryClient]);
   const testMuse = async () => {
-    setMuseBusy(true); setMuseMsg("");
+    // Correção do teste ao vivo (11/12/2026): antes, a falha só setava um
+    // texto pequeno (sem toast) e o servidor nem emitia evento para o feed —
+    // o clique parecia não fazer nada. Agora sucesso e falha mostram toast,
+    // caixa de resultado visível no card e no diálogo, e o servidor emite o
+    // evento para o feed ao vivo; o status é recarregado em seguida.
+    setMuseBusy(true); setMuseMsg(""); setMuseTest(null);
     try {
       const response = await fetch("/api/marketing/ai/muse/test", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.ok) throw new Error(data.message || "Teste da Muse falhou.");
-      setMuseMsg("Conexão Muse OK · " + (data.providerName || "Muse Meta AI") + " · " + (data.model || ""));
-      toast({ title: "Muse conectada", description: "Teste de conexão OK." });
-    } catch (error) { setMuseMsg(error instanceof Error ? error.message : "Falha no teste da Muse."); }
+      const okMessage = data.message || ("Conexão Muse OK · " + (data.providerName || "Muse Meta AI") + " · " + (data.model || ""));
+      setMuseMsg(okMessage);
+      setMuseTest({ ok: true, message: okMessage, at: new Date().toLocaleTimeString("pt-BR") });
+      toast({ title: "Muse conectada", description: okMessage });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/ai/muse/status"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/activity"] });
+    } catch (error) {
+      const failMessage = error instanceof Error ? error.message : "Falha no teste da Muse.";
+      setMuseMsg(failMessage);
+      setMuseTest({ ok: false, message: failMessage, at: new Date().toLocaleTimeString("pt-BR") });
+      toast({ title: "Teste da Muse falhou", description: failMessage, variant: "destructive" });
+      await queryClient.invalidateQueries({ queryKey: ["/api/marketing/activity"] });
+    }
     finally { setMuseBusy(false); }
   };
   // Login do usuário Muse: vincula A CONTA MUSE de quem está logado na Aura
@@ -677,7 +696,7 @@ export default function MarketingHub() {
               <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><Bot className="h-5 w-5 text-cyan-300" /> Muse Meta AI — ao vivo</CardTitle><p className="text-sm text-zinc-400">A IA do usuário conectada ao módulo. O status abaixo é real: vem do servidor, nunca é inventado.</p></CardHeader>
               <CardContent className="space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge className={museStatusQuery.data?.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data?.muse.configured ? "Conectada" : museStatusQuery.data?.muse ? "Bridge — pendente" : "Carregando…"}</Badge>
+                  <Badge className={museStatusQuery.data?.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data?.muse.configured ? (museStatusQuery.data.muse.user && museStatusQuery.data.muse.mode === "mcp" ? "Conectada via MCP" : "Conectada") : museStatusQuery.data?.muse ? "Bridge — pendente" : "Carregando…"}</Badge>
                   {museStatusQuery.data?.muse && <span className="text-xs text-zinc-400">Modo {museStatusQuery.data.muse.mode === "mcp" ? "MCP (/mcp)" : "endpoint compatível"} · modelo {museStatusQuery.data.muse.model}</span>}
                 </div>
                 {museStatusQuery.data?.muse?.user ? (
@@ -691,6 +710,7 @@ export default function MarketingHub() {
                 )}
                 {museStatusQuery.data?.muse && !museStatusQuery.data.muse.configured && <ol className="list-decimal space-y-1 pl-5 text-xs text-zinc-300">{museStatusQuery.data.muse.instructions.map((step, i) => <li key={i}>{step}</li>)}</ol>}
                 {museMsg && <p className="text-sm text-cyan-100">{museMsg}</p>}
+                {museTest && <div className={museTest.ok ? "rounded-xl border border-emerald-400/30 bg-emerald-400/10 p-3 text-sm text-emerald-100" : "rounded-xl border border-red-400/30 bg-red-400/10 p-3 text-sm text-red-100"}><p className="font-bold">{museTest.ok ? "Teste de conexão OK" : "Teste de conexão falhou"} · {museTest.at}</p><p className="mt-0.5 text-xs">{museTest.message}</p></div>}
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400" onClick={() => setMuseConnectOpen(true)}>{museStatusQuery.data?.muse?.user ? "Trocar usuário Muse" : "Conectar Muse"}</Button>
                   <Button size="sm" variant="outline" disabled={museBusy} className="border-white/15 text-white" onClick={testMuse}>{museBusy ? "Testando…" : "Testar conexão"}</Button>
@@ -837,7 +857,7 @@ export default function MarketingHub() {
           <div className="space-y-4">
             <Card className="border-white/10 bg-white/[0.035] text-white">
               <CardHeader><CardTitle className="text-lg">Conectores da operação</CardTitle><p className="text-sm text-zinc-400">Status real, lido do servidor (variáveis de ambiente no Render). Nenhum token ou senha é solicitado ou armazenado nesta tela.</p></CardHeader>
-              {museStatusQuery.data?.muse && <div className="mx-6 -mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4"><Bot className="h-5 w-5 text-cyan-300" /><div className="min-w-0 flex-1"><p className="font-bold">Muse Meta AI</p><p className="text-xs text-zinc-400">{museStatusQuery.data.muse.user ? `Usuário conectado: ${museStatusQuery.data.muse.user.displayName} · ` : "Sem usuário Muse conectado · "}{museStatusQuery.data.muse.configured ? "Conectada · " + museStatusQuery.data.muse.model : "Ponte aguardando configuração — conecte via MCP /mcp ou endpoint compatível."}</p></div><Badge className={museStatusQuery.data.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data.muse.configured ? "Configurado" : "Pendente"}</Badge><Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => setMuseConnectOpen(true)}>{museStatusQuery.data.muse.user ? "Trocar usuário Muse" : "Conectar Muse"}</Button>{museStatusQuery.data.muse.user && <Button size="sm" variant="outline" disabled={museBusy} className="border-red-400/30 text-red-200" onClick={logoutMuse}>Sair</Button>}</div>}
+              {museStatusQuery.data?.muse && <div className="mx-6 -mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4"><Bot className="h-5 w-5 text-cyan-300" /><div className="min-w-0 flex-1"><p className="font-bold">Muse Meta AI</p><p className="text-xs text-zinc-400">{museStatusQuery.data.muse.user ? `Usuário conectado: ${museStatusQuery.data.muse.user.displayName} · ` : "Sem usuário Muse conectado · "}{museStatusQuery.data.muse.configured ? (museStatusQuery.data.muse.user && museStatusQuery.data.muse.mode === "mcp" ? "Conectada via MCP · " + museStatusQuery.data.muse.model : "Conectada · " + museStatusQuery.data.muse.model) : "Ponte aguardando configuração — conecte via MCP /mcp ou endpoint compatível."}</p></div><Badge className={museStatusQuery.data.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data.muse.configured ? "Configurado" : "Pendente"}</Badge><Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => setMuseConnectOpen(true)}>{museStatusQuery.data.muse.user ? "Trocar usuário Muse" : "Conectar Muse"}</Button>{museStatusQuery.data.muse.user && <Button size="sm" variant="outline" disabled={museBusy} className="border-red-400/30 text-red-200" onClick={logoutMuse}>Sair</Button>}</div>}
               <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                 {integrationList.map((item) => { const Icon = item.icon; const real = (integrationsQuery.data?.integrations || []).find((x) => x.name.toLowerCase() === item.name.toLowerCase() || x.id === item.name.toLowerCase()); return <div key={item.name} className="flex items-start gap-3 rounded-xl border border-white/10 bg-black/20 p-4"><span className="rounded-lg bg-white/5 p-2 text-cyan-300"><Icon className="h-5 w-5" /></span><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="font-bold">{item.name}</p><Badge className={real?.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{real?.configured ? "Configurado" : "Pendente"}</Badge></div><p className="mt-1 text-xs text-zinc-400">{real?.detail || item.detail}</p></div></div>; })}
               </CardContent>
@@ -1008,6 +1028,7 @@ export default function MarketingHub() {
             <div className="space-y-2"><Label>Modelo</Label><Input value={museModel} onChange={(e) => setMuseModel(e.target.value)} placeholder="muse-spark-1.3" className="border-white/10 bg-black/30 text-white" /></div>
             <div className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs text-amber-100">Nunca cole chave, token ou senha nesta tela. As chaves vivem como variáveis secretas no Render.</div>
             {museMsg && <p className="text-sm text-cyan-100">{museMsg}</p>}
+            {museTest && <div className={museTest.ok ? "rounded-xl border border-emerald-400/30 bg-emerald-400/10 p-3 text-sm text-emerald-100" : "rounded-xl border border-red-400/30 bg-red-400/10 p-3 text-sm text-red-100"}><p className="font-bold">{museTest.ok ? "Teste de conexão OK" : "Teste de conexão falhou"} · {museTest.at}</p><p className="mt-0.5 text-xs">{museTest.message}</p></div>}
           </div>
           <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setMuseConnectOpen(false)} className="text-zinc-300">Fechar</Button><Button disabled={museBusy} onClick={testMuse} variant="outline" className="border-white/15 text-white">Testar conexão</Button><Button disabled={museBusy} onClick={saveMuseConnect} className="bg-cyan-500 font-bold text-slate-950 hover:bg-cyan-400">{museBusy ? "Conectando…" : "Conectar como este usuário"}</Button></div>
         </DialogContent>

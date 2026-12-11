@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect } from "react";
-import { Switch, Route, useLocation } from "wouter";
+import { Switch, Route, Redirect, useLocation } from "wouter";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -168,7 +168,7 @@ function Router() {
     );
   }
 
-  const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
+  const isCashierPage = location === "/caixa" || location === "/financeiro"; // "/relatorios" fora do modo imersivo (correção 11/12/2026): com main overflow-hidden + Router h-screen abaixo da Navbar, o fim da página ficava abaixo da dobra e era cortado sem rolagem
   const isRendaVariavelPage = location === "/renda-variavel";
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 
@@ -196,6 +196,7 @@ function Router() {
             <Route path="/caixa/fechar" component={CashierClose} />
             <Route path="/financeiro" component={Financeiro} />
             <Route path="/relatorios" component={Reports} />
+            <Route path="/estoque"><Redirect to="/inventory" /></Route>
             <Route path="/inventory" component={Inventory} />
             <Route path="/fiscal" component={FiscalConfig} />
             <Route path="/admin/labels" component={LabelSystem} />
@@ -286,7 +287,7 @@ function AppContent() {
   const [location] = useLocation();
   const isLandingPage = ["/", "/quem-somos", "/solucoes", "/casos-de-sucesso", "/blog", "/contato", "/privacy", "/terms"].includes(location);
   const isAuthPage = ["/login", "/register", "/setup"].includes(location);
-  const isCashierPage = location === "/caixa" || location === "/financeiro" || location === "/relatorios";
+  const isCashierPage = location === "/caixa" || location === "/financeiro"; // "/relatorios" fora do modo imersivo (correção 11/12/2026): com main overflow-hidden + Router h-screen abaixo da Navbar, o fim da página ficava abaixo da dobra e era cortado sem rolagem
   const isRendaVariavelPage = location === "/renda-variavel";
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 

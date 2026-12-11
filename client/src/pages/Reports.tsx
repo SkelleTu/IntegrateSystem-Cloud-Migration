@@ -110,7 +110,7 @@ export default function Reports() {
   const totalCompleted = sales?.filter(s => s.status === "completed").reduce((sum, s) => sum + s.totalAmount, 0) || 0;
 
   return (
-    <div className="h-full bg-black p-4 md:p-8 pt-24 md:pt-28 space-y-8 max-w-[1600px] mx-auto overflow-y-auto custom-scrollbar">
+    <div className="min-h-0 bg-black p-4 md:p-8 pt-24 md:pt-28 space-y-8 max-w-[1600px] mx-auto">{/* Correção 11/12/2026: sem h-full + overflow-y-auto próprio — a página agora rola pelo <main> do App (não imersivo); o container interno de altura fixa cortava o fim da página em telas estreitas */}
       <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-zinc-900/50 p-6 rounded-2xl border border-white/10 backdrop-blur-xl">
         <div className="flex items-center gap-4">
           <Button 
