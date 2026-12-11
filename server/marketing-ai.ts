@@ -648,10 +648,11 @@ export function registerMarketingAIRoutes(
     return res.json({ task: { id, status, result: resultText, updatedAt: new Date(now).toISOString() } });
   });
 
-  // Login/logout por usuário Muse — as rotas de marketing-muse-users.ts
-  // (login, logout, usuário conectado, regras pareadas) só passam a
-  // existir quando registradas aqui; sem esta chamada a tela de login
-  // da MarketingHub e as tools MCP de usuário Muse retornariam 404.
+  // Login/logout por usuário Muse — registrado aqui também (o primeiro
+  // registro, feito por registerMarketingSqliteRoutes, vence pelo
+  // guard interno; mesmo padrão de registerMarketingEventRoutes abaixo).
+  // Garante que /api/marketing/ai/muse/login, /logout, /user, /users,
+  // /rules e /rules/transfer existam junto das demais rotas de IA.
   registerMarketingMuseUserRoutes(app);
 
   // Tempo real (SSE + feed) — registrado uma única vez por processo; a
