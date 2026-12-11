@@ -103,6 +103,11 @@ jobs:
                                       "--project", project, "--include-tags", "--format=json"))
           by_image = defaultdict(list)
           for e in entries:
+              # A lista pode trazer entradas sem 'image'/'digest' (ex.:
+              # manifests/listas); ignorá-las em vez de quebrar a limpeza.
+              if not e.get("image") or not e.get("digest"):
+                  print(f"SKIP entry without image/digest: {e}")
+                  continue
               by_image[e["image"]].append(e)
           deleted = 0
           for image, items in sorted(by_image.items()):
