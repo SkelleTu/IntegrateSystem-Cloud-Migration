@@ -61,7 +61,7 @@ env:
   GCP_PROJECT_NUMBER: "2209374970"
   GCP_REGION: southamerica-east1
   CLOUD_RUN_SERVICE: integratesystem-cloud-migration
-  IMAGE: gcr.io/river-clover-517021-b7/integratesystem-cloud-migration
+  IMAGE: southamerica-east1-docker.pkg.dev/river-clover-517021-b7/cloud-run-source-deploy/integratesystem-cloud-migration
 
 jobs:
   build-check:
@@ -106,7 +106,7 @@ jobs:
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Configure Docker for GCR
-        run: gcloud auth configure-docker gcr.io --quiet
+        run: gcloud auth configure-docker southamerica-east1-docker.pkg.dev --quiet
 
       - name: Record current production revision (rollback target)
         id: current
