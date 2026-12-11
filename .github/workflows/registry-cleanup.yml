@@ -103,12 +103,18 @@ jobs:
                                       "--project", project, "--include-tags", "--format=json"))
           by_image = defaultdict(list)
           for e in entries:
-              # A lista pode trazer entradas sem 'image'/'digest' (ex.:
-              # manifests/listas); ignorá-las em vez de quebrar a limpeza.
-              if not e.get("image") or not e.get("digest"):
+              # `gcloud artifacts docker images list --format=json` devolve
+              # 'package' (caminho da imagem) e 'version' (digest), e não
+              # 'image'/'digest' — mapear antes de agrupar. Entradas sem
+              # esses campos (ex.: manifests/listas) são ignoradas.
+              image = e.get("package") or e.get("image")
+              digest = e.get("version") or e.get("digest")
+              if not image or not digest:
                   print(f"SKIP entry without image/digest: {e}")
                   continue
-              by_image[e["image"]].append(e)
+              by_image[image].append({"image": image, "digest": digest,
+                                       "tags": e.get("tags") or [],
+                                       "createTime": e.get("createTime", "")})
           deleted = 0
           for image, items in sorted(by_image.items()):
               items.sort(key=lambda e: e.get("createTime", ""), reverse=True)
