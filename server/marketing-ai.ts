@@ -1,7 +1,11 @@
+successfully downloaded text file (SHA: 85974b95766322c8eb39234ac38f8cdbbd5c8b7a)
 import type { Express, Response } from "express";
 import { neonPool } from "./neon-db.js";
+import { localSqlite, persistLocalSqlite } from "./db.js";
+import { emitMarketingEvent, registerMarketingEventRoutes } from "./marketing-events.js";
+import { verifyMcpAccessToken } from "./mcp-oauth.js";
 
-type ProviderId = "huggingface" | "kilo" | "openai" | "gemini" | "openrouter" | "groq" | "cerebras" | "deepseek" | "mistral" | "nvidia" | "compatible";
+type ProviderId = "huggingface" | "kilo" | "openai" | "gemini" | "openrouter" | "groq" | "cerebras" | "deepseek" | "mistral" | "nvidia" | "compatible" | "muse";
 type ProviderConfig = {
   id: ProviderId; name: string; baseUrl: string; apiKey: string; model: string;
   configured: boolean; free: boolean; anonymousFree?: boolean; authHeader?: string; privacyWarning?: string;
@@ -26,7 +30,10 @@ export function providerConfigs(): ProviderConfig[] {
   const compatibleUrl = env("AURA_AI_COMPAT_BASE_URL").replace(/\/$/, "");
   const compatibleKey = env("AURA_AI_COMPAT_API_KEY");
   const kiloAnonymous = !kiloKey;
+  const museBaseUrl = (env("MUSE_BASE_URL") || env("AURA_MUSE_BASE_URL")).replace(/\/$/, "");
+  const museKey = env("MUSE_API_KEY");
   return [
+    { id: "muse", name: "Muse Meta AI", baseUrl: museBaseUrl, apiKey: museKey, model: env("MUSE_MODEL", "muse-spark-1.3"), configured: Boolean(museBaseUrl && museKey), free: false, privacyWarning: "A Muse é a IA pessoal do usuário. A conexão usa o endpoint compatível configurado no servidor (MUSE_BASE_URL + MUSE_API_KEY); nenhuma chave é exibida ou armazenada na tela." },
     { id: "kilo", name: "Kilo AI Gateway", baseUrl: env("KILO_BASE_URL", DEFAULTS.kilo.baseUrl).replace(/\/$/, ""), apiKey: kiloKey, model: env("KILO_MODEL", DEFAULTS.kilo.model), configured: Boolean(kiloKey), free: kiloAnonymous, anonymousFree: kiloAnonymous, privacyWarning: kiloAnonymous ? "O Kilo Auto Free não exige chave nem créditos, mas o provedor informa que prompts podem ser registrados e usados para melhoria. Não envie dados pessoais, dados de clientes ou informações comerciais confidenciais." : undefined },
     { id: "huggingface", name: "Hugging Face Inference Providers", baseUrl: env("HF_BASE_URL", DEFAULTS.huggingface.baseUrl).replace(/\/$/, ""), apiKey: hfKey, model: env("HF_MODEL", DEFAULTS.huggingface.model), configured: Boolean(hfKey), free: false },
     { id: "openrouter", name: "OpenRouter", baseUrl: env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").replace(/\/$/, ""), apiKey: openrouterKey, model: env("OPENROUTER_MODEL", "openrouter/free"), configured: Boolean(openrouterKey), free: false },
@@ -75,7 +82,7 @@ export function redactSensitiveIdentifiers(value: string): string {
     .replace(/\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b/gi, "[CREDENCIAL REDIGIDA]");
 }
 
-function agentInstructions(agent: string): string {
+export function agentInstructions(agent: string): string {
   const instructions: Record<string, string> = {
     "Market Research": "Pesquise e avalie mercados, nichos, demanda, tamanho de oportunidade, sinais e fontes verificáveis.",
     "Trend Hunter": "Identifique tendências emergentes, separe evidências de especulação e informe sinais de aceleração.",
@@ -144,7 +151,7 @@ export function providerOrder(configs: ProviderConfig[], agent = ""): ProviderCo
   const configuredOrder = env("MARKETING_AI_PROVIDER_ORDER").split(",").map((item) => item.trim().toLowerCase()).filter(Boolean);
   const requested = [...configuredOrder, ...group].filter((id, index, all) => all.indexOf(id) === index);
   const ordered = requested.map((id) => configs.find((provider) => provider.id === id)).filter((provider): provider is ProviderConfig => Boolean(provider && (provider.configured || (provider.id === "kilo" && provider.anonymousFree))));
-  return ordered.flatMap((provider) => {
+  const expanded = ordered.flatMap((provider) => {
     if (provider.id !== "kilo" || !provider.anonymousFree || !agent) return [provider];
     const preferredModel = ["Profit Analyst", "Financial Analyst", "Opportunity Scorer", "Conversion Analyst"].includes(agent)
       ? "nvidia/nemotron-3-ultra-550b-a55b:free"
@@ -153,6 +160,9 @@ export function providerOrder(configs: ProviderConfig[], agent = ""): ProviderCo
         : "nvidia/nemotron-3-ultra-550b-a55b:free";
     return [{ ...provider, model: preferredModel }, { ...provider, model: "kilo-auto/free" }];
   });
+  // A Muse é a IA do usuário: quando configurada, lidera o roteamento.
+  const museFirst = expanded.filter((provider) => provider.id === "muse");
+  return [...museFirst, ...expanded.filter((provider) => provider.id !== "muse")];
 }
 
 let agentSchemaPromise: Promise<void> | null = null;
@@ -174,6 +184,130 @@ async function ensureAgentSchema() {
     })().catch((error) => { agentSchemaPromise = null; throw error; });
   }
   await agentSchemaPromise;
+}
+
+/* ------------------------- ponte Muse Meta AI ------------------------- */
+// A Muse não tem API pública documentada pela Meta usada aqui: a ponte aceita
+// (a) um endpoint OpenAI-compatible configurado no servidor via MUSE_BASE_URL
+// + MUSE_API_KEY (modo "compat") ou (b) a Muse operando a Aura pelo MCP /mcp
+// com OAuth (modo "mcp"). Sem baseUrl+chave, o provedor aparece como "bridge"
+// (não configurado) e nunca como conectado. Nenhuma chave passa pelo front.
+
+export type MuseMode = "mcp" | "compat";
+export type MuseSettings = { mode: MuseMode; baseUrl: string; model: string };
+
+const MUSE_INSTRUCTIONS = [
+  "1. Conecte a Muse ao MCP da Aura: autorize a Aura em /mcp com OAuth (escopos aura.read para leitura e aura.execute para ações).",
+  "2. Escolha o modo: MCP (a Muse opera a Aura pelas tools do MCP) ou endpoint compatível (configure MUSE_BASE_URL e MUSE_API_KEY como variáveis de ambiente no Render — nunca cole a chave nesta tela).",
+  "3. Salve a preferência abaixo e clique em Testar conexão.",
+];
+
+const museSettingsMemory = new Map<number, MuseSettings>();
+
+function ensureMuseSqliteTables() {
+  try {
+    localSqlite.exec(`CREATE TABLE IF NOT EXISTS aura_marketing_muse_settings(
+      enterprise_id INTEGER PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'mcp',
+      base_url TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS aura_marketing_muse_tasks(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, enterprise_id INTEGER NOT NULL,
+      actor_user_id INTEGER NOT NULL, agent TEXT NOT NULL, message TEXT NOT NULL,
+      context TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+      result TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS aura_marketing_muse_tasks_tenant_idx ON aura_marketing_muse_tasks(enterprise_id, status, created_at);`);
+  } catch (error: any) {
+    console.error("[MARKETING MUSE] tabelas SQLite indisponíveis:", error?.message || error);
+  }
+}
+
+let museSchemaPromise: Promise<void> | null = null;
+async function ensureMuseSchema() {
+  if (!neonPool) return;
+  if (!museSchemaPromise) {
+    museSchemaPromise = (async () => {
+      await neonPool.query(`CREATE TABLE IF NOT EXISTS aura_marketing_muse_settings(
+        enterprise_id INTEGER PRIMARY KEY, mode VARCHAR(20) NOT NULL DEFAULT 'mcp',
+        base_url TEXT NOT NULL DEFAULT '', model VARCHAR(120) NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+      await neonPool.query(`CREATE TABLE IF NOT EXISTS aura_marketing_muse_tasks(
+        id BIGSERIAL PRIMARY KEY, enterprise_id INTEGER NOT NULL, actor_user_id INTEGER NOT NULL,
+        agent VARCHAR(80) NOT NULL, message TEXT NOT NULL, context TEXT NOT NULL DEFAULT '',
+        status VARCHAR(20) NOT NULL DEFAULT 'queued', result TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    })().catch((error) => { museSchemaPromise = null; throw error; });
+  }
+  await museSchemaPromise;
+}
+
+export function getMuseStatus(enterpriseId?: number): {
+  id: "muse"; name: string; configured: boolean; bridgeMode: boolean;
+  baseUrl: string | null; model: string; mode: MuseMode; hasBridgeToken: boolean;
+  instructions: string[];
+} {
+  const configs = providerConfigs();
+  const muse = configs.find((p) => p.id === "muse")!;
+  const saved = enterpriseId ? museSettingsMemory.get(enterpriseId) : undefined;
+  return {
+    id: "muse",
+    name: "Muse Meta AI",
+    configured: muse.configured,
+    bridgeMode: !muse.configured,
+    baseUrl: muse.baseUrl || saved?.baseUrl || null,
+    model: saved?.model || muse.model,
+    mode: saved?.mode || "mcp",
+    hasBridgeToken: Boolean(env("MUSE_BRIDGE_TOKEN")),
+    instructions: MUSE_INSTRUCTIONS,
+  };
+}
+
+function readMuseSettings(enterpriseId: number): MuseSettings {
+  const cached = museSettingsMemory.get(enterpriseId);
+  if (cached) return cached;
+  ensureMuseSqliteTables();
+  try {
+    const row = localSqlite.exec(
+      "SELECT mode,base_url,model FROM aura_marketing_muse_settings WHERE enterprise_id=? LIMIT 1",
+      [enterpriseId],
+    )[0]?.values?.[0];
+    if (row) {
+      const settings: MuseSettings = {
+        mode: row[0] === "compat" ? "compat" : "mcp",
+        baseUrl: String(row[1] || ""),
+        model: String(row[2] || "muse-spark-1.3"),
+      };
+      museSettingsMemory.set(enterpriseId, settings);
+      return settings;
+    }
+  } catch { /* segue com o padrão */ }
+  return { mode: "mcp", baseUrl: "", model: "muse-spark-1.3" };
+}
+
+async function saveMuseSettings(enterpriseId: number, settings: MuseSettings): Promise<void> {
+  museSettingsMemory.set(enterpriseId, settings);
+  ensureMuseSqliteTables();
+  const now = Date.now();
+  try {
+    localSqlite.run(
+      "INSERT INTO aura_marketing_muse_settings(enterprise_id,mode,base_url,model,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(enterprise_id) DO UPDATE SET mode=excluded.mode,base_url=excluded.base_url,model=excluded.model,updated_at=excluded.updated_at",
+      [enterpriseId, settings.mode, settings.baseUrl, settings.model, now],
+    );
+    persistLocalSqlite();
+  } catch (error: any) {
+    console.error("[MARKETING MUSE] salvar preferência no SQLite falhou:", error?.message || error);
+  }
+  try {
+    await ensureMuseSchema();
+    if (neonPool) {
+      await neonPool.query(
+        "INSERT INTO aura_marketing_muse_settings(enterprise_id,mode,base_url,model) VALUES($1,$2,$3,$4) ON CONFLICT(enterprise_id) DO UPDATE SET mode=EXCLUDED.mode,base_url=EXCLUDED.base_url,model=EXCLUDED.model,updated_at=NOW()",
+        [enterpriseId, settings.mode, settings.baseUrl, settings.model],
+      );
+    }
+  } catch (error: any) {
+    console.error("[MARKETING MUSE] espelho Neon da preferência ignorado:", error?.message || error);
+  }
 }
 
 export function registerMarketingAIRoutes(
@@ -351,4 +485,162 @@ export function registerMarketingAIRoutes(
     }
     res.status(502).json({ ok: false, failures });
   });
+
+  /* ---- Ponte Muse Meta AI (sempre autenticada + tenant) ---- */
+  app.get("/api/marketing/ai/muse/status", isAuthenticated, (req: any, res: Response) => {
+    const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
+    const settings = readMuseSettings(enterpriseId);
+    const status = getMuseStatus(enterpriseId);
+    return res.json({ muse: { ...status, mode: settings.mode, baseUrl: status.baseUrl || settings.baseUrl || null } });
+  });
+
+  app.post("/api/marketing/ai/muse/connect", isAuthenticated, async (req: any, res: Response) => {
+    const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
+    const mode = String(req.body?.mode || "");
+    const baseUrl = String(req.body?.baseUrl || "").trim().replace(/\/$/, "");
+    const model = String(req.body?.model || "").trim().slice(0, 120);
+    if (mode !== "mcp" && mode !== "compat") return res.status(400).json({ message: "mode deve ser 'mcp' ou 'compat'." });
+    if (baseUrl && !/^https?:\/\//.test(baseUrl)) return res.status(400).json({ message: "baseUrl deve começar com http:// ou https://." });
+    if (req.body?.apiKey !== undefined || req.body?.token !== undefined) {
+      return res.status(400).json({ message: "Chaves nunca são enviadas por esta tela. Configure MUSE_API_KEY como variável de ambiente no Render." });
+    }
+    const settings: MuseSettings = { mode: mode as MuseMode, baseUrl, model: model || "muse-spark-1.3" };
+    await saveMuseSettings(enterpriseId, settings);
+    const status = getMuseStatus(enterpriseId);
+    emitMarketingEvent(enterpriseId, status.configured ? "marketing.muse.connected" : "marketing.integration.status",
+      status.configured
+        ? `Muse Meta AI conectada (modo ${mode}).`
+        : `Preferência Muse salva (modo ${mode}). Aguardando MUSE_BASE_URL e MUSE_API_KEY no Render para ativar o endpoint compatível — ou use o MCP /mcp.`,
+      { mode, configured: status.configured });
+    return res.json({
+      ok: true, mode, configured: status.configured,
+      nextStep: status.configured
+        ? "Teste a conexão com o botão Testar conexão."
+        : mode === "mcp"
+          ? "Conecte a Muse ao MCP da Aura em /mcp com OAuth (aura.read / aura.execute) e teste novamente."
+          : "Configure MUSE_BASE_URL e MUSE_API_KEY no Render e teste novamente. A chave nunca passa por esta tela.",
+      instructions: MUSE_INSTRUCTIONS,
+    });
+  });
+
+  app.post("/api/marketing/ai/muse/test", isAuthenticated, async (req: any, res: Response) => {
+    const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
+    const muse = providerConfigs().find((p) => p.id === "muse");
+    if (!muse || !muse.configured) {
+      return res.status(503).json({ ok: false, configured: false, message: "Muse não configurada: defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte a Muse ao MCP /mcp (modo MCP).", instructions: MUSE_INSTRUCTIONS });
+    }
+    try {
+      const result = await complete(muse, [
+        { role: "system", content: "Responda em português brasileiro. Responda apenas: CONEXÃO MUSE OK." },
+        { role: "user", content: "Confirme que recebeu esta solicitação." },
+      ]);
+      emitMarketingEvent(enterpriseId, "marketing.ai.run.finished", `Muse Meta AI: teste de conexão OK (${result.model}).`, { provider: "muse", model: result.model });
+      return res.json({ ok: true, provider: "muse", providerName: muse.name, model: result.model, response: result.text, usage: result.usage });
+    } catch (error: any) {
+      emitMarketingEvent(enterpriseId, "marketing.ai.run.failed", `Muse Meta AI: teste falhou — ${String(error?.message || error).slice(0, 200)}`, { provider: "muse" });
+      return res.status(502).json({ ok: false, configured: true, message: error?.message || "Teste da Muse falhou." });
+    }
+  });
+
+  app.post("/api/marketing/ai/muse/tasks", isAuthenticated, async (req: any, res: Response) => {
+    const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
+    const agent = String(req.body?.agent || "Market Research").slice(0, 80);
+    const message = String(req.body?.message || "").trim();
+    const context = String(req.body?.context || "").trim().slice(0, 4000);
+    if (!message || message.length > 12000) return res.status(400).json({ message: "Informe uma mensagem de até 12.000 caracteres." });
+    ensureMuseSqliteTables();
+    const now = Date.now();
+    localSqlite.run(
+      "INSERT INTO aura_marketing_muse_tasks(enterprise_id,actor_user_id,agent,message,context,status,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?)",
+      [enterpriseId, Number(req.user?.id || 0), agent, message, context, now, now],
+    );
+    persistLocalSqlite();
+    const id = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0] || 0);
+    try {
+      await ensureMuseSchema();
+      if (neonPool) {
+        await neonPool.query(
+          "INSERT INTO aura_marketing_muse_tasks(enterprise_id,actor_user_id,agent,message,context,status) VALUES($1,$2,$3,$4,$5,'queued')",
+          [enterpriseId, Number(req.user?.id || 0), agent, message, context],
+        );
+      }
+    } catch (error: any) {
+      console.error("[MARKETING MUSE] espelho Neon da tarefa ignorado:", error?.message || error);
+    }
+    emitMarketingEvent(enterpriseId, "marketing.muse.task.queued", `Tarefa para a Muse enfileirada (${agent}): ${message.slice(0, 120)}`, { taskId: id, agent });
+    return res.status(201).json({ task: { id, agent, message, context, status: "queued", createdAt: new Date(now).toISOString() } });
+  });
+
+  app.get("/api/marketing/ai/muse/tasks", isAuthenticated, (req: any, res: Response) => {
+    const enterpriseId = marketingTenant(req, res); if (!enterpriseId) return;
+    ensureMuseSqliteTables();
+    const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 100);
+    const status = String(req.query.status || "");
+    const rows = localSqlite.exec(
+      "SELECT id,agent,message,context,status,result,created_at,updated_at FROM aura_marketing_muse_tasks WHERE enterprise_id=?" + (status ? " AND status=?" : "") + " ORDER BY created_at DESC LIMIT " + limit,
+      status ? [enterpriseId, status] : [enterpriseId],
+    )[0]?.values || [];
+    return res.json({ tasks: rows.map((r: any[]) => ({ id: r[0], agent: r[1], message: r[2], context: r[3], status: r[4], result: r[5] || null, createdAt: new Date(Number(r[6])).toISOString(), updatedAt: new Date(Number(r[7])).toISOString() })) });
+  });
+
+  // Resultado de tarefa da ponte: NÃO usa sessão Passport. Autorização por
+  // (a) MUSE_BRIDGE_TOKEN do servidor (header X-Muse-Bridge-Token, processo
+  // ponte) ou (b) token MCP com escopo aura.execute (a própria Muse via MCP).
+  // Nunca aceita token/senha de usuário.
+  app.post("/api/marketing/ai/muse/tasks/:id/result", async (req: any, res: Response) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ message: "Identificador inválido." });
+    ensureMuseSqliteTables();
+    const row = localSqlite.exec(
+      "SELECT id,enterprise_id,agent,message,status FROM aura_marketing_muse_tasks WHERE id=? LIMIT 1",
+      [id],
+    )[0]?.values?.[0];
+    if (!row) return res.status(404).json({ message: "Tarefa não encontrada." });
+    const bridgeToken = String(req.headers["x-muse-bridge-token"] || "");
+    const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+    const bridgeOk = Boolean(env("MUSE_BRIDGE_TOKEN")) && bridgeToken === env("MUSE_BRIDGE_TOKEN");
+    const mcpResource = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? "https://integrated-system-1c86.onrender.com").replace(/\/$/, "");
+    const mcpOk = Boolean(bearer) && Boolean(
+      verifyMcpAccessToken(bearer, "aura.execute", mcpResource) ||
+      verifyMcpAccessToken(bearer, "aura.execute", `${mcpResource}/mcp`),
+    );
+    let sessionOk = false;
+    try {
+      if (typeof (req as any).isAuthenticated === "function" && (req as any).isAuthenticated()) {
+        const role = String((req as any).user?.role || "").toLowerCase();
+        sessionOk = ["owner", "admin"].includes(role) && Number((req as any).user?.enterpriseId) === Number(row[1]);
+      }
+    } catch { /* ignora */ }
+    if (!bridgeOk && !mcpOk && !sessionOk) {
+      return res.status(401).json({ message: "Resultado de tarefa exige MUSE_BRIDGE_TOKEN do servidor, token MCP com aura.execute ou sessão de gestão." });
+    }
+    const resultText = String(req.body?.result || "").trim();
+    const status = String(req.body?.status || "done");
+    if (!resultText || resultText.length > 20000 || !["done", "failed"].includes(status)) {
+      return res.status(400).json({ message: "Informe result (até 20.000 caracteres) e status 'done' ou 'failed'." });
+    }
+    const now = Date.now();
+    const enterpriseId = Number(row[1]);
+    localSqlite.run(
+      "UPDATE aura_marketing_muse_tasks SET status=?,result=?,updated_at=? WHERE id=?",
+      [status, resultText, now, id],
+    );
+    persistLocalSqlite();
+    try {
+      const muse = providerConfigs().find((p) => p.id === "muse");
+      localSqlite.run(
+        "INSERT INTO aura_marketing_agent_runs(enterprise_id,actor_user_id,agent,provider,model,prompt,response,usage,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        [enterpriseId, 0, String(row[2]), "muse", muse?.model || "muse-spark-1.3", redactSensitiveIdentifiers(String(row[3])).slice(0, 4000), resultText.slice(0, 4000), JSON.stringify({ taskId: id }), now],
+      );
+      persistLocalSqlite();
+    } catch (error: any) {
+      console.error("[MARKETING MUSE] gravar run da tarefa falhou:", error?.message || error);
+    }
+    emitMarketingEvent(enterpriseId, "marketing.muse.task.done", `Tarefa da Muse ${status === "done" ? "concluída" : "falhou"} (${String(row[2])}): ${resultText.slice(0, 150)}`, { taskId: id, status });
+    return res.json({ task: { id, status, result: resultText, updatedAt: new Date(now).toISOString() } });
+  });
+
+  // Tempo real (SSE + feed) — registrado uma única vez por processo; a
+  // chamada feita a partir de marketing-sqlite.ts chega primeiro e vence.
+  registerMarketingEventRoutes(app, isAuthenticated, marketingTenant);
 }
