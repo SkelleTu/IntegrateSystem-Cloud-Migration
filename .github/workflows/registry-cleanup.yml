@@ -1,10 +1,18 @@
 name: Registry cleanup (daily)
 
-# Limpeza diária do Artifact Registry: mantém a imagem que está em
-# produção + a anterior (rollback) e apaga o resto (antigas e sem tag),
-# para o armazenamento ficar perto do nível gratuito (0,5 GiB) e o
-# custo ficar praticamente em zero. Cada deploy sobe ~366 MB, então
-# sem limpeza o registro cresce todo dia.
+# Limpeza diária do Artifact Registry: apaga SÓ imagens antigas e sem
+# referência, mantendo sempre: a imagem da revisão em produção, as
+# imagens das 3 revisões mais recentes, qualquer imagem com tag e as
+# 2 imagens mais recentes de cada caminho. NUNCA apaga a produção.
+#
+# Por que não comparar por tag: `gcloud run services describe` devolve
+# a imagem POR TAG (…:9a18f29…), mas a lista do registro trabalha POR
+# DIGEST (…@sha256:…). Comparar os dois textos nunca bate — a versão
+# anterior deste workflow apagaria a imagem de produção por isso.
+# Aqui a proteção é resolvida para digest antes de comparar, e a
+# limpeza cobre o repositório INTEIRO (os dois caminhos de imagem).
+#
+# Cada deploy sobe ~343 MB; sem limpeza o registro cresce todo dia.
 #
 # Pré-requisitos: os mesmos secrets do deploy (GCP_WORKLOAD_IDENTITY_PROVIDER
 # e GCP_SERVICE_ACCOUNT, Workload Identity Federation).
@@ -27,8 +35,6 @@ env:
   GCP_REGION: southamerica-east1
   CLOUD_RUN_SERVICE: integratesystem-cloud-migration
   REPO: cloud-run-source-deploy
-  IMAGE: integratesystem-cloud-migration
-  KEEP: "1" # além da produção, mantém só a imagem anterior (rollback)
 
 jobs:
   cleanup:
@@ -42,31 +48,86 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
-      - name: Delete old images, keeping production and the previous one
+      - name: Delete old images, keeping production and recent ones
+        env:
+          KEEP_PER_IMAGE: "2"
         run: |
           set -euo pipefail
-          IMAGE_PATH="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${REPO}/${IMAGE}"
-          PROD_IMAGE="$(gcloud run services describe "${CLOUD_RUN_SERVICE}" --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --format='value(spec.template.spec.containers[0].image)')"
-          if [ -z "${PROD_IMAGE}" ]; then
-            echo "::error::Could not determine the production image. Aborting to avoid deleting it."
-            exit 1
-          fi
-          echo "Production image: ${PROD_IMAGE}"
-          mapfile -t DIGESTS < <(gcloud artifacts docker images list "${IMAGE_PATH}" --project "${GCP_PROJECT_ID}" --sort-by=~CREATE_TIME --format='value(DIGEST)')
-          echo "Found ${#DIGESTS[@]} images"
-          kept=0
-          for digest in "${DIGESTS[@]}"; do
-            img="${IMAGE_PATH}@${digest}"
-            if [ "${img}" = "${PROD_IMAGE}" ]; then
-              echo "KEEP (production): ${img}"
-              continue
-            fi
-            kept=$((kept+1))
-            if [ "${kept}" -le "${KEEP}" ]; then
-              echo "KEEP (recent #${kept}): ${img}"
-              continue
-            fi
-            echo "DELETE: ${img}"
-            gcloud artifacts docker images delete "${img}" --project "${GCP_PROJECT_ID}" --delete-tags --quiet
-          done
-          echo "Cleanup done."
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from collections import defaultdict
+
+          def gcloud(*args):
+              return subprocess.check_output(["gcloud", *args], text=True)
+
+          project = os.environ["GCP_PROJECT_ID"]
+          region = os.environ["GCP_REGION"]
+          service = os.environ["CLOUD_RUN_SERVICE"]
+          repo = os.environ["REPO"]
+          keep_per_image = int(os.environ["KEEP_PER_IMAGE"])
+          repo_path = f"{region}-docker.pkg.dev/{project}/{repo}"
+
+          protected_digests = set()
+          protected_tags = set()
+
+          # Revisões com tráfego + 3 mais recentes: proteger as imagens delas
+          revs = json.loads(gcloud("run", "revisions", "list", "--service", service,
+                                   "--project", project, "--region", region,
+                                   "--sort-by=~metadata.creationTimestamp",
+                                   "--limit=3", "--format=json"))
+          traffic_doc = json.loads(gcloud("run", "services", "describe", service,
+                                          "--project", project, "--region", region,
+                                          "--format=json(status.traffic)"))
+          names = {r["metadata"]["name"] for r in revs}
+          names |= {t["revisionName"] for t in traffic_doc.get("traffic", [])
+                    if t.get("percent", 0) > 0}
+          for name in sorted(names):
+              desc = json.loads(gcloud("run", "revisions", "describe", name,
+                                       "--project", project, "--region", region,
+                                       "--format=json"))
+              image = desc["spec"]["containers"][0]["image"]
+              if "@" in image:
+                  protected_digests.add(image.split("@", 1)[1])
+                  print(f"PROTECT digest (revision {name}): {image}")
+              else:
+                  tag = image.rsplit(":", 1)[1]
+                  protected_tags.add(tag)
+                  print(f"PROTECT tag (revision {name}): {tag}")
+
+          if not protected_digests and not protected_tags:
+              print("::error::No protected production image found. Aborting to avoid deleting production.")
+              sys.exit(1)
+
+          # Inventário do repositório INTEIRO (todos os caminhos de imagem)
+          entries = json.loads(gcloud("artifacts", "docker", "images", "list", repo_path,
+                                      "--project", project, "--include-tags", "--format=json"))
+          by_image = defaultdict(list)
+          for e in entries:
+              by_image[e["image"]].append(e)
+          deleted = 0
+          for image, items in sorted(by_image.items()):
+              items.sort(key=lambda e: e.get("createTime", ""), reverse=True)
+              kept = 0
+              for e in items:
+                  digest = e["digest"]
+                  tags = e.get("tags") or []
+                  reason = None
+                  if digest in protected_digests:
+                      reason = "production/recent revision"
+                  elif set(tags) & protected_tags:
+                      reason = f"tag protected {sorted(set(tags) & protected_tags)}"
+                  elif tags:
+                      reason = "has tags"
+                  elif kept < keep_per_image:
+                      reason = f"recent #{kept + 1} of {image}"
+                  if reason:
+                      print(f"KEEP ({reason}): {image}@{digest} tags={tags}")
+                      kept += 1
+                      continue
+                  target = f"{image}@{digest}"
+                  print(f"DELETE: {target}")
+                  subprocess.check_call(["gcloud", "artifacts", "docker", "images", "delete",
+                                         target, "--project", project, "--delete-tags", "--quiet"])
+                  deleted += 1
+          print(f"Cleanup done. Deleted {deleted} image(s).")
+          PY
