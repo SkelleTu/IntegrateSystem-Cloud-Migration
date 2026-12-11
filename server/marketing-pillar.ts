@@ -250,16 +250,35 @@ export function registerMarketingPillarRoutes(app: Express) {
     let pairedRules = 0;
     let pairedRulesTotal = PILLAR_RULES.length + AFFILIATE_PRODUCTS.length;
     let lastTransfer: any = null;
+    // Correção do teste ao vivo (11/12/2026): o contador dizia "19 de 19
+    // regras pareadas", mas a aba exibia só os 14 cartões do pilar — os 5
+    // produtos afiliados (que contam nas 19 regras pareadas) só apareciam
+    // no resumo separado. Agora `rules` traz as 19 regras pareadas do
+    // usuário conectado (14 do pilar + 5 produtos afiliados, cada um como
+    // cartão), na ordem do pilar e depois dos produtos — o número de cartões
+    // visíveis bate com o contador. Sem usuário conectado, traz as 19
+    // regras padrão, ainda não pareadas.
+    let rules: PillarRule[] = PILLAR_RULES;
     try {
       const mod = await import("./marketing-muse-users.js");
       museUser = mod.getConnectedMuseUser(enterpriseId);
       if (museUser) pairedRules = mod.countPairedRules(enterpriseId, museUser.userId);
+      const paired = museUser
+        ? mod.listPairedRules(enterpriseId, museUser.userId)
+        : { rules: mod.defaultPairedRules(), paired: false };
+      const order = new Map<string, number>([
+        ...PILLAR_RULES.map((rule, i): [string, number] => [rule.id, i]),
+        ...AFFILIATE_PRODUCTS.map((item, i): [string, number] => [`affiliate:${item.profile}`, PILLAR_RULES.length + i]),
+      ]);
+      rules = paired.rules
+        .map((r: any) => ({ id: String(r.ruleId), title: String(r.title), detail: String(r.detail), status: "active" as const, enforcedIn: String(r.enforcedIn || "") }))
+        .sort((a: PillarRule, b: PillarRule) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999));
       lastTransfer = mod.getLastRuleTransfer(enterpriseId);
     } catch {
       // Sem módulo de usuários Muse: o pilar segue com as regras padrão.
     }
     return res.json({
-      rules: PILLAR_RULES,
+      rules,
       museUser,
       pairedRules,
       pairedRulesTotal,
