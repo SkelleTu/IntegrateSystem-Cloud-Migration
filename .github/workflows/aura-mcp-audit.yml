@@ -1,5 +1,13 @@
+# Correção 11/12/2026: a produção é o Cloud Run — o BASE antigo apontava para
+# o Render (https://integrated-system-1c86.onrender.com), hoje suspenso e só
+# contingência. O job e2e falhava em ~3 s no passo 1 porque o Render não
+# responde 200 em /api/runtime/status. O recurso MCP agora é descoberto nos
+# metadados (/.well-known/oauth-protected-resource) em vez de presumido como
+# BASE + "/mcp": o recurso anunciado pelo serviço pode ser outro host
+# (o env AURA_MCP_RESOURCE_URL do render.env), e o fluxo OAuth tem que usar
+# o recurso anunciado, não o presumido.
 name: Aura MCP Full Audit
-# Audit rerun after Render deployment to verify the live MCP surface.
+# Audit rerun after Cloud Run deployment to verify the live MCP surface.
 
 on:
   push:
@@ -95,14 +103,17 @@ jobs:
     steps:
       - name: End-to-end Aura MCP audit
         env:
-          BASE: https://integrated-system-1c86.onrender.com
+          BASE: https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app
         run: |
           python - <<'PY'
           import base64, hashlib, json, os, secrets, urllib.error, urllib.request
           from urllib.parse import urlencode, urlparse, parse_qs
 
           BASE = os.environ["BASE"].rstrip("/")
-          MCP = BASE + "/mcp"
+          # MCP_URL é onde as chamadas MCP vão (a produção auditada); MCP_RESOURCE
+          # é o recurso lógico anunciado nos metadados, usado no fluxo OAuth.
+          MCP_URL = BASE + "/mcp"
+          MCP_RESOURCE = MCP_URL
 
           def request(url, method="GET", data=None, headers=None, redirect=True):
               class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,10 +140,20 @@ jobs:
           assert runtime.get("status") == "ok" and runtime.get("service") == "integrated-system", runtime
           pr = json_get("/.well-known/oauth-protected-resource")
           assert "aura.read" in pr["scopes_supported"] and "aura.execute" in pr["scopes_supported"], pr
-          assert pr["resource"] == MCP, pr
+          # O recurso MCP é o anunciado pelo serviço (pode ser outro host quando
+          # AURA_MCP_RESOURCE_URL está definido no env); o fluxo OAuth usa ele.
+          assert isinstance(pr.get("resource"), str) and pr["resource"].endswith("/mcp") and pr["resource"].startswith("https://"), pr
+          MCP_RESOURCE = pr["resource"]
+          print("   MCP resource (discovered):", MCP_RESOURCE)
           auth = json_get("/.well-known/oauth-authorization-server")
-          assert auth["authorization_endpoint"] == BASE + "/oauth/authorize", auth
-          assert auth["token_endpoint"] == BASE + "/oauth/token", auth
+          issuer = (pr.get("authorization_servers") or [None])[0]
+          assert issuer, pr
+          assert auth["authorization_endpoint"] == issuer.rstrip("/") + "/oauth/authorize", auth
+          assert auth["token_endpoint"] == issuer.rstrip("/") + "/oauth/token", auth
+          # Os endpoints de OAuth e o recurso MCP têm que pertencer ao mesmo host
+          # anunciado; se o env ainda apontar para o Render, a auditoria avisa
+          # em vez de presumir o Cloud Run.
+          assert urlparse(MCP_RESOURCE).netloc == urlparse(issuer).netloc, {"resource": MCP_RESOURCE, "issuer": issuer}
           card = json_get("/.well-known/agent-card.json")
           assert card["name"] == "Aura System", card
           conduct = json_get("/.well-known/mcp-conduct.json")
@@ -149,7 +170,7 @@ jobs:
               "code_challenge":challenge,
               "code_challenge_method":"S256",
               "scope":"aura.read aura.execute",
-              "resource":MCP,
+              "resource":MCP_RESOURCE,
               "state":state,
           })
           s,h,b = request(BASE + "/oauth/authorize?" + q, redirect=False)
@@ -169,7 +190,7 @@ jobs:
               "code":code,
               "redirect_uri":"https://chatgpt.com/connector_platform_oauth_redirect",
               "code_verifier":verifier,
-              "resource":MCP,
+              "resource":MCP_RESOURCE,
           }, headers={"Content-Type":"application/json","Accept":"application/json"})
           assert s == 200, f"token HTTP {s}: {b[:1000]}"
           token_payload = json.loads(b)
@@ -180,7 +201,7 @@ jobs:
               headers={"Content-Type":"application/json","Accept":"application/json, text/event-stream","Authorization":"Bearer "+token}
               if session:
                   headers["Mcp-Session-Id"]=session
-              return request(MCP, method="POST", data=body, headers=headers)
+              return request(MCP_URL, method="POST", data=body, headers=headers)
 
           print("4) MCP initialize")
           init = {
@@ -271,7 +292,7 @@ jobs:
 
           print("12) Session binding/security")
           bad_headers={"Content-Type":"application/json","Accept":"application/json"}
-          s,h,b=request(MCP,method="POST",data={"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}},headers=bad_headers)
+          s,h,b=request(MCP_URL,method="POST",data={"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}},headers=bad_headers)
           assert s == 200, f"Public conformance tools/list failed: HTTP {s}: {b[:500]}"
           public_tools = json.loads(b).get("result",{}).get("tools",[])
           assert {t.get("name") for t in public_tools} == {"get_conduct_status"}, f"Unauthenticated surface leaked tools: {public_tools}"
@@ -281,7 +302,7 @@ jobs:
 
       - name: Conduct Register verification
         run: |
-          curl -fsS -X POST https://gate.horizonshield.dev/check             -H 'content-type: application/json'             --data '{"endpoint":"https://integrated-system-1c86.onrender.com/mcp","allow_tool_call":true}'             | tee conduct-result.json
+          curl -fsS -X POST https://gate.horizonshield.dev/check             -H 'content-type: application/json'             --data '{"endpoint":"https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/mcp","allow_tool_call":true}'             | tee conduct-result.json
           python - <<'PY'
           import json
           d=json.load(open("conduct-result.json"))
