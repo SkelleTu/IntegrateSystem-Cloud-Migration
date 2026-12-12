@@ -133,7 +133,7 @@ export default function LabelSystem() {
             </div>
             <div className="text-center space-y-1">
               <h3 className="text-white font-black uppercase tracking-tighter text-xl">Download v1.0</h3>
-              <p className="text-zinc-500 text-[10px] font-bold uppercase tracking-widest">Windows x64 Executable</p>
+              <p className="text-zinc-500 text-[10px] font-bold uppercase tracking-widest">Windows x64 (.zip com AuraPrinter.exe)</p>
             </div>
             <Button 
               size="lg"
@@ -153,7 +153,7 @@ export default function LabelSystem() {
           { 
             step: "01", 
             title: "DOWNLOAD & START", 
-            desc: "Baixe o Aura System e execute no seu Windows. Ele é leve, portátil e não precisa de instalação complexa.",
+            desc: "Baixe o AuraPrinter-win-x64.zip, extraia a pasta e execute o Iniciar AuraPrinter.bat. Ele é leve, portátil e não precisa de instalação complexa.",
             icon: Download 
           },
           { 
@@ -194,7 +194,7 @@ export default function LabelSystem() {
                 <div className="w-8 h-8 rounded-full bg-primary/20 border border-primary/40 flex items-center justify-center shrink-0 text-primary font-black text-xs">1</div>
                 <div>
                   <h4 className="text-white font-bold uppercase text-sm mb-1 tracking-tighter">Execução do Gateway</h4>
-                  <p className="text-zinc-500 text-xs leading-relaxed">Abra o <span className="text-primary font-bold">AuraPrinter.exe</span>. O Windows pode exibir um alerta de segurança; clique em "Mais informações" e "Executar assim mesmo". O app não altera registros do sistema.</p>
+                  <p className="text-zinc-500 text-xs leading-relaxed">Extraia o zip e abra o <span className="text-primary font-bold">Iniciar AuraPrinter.bat</span> (ele pede o token privado do gateway e inicia o AuraPrinter.exe). O Windows pode exibir um alerta de segurança; clique em "Mais informações" e "Executar assim mesmo". O app não altera registros do sistema.</p>
                 </div>
               </div>
               <div className="flex gap-4">
@@ -284,7 +284,7 @@ export default function LabelSystem() {
           >
             <div className="absolute inset-0 bg-gradient-to-r from-transparent via-primary/10 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-700" />
             <Download className="w-4 h-4 mr-2 group-hover:animate-bounce" />
-            MIRROR DOWNLOAD (.EXE)
+            MIRROR DOWNLOAD (.ZIP)
           </Button>
           <div className="h-px w-full sm:h-12 sm:w-px bg-white/10" />
           <div className="flex items-center gap-3">
