@@ -14,6 +14,7 @@ installConsoleCapture();
 let activeHttpServer: Server | undefined;
 
 const shutdown = (signal: "SIGINT" | "SIGTERM") => {
+  console.error(`[BOOT] Recebido ${signal} com uptime=${Math.floor(process.uptime())}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`);
   runtimeEvent("signal", `Servidor recebeu ${signal}`, { phase: "shutdown" });
   stopRuntimeMonitor(`Servidor encerrando por ${signal}`);
   if (activeHttpServer?.listening) {

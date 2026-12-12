@@ -293,6 +293,7 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
     }
 
     const token = await accessToken();
+    console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB uptime=${Math.floor(process.uptime())}s`);
     const exportedBytes = localSqlite.export();
     const exported = Buffer.from(exportedBytes.buffer as ArrayBuffer, exportedBytes.byteOffset, exportedBytes.byteLength);
     if (exported.byteLength < 100) throw new Error("SQLite exportado está vazio ou inválido.");
@@ -353,8 +354,19 @@ export function startGoogleDriveBackupScheduler() {
     lastSuccessfulBackupAt = restoredCheckpointAt;
   }
   if (restoredCheckpointAge >= BACKUP_INTERVAL_MS) {
-    running = true;
-    void backupSqliteToGoogleDrive().finally(() => { running = false; });
+    // Correção 12/12/2026: nunca exportar o SQLite (50+ MiB) logo após o
+    // ready. Medido em produção: a instância ficava pronta aos ~10s de
+    // uptime e morria segundos depois, em ciclo de ~13s — o export+upload
+    // imediato no boot (checkpoint velho porque o Drive estava
+    // indisponível) é o pico de memória que derrubava o processo.
+    // Primeira tentativa só após 120s de processo estável.
+    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 120s (nunca no boot).");
+    const firstTimer = setTimeout(() => {
+      if (running || isMaintenanceLocked()) return;
+      running = true;
+      void backupSqliteToGoogleDrive().finally(() => { running = false; });
+    }, 120_000);
+    firstTimer.unref?.();
   } else {
     console.log(
       `[GOOGLE DRIVE BACKUP] Checkpoint restaurado há ${Math.round(restoredCheckpointAge / 1000)}s; exportação imediata dispensada.`

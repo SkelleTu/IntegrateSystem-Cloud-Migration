@@ -307,7 +307,7 @@ export async function runReplicaSync() {
 
 export function startReplicaSyncScheduler() {
   // Give the canonical Google Drive checkpoint time to finish after startup.
-  const initialTimer = setTimeout(() => { void runReplicaSync(); }, 15000);
+  const initialTimer = setTimeout(() => { void runReplicaSync(); }, 180_000); // 12/12/2026: nada pesado logo após o ready (ciclo de morte ~13s)
   initialTimer.unref?.();
   const timer = setInterval(() => { void runReplicaSync(); }, intervalMs);
   timer.unref?.();

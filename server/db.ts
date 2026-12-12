@@ -102,12 +102,29 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
 
 let initialSqliteDatabase: any = null;
 let initialSqliteBytes: Buffer | null = null;
+// Correção 12/12/2026: falha transitória do Drive no restore virava
+// process.exit(1) e loop de restart (uptime nunca passava de ~12s em
+// produção). Tentar de novo no mesmo processo, com backoff, antes de
+// desistir — banco vazio continua proibido após as tentativas.
+async function loadCanonicalWithRetry(): Promise<any> {
+  let lastError: any = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await loadCanonicalSqliteFromGoogleDrive();
+    } catch (error: any) {
+      lastError = error;
+      console.error(`[DB RESTORE] Tentativa ${attempt}/3 falhou: ${error?.message || String(error)}`);
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 3000));
+    }
+  }
+  throw lastError;
+}
 if (isProductionRuntime) {
-  initialSqliteDatabase = await loadCanonicalSqliteFromGoogleDrive();
+  initialSqliteDatabase = await loadCanonicalWithRetry();
 } else if (fs.existsSync(localDevelopmentFile) && fs.statSync(localDevelopmentFile).size > 0) {
   initialSqliteBytes = fs.readFileSync(localDevelopmentFile);
 } else {
-  initialSqliteDatabase = await loadCanonicalSqliteFromGoogleDrive();
+  initialSqliteDatabase = await loadCanonicalWithRetry();
 }
 
 const SQL = await initSqlJs();
@@ -1273,7 +1290,10 @@ export async function setupDatabase() {
       console.log(`[DB] Local SQLite mirror hydrated from Turso: ${snapshot.length} tables.`);
     } catch (error) {
       try { localSqlite.exec("ROLLBACK"); } catch {}
-      throw new Error("[DB] Failed to hydrate the local SQLite mirror from Turso; startup aborted to prevent split-brain data.", { cause: error });
+      // Correção 12/12/2026: abortar o boot aqui virava loop de restart.
+      // O checkpoint canônico do Drive já foi restaurado e é a fonte da
+      // verdade; seguir degradado com motivo logado, sem derrubar a API.
+      console.error("[DB DEGRADED] Hidratação do espelho local a partir do Turso falhou; seguindo com o checkpoint canônico do Drive:", (error as any)?.message || String(error));
     }
   }
 
