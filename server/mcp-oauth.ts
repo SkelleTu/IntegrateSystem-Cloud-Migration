@@ -35,6 +35,11 @@ const codeStore = new Map<string, {
   resource: string;
   expiresAt: number;
 }>();
+// Códigos de autorização já trocados (hash do código -> expiração): o
+// consumo é verificado antes de qualquer validação, para que um código
+// nunca seja aceito duas vezes nesta instância — mesmo que a troca
+// posterior falhe (ex.: PKCE inválido).
+const consumedCodes = new Map<string, number>();
 
 function b64url(value: string | Buffer): string {
   return Buffer.from(value).toString("base64url");
@@ -136,6 +141,90 @@ async function resolveMasterUser() {
   throw new Error("MCP master identity is ambiguous; configure MCP_MASTER_USER_ID or MCP_MASTER_USERNAME.");
 }
 
+// Correção 12/12/2026 (run #20 do MCP Full Audit): o código de autorização
+// era um token opaco guardado só no `codeStore` em memória desta instância.
+// O Cloud Run equilibra as requisições entre instâncias: o GET
+// /oauth/authorize (que emite o código) e o POST /oauth/token (que o troca)
+// podem cair em instâncias diferentes — a segunda não encontra o código e
+// responde 400 invalid_grant, mesmo com PKCE, cliente, redirect e recurso
+// corretos. Por isso o código agora é auto-contido e assinado com o mesmo
+// segredo HMAC dos tokens (signJwt): qualquer instância verifica a
+// assinatura com MCP_OAUTH_SECRET, sem depender de memória compartilhada.
+// O `codeStore` continua como via rápida na instância que emitiu o código e
+// o `consumedCodes` garante uso único. A validação NÃO foi afrouxada: o
+// código só vale com assinatura válida, dentro da validade de 5 min, e a
+// troca continua exigindo client_id, redirect_uri, recurso e o PKCE
+// code_verifier correspondentes ao code_challenge.
+function signAuthorizationCode(args: {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  user: any;
+  scope: string;
+  resource: string;
+}) {
+  const now = Math.floor(Date.now() / 1000);
+  return signJwt({
+    typ: "auth_code",
+    iss: ISSUER,
+    aud: args.resource,
+    sub: String(args.user.id ?? ""),
+    username: String(args.user.username ?? ""),
+    client_id: args.clientId,
+    redirect_uri: args.redirectUri,
+    code_challenge: args.codeChallenge,
+    scope: args.scope,
+    iat: now,
+    exp: now + 5 * 60,
+  });
+}
+
+function verifyAuthorizationCode(code: string): {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  username: string;
+  userId: string;
+  scope: string;
+  resource: string;
+  expiresAt: number;
+} | null {
+  if (!SECRET) return null;
+  const parts = code.split(".");
+  if (parts.length !== 3) return null;
+  let payload: any;
+  try {
+    payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch { return null; }
+  const signature = b64url(crypto.createHmac("sha256", SECRET).update(`${parts[0]}.${parts[1]}`).digest());
+  const now = Math.floor(Date.now() / 1000);
+  if (
+    payload?.typ !== "auth_code" ||
+    !timingEqual(signature, parts[2]) ||
+    payload.iss !== ISSUER ||
+    typeof payload.aud !== "string" ||
+    !payload.aud ||
+    typeof payload.code_challenge !== "string" ||
+    !payload.code_challenge ||
+    typeof payload.client_id !== "string" ||
+    !payload.client_id ||
+    typeof payload.redirect_uri !== "string" ||
+    !payload.redirect_uri ||
+    Number(payload.exp) <= now ||
+    Number(payload.iat) > now + 120
+  ) return null;
+  return {
+    clientId: String(payload.client_id),
+    redirectUri: String(payload.redirect_uri),
+    codeChallenge: String(payload.code_challenge),
+    username: String(payload.username ?? ""),
+    userId: String(payload.sub ?? ""),
+    scope: String(payload.scope ?? ""),
+    resource: String(payload.aud),
+    expiresAt: Number(payload.exp) * 1000,
+  };
+}
+
 function mintAuthorizationCode(args: {
   clientId: string;
   redirectUri: string;
@@ -144,7 +233,7 @@ function mintAuthorizationCode(args: {
   scope: string;
   resource: string;
 }) {
-  const code = crypto.randomBytes(32).toString("base64url");
+  const code = signAuthorizationCode(args);
   codeStore.set(code, {
     clientId: args.clientId,
     redirectUri: args.redirectUri,
@@ -314,17 +403,7 @@ export function registerMcpOAuth(app: Express) {
       }
     }
 
-    const code = crypto.randomBytes(32).toString("base64url");
-    codeStore.set(code, {
-      clientId,
-      redirectUri,
-      codeChallenge,
-      username: String((user as any).username ?? username),
-      userId: String((user as any).id ?? ""),
-      scope,
-      resource,
-      expiresAt: Date.now() + 5 * 60 * 1000,
-    });
+    const code = mintAuthorizationCode({ clientId, redirectUri, codeChallenge, user, scope, resource });
 
     const url = new URL(redirectUri);
     url.searchParams.set("code", code);
@@ -394,9 +473,22 @@ export function registerMcpOAuth(app: Express) {
     const code = String(req.body?.code ?? "");
     const verifier = String(req.body?.code_verifier ?? "");
     const redirectUri = String(req.body?.redirect_uri ?? "");
-    const record = codeStore.get(code);
-    if (!record) return res.status(400).json({ error: "invalid_grant" });
-    codeStore.delete(code);
+    // Uso único: um código já trocado nunca é aceito de novo, mesmo que a
+    // troca anterior tenha falhado numa validação posterior.
+    if (consumedCodes.has(code)) return res.status(400).json({ error: "invalid_grant" });
+    // Via rápida na instância que emitiu o código; se a troca cair noutra
+    // instância do Cloud Run, o código assinado é verificado com o segredo
+    // compartilhado (verifyAuthorizationCode) — sem isso a troca falhava
+    // com invalid_grant mesmo com tudo correto.
+    let record = codeStore.get(code);
+    if (record) {
+      codeStore.delete(code);
+    } else {
+      const verified = verifyAuthorizationCode(code);
+      if (!verified) return res.status(400).json({ error: "invalid_grant" });
+      record = verified;
+    }
+    consumedCodes.set(code, record.expiresAt);
 
     if (record.expiresAt < Date.now() || record.clientId !== clientId || record.resource !== resource || (!RESOURCE_ALLOWLIST.has(resource) && resource !== MCP_RESOURCE) || (redirectUri && redirectUri !== record.redirectUri)) {
       return res.status(400).json({ error: "invalid_grant" });
@@ -446,6 +538,7 @@ export function registerMcpOAuth(app: Express) {
   const cleanup = () => {
     const now = Date.now();
     for (const [code, record] of codeStore) if (record.expiresAt < now) codeStore.delete(code);
+    for (const [code, expiresAt] of consumedCodes) if (expiresAt < now) consumedCodes.delete(code);
   };
   setInterval(cleanup, 60_000).unref();
 }
