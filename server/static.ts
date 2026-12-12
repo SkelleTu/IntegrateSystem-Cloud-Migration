@@ -12,10 +12,15 @@ export function serveStatic(app: Express) {
 
     app.use(express.static(distPath));
 
+    // Rotas de máquina (MCP/OAuth/discovery) nunca recebem o index.html:
+    // o fallback SPA é só para navegação humana.
+    const isMachinePath = (p: string) =>
+      p.startsWith("/api") || p.startsWith("/.well-known") ||
+      p.startsWith("/oauth") || p === "/mcp" || p.startsWith("/mcp/");
     app.use((req, res, next) => {
       if (
         req.method === "GET" &&
-        !req.path.startsWith("/api") &&
+        !isMachinePath(req.path) &&
         !path.extname(req.path)
       ) {
         return res.sendFile(indexPath);
@@ -26,7 +31,7 @@ export function serveStatic(app: Express) {
     // Fallback final para compatibilidade com navegadores/proxies que
     // encaminhem uma rota SPA de forma diferente.
     app.get("*", (req, res, next) => {
-      if (!req.path.startsWith("/api")) {
+      if (!isMachinePath(req.path)) {
         return res.sendFile(indexPath);
       }
       next();
