@@ -249,7 +249,7 @@ async function getAuthoritativeEnterprise(id: number): Promise<any | undefined> 
 }
 
 import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";
-import { db, dbLocal, localSqlite, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
+import { db, dbLocal, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
 import { insertFiscalSettingsSchema } from "../shared/schema";
 import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive } from "./googleDriveBackup";
 import {

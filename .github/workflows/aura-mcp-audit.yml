@@ -225,6 +225,19 @@ jobs:
 
           print("6) tools/list")
           s,h,b = mcp({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}, session)
+          if s == 404 and "Session not found" in b:
+              # Robustez secundária (o fix real é a reidratação stateless da
+              # sessão no servidor, em server/direct-mcp.ts): uma única nova
+              # tentativa com sessão recém-criada, caso uma instância ainda
+              # esteja em transição. Sem loop, sem retry infinito.
+              print("   tools/list: sessão não encontrada, recriando a sessão uma vez")
+              s,h,b = mcp(init)
+              assert s == 200, f"MCP re-initialize HTTP {s}: {b[:1000]}"
+              session = h.get("Mcp-Session-Id") or h.get("mcp-session-id")
+              assert session, "MCP re-initialize did not return MCP-Session-Id"
+              s,h,b = mcp({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}, session)
+              assert s in (200,202), f"re-initialized HTTP {s}: {b[:500]}"
+              s,h,b = mcp({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}, session)
           assert s == 200, f"tools/list HTTP {s}: {b[:1000]}"
           tools = json.loads(b).get("result",{}).get("tools",[])
           names={t.get("name") for t in tools}
