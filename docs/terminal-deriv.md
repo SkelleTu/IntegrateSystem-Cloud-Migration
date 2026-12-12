@@ -1,0 +1,84 @@
+# Terminal Deriv nativo (Renda Variável)
+
+Substitui o iframe da Invista PRO V10 por um terminal nativo na rota
+`/renda-variavel` (menu mantido), com login por e-mail, papel `trader` e
+isolamento total por `user_id` (credenciais, operações, posições, análises,
+logs e metas). O sócio tem conta própria e não vê as contas do Victor.
+
+## Variáveis de ambiente novas (nome e finalidade, sem valor)
+
+| Variável | Finalidade |
+|---|---|
+| `TERMINAL_MASTER_KEY` | Chave mestra AES-256-GCM (32 bytes, base64 ou hex de 64 chars) que criptografa as credenciais Deriv/Binance no Neon. **Se for perdida, as credenciais guardadas viram lixo.** Gerar fora do repo e guardar no Secret Manager / env do Cloud Run. |
+| `DERIV_APP_ID` | App ID padrão da Deriv enviado no header `Deriv-App-ID` (o usuário pode informar o dele ao conectar; PAT sozinho também funciona). |
+| `PG_POOL_MAX` | (já existia) tamanho do pool do Neon; para muitos usuários no terminal, avaliar subir de 5. |
+
+## Banco (Neon PostgreSQL)
+
+Tabelas criadas de forma idempotente no boot (`ensureTerminalTables`):
+`terminal_broker_credentials`, `terminal_operations`, `terminal_positions`,
+`terminal_strategy_analyses`, `terminal_strategy_logs`,
+`terminal_auto_executions` (claim idempotente por `signal_key`),
+`terminal_profit_goals`, `terminal_strategy_settings`.
+Operações/logs ficam no Neon, **não** no SQLite do Drive.
+
+## Corretoras
+
+- **Deriv**: PAT do usuário; REST `https://api.derivws.com`
+  (`Authorization: Bearer` + `Deriv-App-ID`), OTP por conta
+  (`POST /trading/v1/options/accounts/{id}/otp`, 120 s, uso único), WS público
+  `wss://api.derivws.com/trading/v1/options/ws/public`. O WS clássico
+  (`ws.derivws.com`) retorna 520 e não é usado. Limite de 50 assinaturas por
+  conexão: assinar só ativos visíveis (máx. 45 streams), keepalive 25 s,
+  reconexão com backoff 2 s→30 s com jitter, handshake 12 s, watchdog 70 s.
+  Boom 300 = `BOOM300N`; Volatility 100 (1s) = `1HZ100V`; 75 (1s) = `1HZ75V`.
+  Cripto na Deriv: só BTC/USD e ETH/USD — **não existe SOL** (mostrado como
+  indisponível).
+- **Binance**: API Key + Secret (HMAC-SHA256), spot, **saques sempre OFF**.
+  Credenciais criptografadas no servidor ⇒ a Binance executa mesmo com o
+  terminal fechado (ganho central). Se a `api.binance.com` bloquear a região
+  (HTTP 451, típico de IPs dos EUA; o serviço roda em `southamerica-east1`),
+  a conexão é recusada com erro claro `BINANCE_GEO_BLOCKED` e nada é salvo —
+  fallback documentado: chamadas assinadas no navegador (não implementado
+  nesta entrega; verificar da região antes de prometer).
+
+## Estratégias
+
+Bit Action (BTC/ETH) e Sola Action (SOL/Binance): sessões de Brasília
+04h–07h, 09h30–12h, 14h–17h; tendência 4H/1H; zonas/FVG/order blocks;
+confirmação 15M; entrada 5M/1M com padrão + rejeição + volume; checklist de
+7 itens; stop ≤ 1,5%; RR ≥ 1:2; parcial 50% no TP1; break-even após 1:1;
+trailing atrás de swings 5M; risco 1–2%/operação; pausa 1 h após 2 losses;
+para o dia após 3 losses; máx. 5 operações/dia; sem martingale.
+**Execução automática sem confirmação** (demo e real idênticos), uma execução
+por sinal por conta (claim idempotente). Ticket manual mantém cotação +
+confirmação. Guardas nunca são afrouxados para forçar trade.
+
+## Criar a conta do sócio
+
+`POST /api/admin/register-trader` (owner/admin) com `{email, password}` —
+e-mail único e obrigatório, senha ≥ 8. **Pendente: o e-mail do sócio, que o
+Victor ainda vai passar.** Ele conecta as próprias credenciais Deriv/Binance.
+
+## Roteiro de verificação manual
+
+1. Login por e-mail (trader) e por username (contas antigas seguem iguais).
+2. Conectar Deriv demo; conferir contas demo/real e saldos.
+3. Ciclo manual demo: cotação → comprar → posições → fechar.
+4. Troca demo/real (real com saldo zero não opera).
+5. Análise Bit Action dentro de uma sessão: veredito + logs detalhados.
+6. Conectar Binance (key/secret, saques OFF); saldos e pares.
+7. Isolamento: dois usuários, cada um só vê as próprias credenciais,
+   operações, posições, logs e metas (tentar acesso cruzado deve falhar).
+8. Lucro e metas: filtros, KPIs, gráficos e metas salvas.
+9. Responsivo: 390 px (coluna), 768–1439 px (grade), ≥1440 px (janelas).
+
+## Limites honestos
+
+- Execução automática real só é provada com setup de mercado válido e conta
+  fondeada (a real do Victor está com USD 0,00).
+- Calendário de notícias não integrado: o item do checklist é marcado com
+  ressalva e o fechamento pré-notícia forte ainda é manual.
+- Lucro Binance é bruto de taxas.
+- O monitor de posições roda no processo do Cloud Run: exige instância
+  sempre ativa (min-instances ≥ 1) para operar com o terminal fechado.
