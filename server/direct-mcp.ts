@@ -1413,14 +1413,47 @@ export function registerAuraDirectMcp(app: Express) {
 
     const session = sessions.get(sessionId);
     if (!session) {
-      return res.status(404).json({
-        jsonrpc: "2.0",
-        error: {
-          code: -32001,
-          message: "Session not found. Start a new MCP initialize request.",
-        },
-        id: null,
-      });
+      // A sessão MCP vive só na memória do processo que atendeu o initialize.
+      // O Cloud Run balanceia cada requisição entre instâncias sem afinidade,
+      // então o tools/list (ou o tools/call seguinte) pode cair numa instância
+      // que nunca viu esse session id — e o 404 "Session not found" aparecia
+      // mesmo com o initialize tendo passado (run #15, fase 6). As ferramentas
+      // MCP são funções puras do access token, sem estado de conversa guardado
+      // no servidor, então recriar a sessão a partir do token da requisição é
+      // equivalente a reutilizá-la: a sessão é reidratada de forma stateless
+      // (sem sessionIdGenerator) e a requisição é atendida normalmente, em
+      // qualquer instância. O token já foi validado pelo requireToken acima.
+      if (req.method !== "POST") {
+        return res.status(404).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32001,
+            message: "Session not found. Start a new MCP initialize request.",
+          },
+          id: null,
+        });
+      }
+      const rehydratedTransport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
+      const rehydratedServer = createServer(bearer(req));
+      rehydratedTransport.onerror = (error) => {
+        console.error("[MCP] transport error", error);
+      };
+      await rehydratedServer.connect(rehydratedTransport);
+      try {
+        await rehydratedTransport.handleRequest(req, res, req.body);
+      } catch (error) {
+        console.error("[MCP] request failed", error);
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: "mcp_request_failed",
+            message: error instanceof Error ? error.message : "MCP request failed",
+            requestId: crypto.randomUUID(),
+          });
+        }
+      } finally {
+        void rehydratedServer.close().catch(() => {});
+      }
+      return;
     }
 
     const sessionClaims = session.publicConduct
