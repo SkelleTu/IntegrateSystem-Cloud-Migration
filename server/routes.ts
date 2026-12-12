@@ -2221,13 +2221,18 @@ export async function registerRoutes(
   // da Invista PRO V10 e o proxy de health dela.
 
   // Fiscal Routes
+  // Download do AuraPrinter (gateway Windows de etiquetas).
+  // O .exe NÃO vai dentro da imagem do Cloud Run (o Dockerfile só copia
+  // dist/ + scripts/): quem compila e publica é o workflow
+  // .github/workflows/windows-printer-build.yml, que anexa
+  // AuraPrinter-win-x64.zip (AuraPrinter.exe + launcher seguro) na
+  // release "auraprinter-latest" do GitHub. Aqui só redirecionamos,
+  // então o botão da plataforma sempre entrega o build mais novo.
   app.get("/api/download/app", (req, res) => {
-    const filePath = path.join(process.cwd(), "attached_assets/dist_windows/AuraPrinter.exe");
-    if (!fs.existsSync(filePath)) {
-      console.error("Arquivo não encontrado em:", filePath);
-      return res.status(404).json({ message: "Aplicativo Aura Desktop não encontrado" });
-    }
-    res.download(filePath, "AuraPrinter.exe");
+    const downloadUrl =
+      process.env.AURAPRINTER_DOWNLOAD_URL ||
+      "https://github.com/SkelleTu/IntegrateSystem-Cloud-Migration/releases/download/auraprinter-latest/AuraPrinter-win-x64.zip";
+    return res.redirect(302, downloadUrl);
   });
 
   app.get("/api/windows/stream", isAuthenticated, (req, res) => {
