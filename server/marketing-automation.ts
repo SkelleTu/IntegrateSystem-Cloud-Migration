@@ -462,7 +462,7 @@ function computeIntegrations(): any[] {
     id, name, detail, configured, status: configured ? "configured" : "pending",
   });
   return [
-    item("muse", "Muse Meta AI", muse.configured ? `Conectada via ${muse.mode === "mcp" ? "MCP da Aura (/mcp)" : "endpoint compatível"} · modelo ${muse.model}` : "Ponte Muse: configure MUSE_BASE_URL e MUSE_API_KEY no Render ou conecte via MCP", muse.configured),
+    item("muse", "Muse Meta AI", muse.configured ? `Conectada via ${muse.mode === "mcp" ? "MCP da Aura (/mcp)" : "endpoint compatível"} · modelo ${muse.model}` : "Ponte Muse: configure MUSE_BASE_URL e MUSE_API_KEY no Google Cloud (Secret Manager do Cloud Run) ou conecte via MCP", muse.configured),
     item("kilo", "Kilo AI Gateway", "Provedor de IA com modo gratuito", Boolean(byId("kilo")?.configured || byId("kilo")?.anonymousFree)),
     item("openai", "OpenAI", "Provedor de IA", Boolean(byId("openai")?.configured)),
     item("gemini", "Google Gemini", "Provedor de IA", Boolean(byId("gemini")?.configured)),

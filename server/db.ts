@@ -9,7 +9,8 @@ import * as pgSchema from "../shared/pg-schema.js";
 import { getTableConfig } from "drizzle-orm/pg-core";
 
 // ─── 1. SQLite canônico no Google Drive; banco de trabalho em memória ────────
-const isProductionRuntime = process.env.NODE_ENV === "production" || Boolean(process.env.RENDER);
+// Cloud Run define K_SERVICE em toda revisão; NODE_ENV=production vem do Dockerfile.
+const isProductionRuntime = process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE);
 const localDevelopmentFile = process.env.VERCEL ? "/tmp/sqlite.db" : path.join(process.cwd(), "sqlite.db");
 
 export let lastRestoredDriveCheckpointAt: number | null = null;
@@ -89,7 +90,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       lastRestoredDriveFileName = candidate.name;
       console.log("[DB RESTORE] SQLite íntegro carregado do Google Drive:", candidate.name, bytes.byteLength, "bytes; modifiedTime:", candidate.modifiedTime || "indisponível");
       // Reuse the already-validated in-memory database. Re-importing the same
-      // 50+ MiB file creates a second WASM allocation and can exceed Render's
+      // 50+ MiB file creates a second WASM allocation and can exceed the Cloud Run container's
       // 512 MiB memory limit during startup.
       return restoredDatabase;
     } catch (error: any) {
@@ -162,7 +163,7 @@ export function isMaintenanceLocked(): boolean {
   return maintenanceLock !== null;
 }
 // Production state is held in memory and checkpointed to Google Drive by the backup
-// scheduler. The Render filesystem is deliberately never used as database storage.
+// scheduler. The container filesystem is deliberately never used as database storage.
 export function persistLocalSqlite() {
   if (!isProductionRuntime) fs.writeFileSync(localDevelopmentFile, sqlJsDb.export());
 }
@@ -1218,7 +1219,7 @@ export async function setupDatabase() {
     }
   }
 
-  // In Render, SQLite is an ephemeral mirror and Turso is the durable source of truth.
+  // In Cloud Run, SQLite is an ephemeral mirror and Turso is the durable source of truth.
   // Hydrate only when explicitly enabled; never overwrite a developer's local database by default.
   if (isRemoteEnabled && tursoClient && process.env.NODE_ENV !== "production" && process.env.AURA_SYNC_LOCAL_MIRROR_FROM_TURSO === "true") {
     const mirrorTables = [...new Set(TABLE_DEFINITIONS
@@ -1226,7 +1227,7 @@ export async function setupDatabase() {
       .filter((table): table is string => Boolean(table)))];
     const snapshot: Array<{ table: string; columns: string[]; rows: any[][] }> = [];
 
-    // Stage table snapshots concurrently to avoid exceeding Render's startup port-scan window.
+    // Stage table snapshots concurrently to avoid exceeding the Cloud Run startup probe window.
     const stagedSnapshots = await Promise.all(mirrorTables
       .filter((table) => table !== "runtime_events") // process-local telemetry is intentionally not mirrored
       .map(async (table) => {

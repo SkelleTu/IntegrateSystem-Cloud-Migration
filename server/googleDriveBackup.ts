@@ -343,7 +343,7 @@ export function startGoogleDriveBackupScheduler() {
 
   // A restart restores the canonical Drive checkpoint before this scheduler starts.
   // Re-exporting the same 50+ MiB database immediately on every boot caused avoidable
-  // memory spikes during Render rolling deployments. Reuse a fresh restored checkpoint
+  // memory spikes during Cloud Run rolling deployments. Reuse a fresh restored checkpoint
   // and only export immediately when no checkpoint exists or it is older than the
   // normal backup interval.
   const restoredCheckpointAt = lastRestoredDriveCheckpointAt;

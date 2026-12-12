@@ -1,8 +1,10 @@
 /**
  * Recuperação das variáveis do terminal a partir do arquivo de segredos.
  *
- * O Cloud Run monta o secret em /etc/secrets/render.env e o processo sobe
- * com `node --env-file`. Se o arquivo original não terminava com quebra de
+ * O Cloud Run monta o secret do Secret Manager em /etc/secrets/aura.env
+ * (nome novo; o antigo /etc/secrets/render.env ainda é aceito como fallback
+ * durante a troca do secret) e o processo sobe com `node --env-file`
+ * (scripts/start.mjs escolhe o arquivo). Se o arquivo original não terminava com quebra de
  * linha, a primeira variável acrescentada depois (TERMINAL_MASTER_KEY) fica
  * colada no fim da linha anterior e o parser do Node não a enxerga como
  * variável própria — o servidor então reporta "chave mestra não configurada"
@@ -23,12 +25,21 @@ export function ensureTerminalEnv(): void {
   loaded = true;
   const missing = TERMINAL_VARS.filter((name) => !process.env[name]?.trim());
   if (missing.length === 0) return;
-  let content: string;
-  try {
-    content = fs.readFileSync("/etc/secrets/render.env", "utf8");
-  } catch {
-    return; // Sem arquivo montado (dev local): vale só process.env.
+  const candidates = [
+    process.env.AURA_ENV_FILE,
+    "/etc/secrets/aura.env",
+    "/etc/secrets/render.env",
+  ].filter((value): value is string => Boolean(value));
+  let content: string | null = null;
+  for (const candidate of candidates) {
+    try {
+      content = fs.readFileSync(candidate, "utf8");
+      break;
+    } catch {
+      // Tenta o próximo caminho.
+    }
   }
+  if (content === null) return; // Sem arquivo montado (dev local): vale só process.env.
   for (const name of missing) {
     // Aceita a variável no início da linha OU colada após outro valor.
     const match = content.match(new RegExp(`${name}=([^\\s"']+)`));
