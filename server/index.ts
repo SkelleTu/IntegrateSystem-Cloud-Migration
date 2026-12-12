@@ -64,6 +64,7 @@ function buildBootstrapApp(): Express {
     service: "integrated-system",
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
+    rssMb: Math.round(process.memoryUsage().rss / 1048576),
     sentry: false,
   });
   bootstrap.get("/health", (_req, res) => {

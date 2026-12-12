@@ -1360,7 +1360,8 @@ export function startTerminalEngine(): { stop: () => void } {
   if (!analysisTimer) {
     analysisTimer = setInterval(() => void runAnalysisCycle(), 60 * 1000);
     analysisTimer.unref?.();
-    void runAnalysisCycle();
+    // 12/12/2026: sem ciclo imediato no boot (processo morria segundos
+    // após o ready); primeiro ciclo no tick de 60s.
   }
   if (!monitorTimer) {
     monitorTimer = setInterval(() => void runMonitorCycle(), 5 * 1000);
