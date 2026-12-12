@@ -70,28 +70,37 @@ export interface ChecklistItem {
 
 export interface Signal {
   asset: "BTC" | "ETH" | "SOL";
-  direction: "long" | "short" | "none";
-  /** Preço de referência no momento da análise. */
-  price: number;
-  entry: number | null;
-  stopLoss: number | null;
-  takeProfit1: number | null;
-  takeProfit2: number | null;
+  /** "Bit Action" (BTC/ETH) ou "Sola Action" (SOL). */
+  strategy: string;
+  direction: "buy" | "sell";
+  /** Preço de referência/entrada no momento do sinal. */
+  entry: number;
+  stop: number;
+  tp1: number;
+  tp2: number;
+  /** Risk/reward ponderado (TP1/TP2 vs stop). */
+  rr: number;
+  /** Motivo legível do sinal (zona, confirmação, gatilho, RR). */
+  reason: string;
   /** Chave idempotente do sinal (evita execução duplicada). */
   signalKey: string;
-  zones: Zone[];
-  createdAt: string; // ISO
 }
 
 export interface AnalysisResult {
   asset: "BTC" | "ETH" | "SOL";
   strategy: string;
   sessionOpen: boolean;
-  signal: Signal | null;
+  /** Preço de referência no momento da análise. */
+  price: number;
+  bias: "buy" | "sell" | null;
+  summary: string;
+  zones: Zone[];
   checklist: ChecklistItem[];
-  /** Veredito legível em PT (ex.: "Sem entrada — fora de sessão"). */
+  signal: Signal | null;
+  /** Veredito legível (ex.: "SINAL VÁLIDO", "AGUARDAR GATILHO", "SEM TRADE (fora de sessão)"). */
   verdict: string;
-  createdAt: string; // ISO
+  /** Gatilho que falta quando não há sinal; null quando há sinal. */
+  missingTrigger: string | null;
 }
 
 export interface ManagedPosition {
