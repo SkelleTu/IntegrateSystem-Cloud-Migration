@@ -486,7 +486,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
           configured: false,
           url: null,
           latencyMs: 0,
-          operatorMode: req.locals.operatorMode || "supreme",
+          operatorMode: res.locals.operatorMode || "supreme",
           error: "UNIVERSAL_SERVER_URL não configurada no Google Cloud.",
         });
       }
