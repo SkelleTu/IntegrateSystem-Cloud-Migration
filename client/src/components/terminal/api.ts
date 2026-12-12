@@ -1,0 +1,190 @@
+// Helpers tipados da API do Terminal (Aura) — todas as chamadas com credentials: "include".
+// Erros do backend são convertidos em mensagens em PT para exibição direta na tela.
+
+export type Broker = "deriv" | "binance";
+export type Direction = "buy" | "sell";
+export type Timeframe = "ticks" | "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d";
+export type StrategyAsset = "BTC" | "ETH" | "SOL";
+
+export interface TerminalUser { id: string | number; email: string; role: string }
+export interface DerivAccount { id: string; type: string; currency: string; balance: number }
+export interface BinanceBalance { asset: string; free: number; locked: number }
+export interface TerminalStatus {
+  user: TerminalUser;
+  masterKeyConfigured: boolean;
+  brokers: {
+    deriv: { connected: boolean; accounts: DerivAccount[]; selectedAccountId: string | null };
+    binance: { connected: boolean; balances: BinanceBalance[]; geoBlocked: boolean };
+  };
+}
+
+export interface SymbolInfo { symbol: string; display: string; marketOpen: boolean }
+export interface SymbolGroup { name: string; symbols: SymbolInfo[] }
+export interface Candle { time: number; open: number; high: number; low: number; close: number; volume: number }
+export interface Ticker { symbol: string; price: number; changePct: number }
+export interface Quote { quoteId: string; askPrice: number; payout: number }
+export interface Position {
+  id: string; symbol: string; direction: string; stake: number;
+  entryPrice: number; currentPrice: number; profit: number; strategy: string; status: string;
+}
+
+export interface ProfitBar { label: string; profit: number; pct: number }
+export interface PieSlice { label: string; value: number; pct: number }
+export interface ProfitOperation {
+  id?: string | number; symbol?: string; asset?: string; broker?: string; account?: string;
+  strategy?: string; direction?: string; stake?: number; profit?: number; result?: string;
+  status?: string; openedAt?: string; closedAt?: string; createdAt?: string; time?: string | number;
+}
+export interface Goals { daily: number; weekly: number; monthly: number }
+export interface ProfitResponse {
+  summary: { realized: number; open: number; count: number };
+  kpis: { winRate: number; returnPct: number; average: number; biggestWin: number; biggestLoss: number; profitFactor: number };
+  series: { time: number | string; cumulative: number }[];
+  barsMinute: ProfitBar[]; barsHour: ProfitBar[]; barsDay: ProfitBar[];
+  pie: { result: PieSlice[]; strategy: PieSlice[]; broker: PieSlice[]; asset: PieSlice[] };
+  operations: ProfitOperation[];
+  goals: Goals;
+  notes: string[];
+}
+export interface ProfitFilters {
+  period: string; broker?: string; account?: string; symbol?: string;
+  strategy?: string; result?: string; from?: string; to?: string;
+}
+
+export interface StrategySettings { capital: number | null; riskPct: number; enabled: boolean; warning?: string }
+export interface StrategyLog { id: string | number; asset: string; level: string; message: string; createdAt: string }
+export interface VerdictCheck { label: string; ok: boolean; detail: string }
+export interface StrategyVerdict {
+  asset: string; strategy: string; createdAt: string; sessionOpen: boolean;
+  summary: string; checklist: VerdictCheck[]; signal: string | null; missingTrigger: string | null;
+}
+export interface StrategyState {
+  sessionOpen: boolean; opsToday: number; lossesToday: number;
+  pausedUntil: string | null; canTrade: boolean; reasons: string[];
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
+}
+
+function mensagemErro(status: number, corpo: unknown): string {
+  if (corpo && typeof corpo === "object") {
+    const o = corpo as Record<string, unknown>;
+    for (const chave of ["error", "message", "detail"]) {
+      if (typeof o[chave] === "string" && o[chave]) return o[chave] as string;
+    }
+  }
+  if (status === 401) return "Sessão expirada. Entre novamente na Aura.";
+  if (status === 403) return "Sem permissão para esta ação.";
+  if (status === 404) return "Recurso não encontrado no servidor.";
+  if (status === 429) return "Muitas requisições — aguarde alguns segundos.";
+  if (status >= 500) return "Erro no servidor do terminal. Tente de novo em instantes.";
+  return `Falha na requisição (HTTP ${status}).`;
+}
+
+async function requisitar<T>(caminho: string, init?: RequestInit): Promise<T> {
+  let resposta: Response;
+  try {
+    resposta = await fetch(caminho, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      ...init,
+    });
+  } catch {
+    throw new ApiError("Sem conexão com o servidor do terminal.", 0);
+  }
+  const texto = await resposta.text();
+  let corpo: unknown = null;
+  if (texto) { try { corpo = JSON.parse(texto) as unknown; } catch { corpo = null; } }
+  if (!resposta.ok) throw new ApiError(mensagemErro(resposta.status, corpo), resposta.status);
+  return corpo as T;
+}
+
+const get = <T>(caminho: string) => requisitar<T>(caminho, { method: "GET" });
+const post = <T>(caminho: string, corpo?: unknown) =>
+  requisitar<T>(caminho, { method: "POST", body: corpo === undefined ? undefined : JSON.stringify(corpo) });
+const put = <T>(caminho: string, corpo: unknown) =>
+  requisitar<T>(caminho, { method: "PUT", body: JSON.stringify(corpo) });
+
+function qs(params: Record<string, string | number | undefined | null>): string {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
+
+// --- Status e corretoras ---
+export const buscarStatus = () => get<TerminalStatus>("/api/terminal/status");
+export const conectarDeriv = (pat: string, appId?: string) =>
+  post<{ ok: boolean }>("/api/terminal/brokers/deriv/connect", appId ? { pat, appId } : { pat });
+export const desconectarDeriv = () => post<{ ok: boolean }>("/api/terminal/brokers/deriv/disconnect");
+export const selecionarContaDeriv = (accountId: string) =>
+  post<{ ok: boolean }>("/api/terminal/brokers/deriv/select-account", { accountId });
+export const conectarBinance = (apiKey: string, apiSecret: string, testnet: boolean) =>
+  post<{ ok: boolean }>("/api/terminal/brokers/binance/connect", { apiKey, apiSecret, testnet });
+export const desconectarBinance = () => post<{ ok: boolean }>("/api/terminal/brokers/binance/disconnect");
+
+// --- Mercado ---
+export const buscarSimbolos = (broker: Broker) =>
+  get<{ groups: SymbolGroup[] }>(`/api/terminal/symbols${qs({ broker })}`);
+export const buscarCandles = (broker: Broker, symbol: string, timeframe: Timeframe, count = 300) =>
+  get<{ candles: Candle[] }>(`/api/terminal/candles${qs({ broker, symbol, timeframe, count })}`);
+export const buscarTicker = (broker: Broker, symbol: string) =>
+  get<Ticker>(`/api/terminal/ticker${qs({ broker, symbol })}`);
+
+// --- Boleta e posições ---
+export const cotar = (broker: Broker, symbol: string, direction: Direction, stake: number) =>
+  post<Quote>("/api/terminal/quote", { broker, symbol, direction, stake });
+export const executarManual = (broker: Broker, symbol: string, direction: Direction, stake: number, quoteId?: string) =>
+  post<{ ok: boolean; id?: string }>("/api/terminal/trade/manual",
+    quoteId ? { broker, symbol, direction, stake, quoteId } : { broker, symbol, direction, stake });
+export const buscarPosicoes = (broker: Broker) =>
+  get<{ positions: Position[] }>(`/api/terminal/positions${qs({ broker })}`);
+export const fecharPosicao = (broker: Broker, id: string) =>
+  post<{ ok: boolean }>("/api/terminal/positions/close", { broker, id });
+
+// --- Lucro e metas ---
+export const buscarLucro = (f: ProfitFilters) =>
+  get<ProfitResponse>(`/api/terminal/profit${qs({
+    period: f.period, broker: f.broker, account: f.account, symbol: f.symbol,
+    strategy: f.strategy, result: f.result, from: f.from, to: f.to,
+  })}`);
+export const buscarMetas = () => get<Goals>("/api/terminal/goals");
+export const salvarMetas = (goals: Goals) => put<Goals>("/api/terminal/goals", goals);
+
+// --- Estratégia (Bit Action / Sola Action) ---
+export const buscarConfigEstrategia = () => get<StrategySettings>("/api/terminal/strategy/settings");
+export const salvarConfigEstrategia = (s: { capital: number | null; riskPct: number; enabled: boolean }) =>
+  put<StrategySettings>("/api/terminal/strategy/settings", s);
+export const analisarAtivo = (asset: StrategyAsset) =>
+  post<{ ok: boolean }>("/api/terminal/strategy/analyze", { asset });
+export const buscarLogsEstrategia = (asset?: string, limit = 120) =>
+  get<{ logs: StrategyLog[] }>(`/api/terminal/strategy/logs${qs({ asset, limit })}`);
+export const buscarVeredito = (asset: StrategyAsset) =>
+  get<{ verdict: StrategyVerdict | null }>(`/api/terminal/strategy/verdict${qs({ asset })}`);
+export const buscarEstadoEstrategia = () => get<StrategyState>("/api/terminal/strategy/state");
+
+// --- Formatação (nunca inventa valor: sem dado vira "—") ---
+export const fmtNumero = (v: number | null | undefined, casas = 2): string =>
+  v === null || v === undefined || !Number.isFinite(v)
+    ? "—"
+    : v.toLocaleString("pt-BR", { minimumFractionDigits: casas, maximumFractionDigits: casas });
+
+export const fmtPreco = (v: number | null | undefined): string => {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  const casas = Math.abs(v) >= 1000 ? 2 : Math.abs(v) >= 1 ? 4 : 6;
+  return v.toLocaleString("pt-BR", { minimumFractionDigits: casas, maximumFractionDigits: casas });
+};
+
+export const fmtPct = (v: number | null | undefined, casas = 2): string =>
+  v === null || v === undefined || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : ""}${fmtNumero(v, casas)}%`;
+
+export const fmtHora = (iso: string | number | null | undefined): string => {
+  if (iso === null || iso === undefined || iso === "") return "—";
+  const d = typeof iso === "number" ? new Date(iso < 1e12 ? iso * 1000 : iso) : new Date(iso);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+};
+
+export const rotuloErro = (e: unknown): string =>
+  e instanceof Error ? e.message : "Erro inesperado. Tente novamente.";
