@@ -29,13 +29,13 @@ export default function Login() {
   };
 
   return (
-    <div className="h-[100dvh] min-h-[100dvh] w-full box-border flex items-center justify-center bg-black px-4 py-6 sm:px-6 sm:py-8 lg:px-12 max-[800px]:py-3 relative overflow-x-hidden overflow-y-auto font-body">
+    <div className="h-[100dvh] min-h-[100dvh] w-full box-border flex items-center justify-center bg-transparent px-4 py-6 sm:px-6 sm:py-8 lg:px-12 max-[800px]:py-3 relative overflow-x-hidden overflow-y-auto font-body">
       {/* Background Image with Overlay */}
       <div 
         className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat opacity-20 blur-[4px] scale-105"
         style={{ backgroundImage: `url(${luxuryBg})`, backgroundSize: 'cover' }}
       />
-      <div className="absolute inset-0 z-0 bg-gradient-to-b from-black/80 via-black/40 to-black/90" />
+      <div className="absolute inset-0 z-0 bg-gradient-to-b from-black/30 via-transparent to-black/40" />
 
       {/* Dynamic Background Highlights */}
       <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-primary/10 rounded-full blur-[120px] pointer-events-none" />

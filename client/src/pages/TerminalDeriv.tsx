@@ -227,13 +227,18 @@ export default function TerminalDeriv() {
   }, [layout]);
   useEffect(() => { localStorage.setItem(CHAVE_FAVORITOS, JSON.stringify(favoritos)); }, [favoritos]);
 
-  const atualizarStatus = useCallback(async () => {
-    try { setStatus(await buscarStatus()); } catch (e) { setErro(rotuloErro(e)); }
+  const atualizarStatus = useCallback(async (): Promise<boolean> => {
+    try { setStatus(await buscarStatus()); setErro(null); return true; }
+    catch (e) { setErro(rotuloErro(e)); return false; }
   }, []);
   useEffect(() => {
-    void atualizarStatus();
-    const id = window.setInterval(() => { void atualizarStatus(); }, 30000);
-    return () => window.clearInterval(id);
+    let vivo = true; let timer = 0;
+    const ciclo = async () => {
+      const ok = await atualizarStatus();
+      if (vivo) timer = window.setTimeout(() => { void ciclo(); }, ok ? 30000 : 4000);
+    };
+    void ciclo();
+    return () => { vivo = false; window.clearTimeout(timer); };
   }, [atualizarStatus]);
 
   // Símbolos ao trocar de corretora (só busca com a corretora conectada).
@@ -245,6 +250,7 @@ export default function TerminalDeriv() {
       try {
         const r = await buscarSimbolos(broker);
         if (!vivo) return;
+        setErro(null);
         setGrupos(r.groups ?? []);
         const todos = (r.groups ?? []).flatMap((g) => g.symbols);
         const preferido = todos.find((s) => /BTC/i.test(s.symbol) && s.marketOpen)
@@ -258,7 +264,7 @@ export default function TerminalDeriv() {
 
   const atualizarCandles = useCallback(async () => {
     if (!conectado || !simbolo) return;
-    try { setCandles((await buscarCandles(broker, simbolo, timeframe, 300)).candles ?? []); }
+    try { setCandles((await buscarCandles(broker, simbolo, timeframe, 300)).candles ?? []); setErro(null); }
     catch (e) { setErro(rotuloErro(e)); }
   }, [broker, simbolo, timeframe, conectado]);
 

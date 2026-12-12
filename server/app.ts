@@ -87,6 +87,18 @@ app.get("/api/health", (_req: Request, res: Response) => {
   res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
 });
 
+// Boot rápido (correção 12/12/2026): a porta abre antes da restauração do
+// banco; até o initApp terminar, a API responde 503 JSON (o cliente tenta de
+// novo) e os arquivos estáticos/SPA já são servidos — sem página branca de
+// dezenas de segundos no reload nem landing esperando o banco.
+app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  if (appReady || req.path === "/health" || req.path === "/runtime/status") return next();
+  res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
+});
+if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
+  serveStatic(app);
+}
+
 const normalizeCorsOrigin = (value: string): string => {
   try { return new URL(value.trim()).origin; } catch { return ""; }
 };
@@ -461,7 +473,8 @@ export async function initApp() {
         phase: "initialization",
         progress: 80,
       });
-      serveStatic(app);
+      // Estáticos já registrados no boot (antes das rotas da API); o
+      // fallback SPA ignora /api, então não há conflito.
     } else {
       try {
         const { setupVite } = await import("./vite");

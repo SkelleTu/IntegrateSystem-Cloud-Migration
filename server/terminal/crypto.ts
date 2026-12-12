@@ -14,12 +14,14 @@
  * logado aqui ou nas mensagens de erro.
  */
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { ensureTerminalEnv } from "./env";
 
 const VERSION = "v1";
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
 
 function loadMasterKey(): Buffer {
+  ensureTerminalEnv();
   const raw = process.env.TERMINAL_MASTER_KEY?.trim();
   if (!raw) {
     throw new Error(

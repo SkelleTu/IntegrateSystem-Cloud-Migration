@@ -120,7 +120,9 @@ function Router() {
     }
   }, [user, isLoading, location, setLocation]);
 
-  if (isLoading) {
+  const publicPagesNow = ["/", "/quem-somos", "/solucoes", "/casos-de-sucesso", "/blog", "/contato", "/privacy", "/terms", "/login", "/register", "/setup"];
+  const isPublicNow = publicPagesNow.includes(location) || location.startsWith("/blog/");
+  if (isLoading && !isPublicNow) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center">
         <Loader2 className="w-10 h-10 text-primary animate-spin" />
@@ -128,7 +130,7 @@ function Router() {
     );
   }
 
-  if (error) {
+  if (error && !isPublicNow) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center px-6">
         <div className="w-full max-w-md rounded-2xl border border-white/10 bg-black/70 p-6 text-center text-white backdrop-blur-xl">

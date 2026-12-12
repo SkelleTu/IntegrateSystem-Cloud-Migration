@@ -47,12 +47,12 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   const carregarLogs = useCallback(async () => {
     try {
       const r = await buscarLogsEstrategia(filtroLog === "todos" ? undefined : filtroLog, 150);
-      setLogs(r.logs ?? []);
+      setLogs(r.logs ?? []); setErro(null);
     } catch (e) { setErro(rotuloErro(e)); }
   }, [filtroLog]);
 
   const carregarVeredito = useCallback(async (a: StrategyAsset) => {
-    try { setVeredito((await buscarVeredito(a)).verdict); }
+    try { setVeredito((await buscarVeredito(a)).verdict); setErro(null); }
     catch (e) { setErro(rotuloErro(e)); }
   }, []);
 
@@ -67,7 +67,7 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
         setConfig(c);
         setCapitalTexto(c.capital === null ? "" : String(c.capital));
         setRiscoTexto(String(c.riskPct ?? ""));
-        setAtivado(Boolean(c.enabled));
+        setAtivado(Boolean(c.enabled)); setErro(null);
       } catch (e) { setErro(rotuloErro(e)); }
     })();
     void carregarEstado();
