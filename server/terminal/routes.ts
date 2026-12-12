@@ -1,0 +1,1551 @@
+/**
+ * Rotas HTTP do terminal — montadas em /api/terminal por index.ts.
+ *
+ * Regras que valem para TODAS as rotas:
+ * - Autenticação obrigatória (isAuthenticated do repo) e isolamento total
+ *   por user_id: nenhuma query lê/escreve dado de outro usuário.
+ * - Credencial (PAT, apiKey, apiSecret, OTP) nunca aparece em resposta
+ *   nem em log. O que volta p/ o frontend é só metadado: contas, saldos,
+ *   símbolos, operações.
+ * - Erros sempre em JSON `{ error: "mensagem em PT" }` com status coerente:
+ *   400 validação · 401 sessão · 404 não encontrado · 409 broker não
+ *   conectado · 502 erro da corretora · 503 banco/chave mestra indisponível.
+ * - Trade manual chega já confirmado pelo frontend (ticket com confirmação);
+ *   o backend não pede segunda confirmação, mas valida tudo de novo.
+ */
+import { Router, type NextFunction, type Request, type Response } from "express";
+import { z } from "zod";
+import {
+  deleteCredential,
+  ensureTerminalTables,
+  getCredential,
+  query,
+  recordOperation,
+  saveCredential,
+  setSelectedAccount,
+  terminalDbAvailable,
+  toNumber,
+} from "./db.js";
+import { isMasterKeyConfigured } from "./crypto.js";
+import {
+  DerivError,
+  derivListAccounts,
+  derivPortfolio,
+  derivProposal,
+  derivProposalAndBuy,
+  derivPublicCandles,
+  derivPublicSymbols,
+  derivSell,
+} from "./deriv.js";
+import {
+  BinanceError,
+  binanceAccount,
+  binanceExchangeInfoSymbols,
+  binanceKlines,
+  binanceOrder,
+  binanceTicker,
+} from "./binance.js";
+import { analyzeAsset, getStrategyState } from "./engine.js";
+import type {
+  BinanceCredentialPayload,
+  Broker,
+  DerivCredentialPayload,
+  OperationRecord,
+} from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+type AuthedRequest = Request & {
+  user?: { id: number; username?: string; email?: string; role?: string; enterpriseId?: number };
+};
+
+function userIdOf(req: Request): number {
+  const id = (req as AuthedRequest).user?.id;
+  if (typeof id !== "number" || !Number.isFinite(id)) {
+    throw new HttpError(401, "Sessão inválida. Faça login novamente.");
+  }
+  return id;
+}
+
+class HttpError extends Error {
+  status: number;
+  extra?: Record<string, unknown>;
+  constructor(status: number, message: string, extra?: Record<string, unknown>) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+type Handler = (req: Request, res: Response) => Promise<void>;
+
+function wrap(handler: Handler) {
+  return (req: Request, res: Response, _next: NextFunction): void => {
+    handler(req, res).catch((err: unknown) => {
+      if (res.headersSent) return;
+      if (err instanceof HttpError) {
+        res.status(err.status).json({ error: err.message, ...(err.extra ?? {}) });
+        return;
+      }
+      if (err instanceof BinanceError) {
+        res.status(502).json({
+          error: err.message,
+          code: err.code,
+          ...(err.code === "BINANCE_GEO_BLOCKED" ? { geoBlocked: true } : {}),
+        });
+        return;
+      }
+      if (err instanceof DerivError) {
+        res.status(502).json({ error: err.message, code: err.code });
+        return;
+      }
+      const message = err instanceof Error ? err.message : "";
+      if (/TERMINAL_MASTER_KEY|descriptografar|formato desconhecido/i.test(message)) {
+        res.status(503).json({
+          error:
+            "Cofre de credenciais indisponível no servidor (chave mestra). Avise o administrador.",
+        });
+        return;
+      }
+      if (/Banco do terminal indisponível/i.test(message)) {
+        res.status(503).json({ error: message });
+        return;
+      }
+      // Erro inesperado: log sem corpo da requisição (pode conter segredo).
+      console.error("[terminal] erro inesperado:", message || err);
+      res.status(500).json({ error: "Erro interno do terminal. Tente de novo." });
+    });
+  };
+}
+
+function requireDb(): void {
+  if (!terminalDbAvailable()) {
+    throw new HttpError(
+      503,
+      "Banco do terminal indisponível (Neon não configurado). Tente novamente mais tarde.",
+    );
+  }
+}
+
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body ?? {});
+  if (!result.success) {
+    const first = result.error.issues[0];
+    throw new HttpError(400, first?.message ?? "Dados inválidos.");
+  }
+  return result.data;
+}
+
+function brokerParam(value: unknown, fallback: Broker = "deriv"): Broker {
+  if (value === "deriv" || value === "binance") return value;
+  if (value === undefined || value === null || value === "") return fallback;
+  throw new HttpError(400, "Broker inválido. Use 'deriv' ou 'binance'.");
+}
+
+async function requireDerivCredential(
+  userId: number,
+): Promise<{ payload: DerivCredentialPayload; selectedAccountId: string }> {
+  requireDb();
+  const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
+  if (!cred) {
+    throw new HttpError(409, "Deriv não conectada. Conecte seu PAT primeiro.");
+  }
+  const selected =
+    cred.selectedAccountId ?? cred.payload.accounts?.[0]?.id ?? null;
+  if (!selected) {
+    throw new HttpError(409, "Nenhuma conta Deriv selecionada.");
+  }
+  return { payload: cred.payload, selectedAccountId: selected };
+}
+
+async function requireBinanceCredential(
+  userId: number,
+): Promise<BinanceCredentialPayload> {
+  requireDb();
+  const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
+  if (!cred) {
+    throw new HttpError(409, "Binance não conectada. Conecte suas chaves primeiro.");
+  }
+  return cred.payload;
+}
+
+const TIMEFRAMES: Record<string, number> = {
+  "1m": 60,
+  "2m": 120,
+  "3m": 180,
+  "5m": 300,
+  "10m": 600,
+  "15m": 900,
+  "30m": 1800,
+  "1h": 3600,
+  "2h": 7200,
+  "4h": 14400,
+  "6h": 21600,
+  "8h": 28800,
+  "12h": 43200,
+  "1d": 86400,
+  "3d": 259200,
+  "1w": 604800,
+  "1M": 2592000,
+};
+
+function timeframeOf(value: unknown): string {
+  const tf = typeof value === "string" && value ? value : "5m";
+  if (!(tf in TIMEFRAMES)) {
+    throw new HttpError(
+      400,
+      `Timeframe inválido: ${tf}. Use um de: ${Object.keys(TIMEFRAMES).join(", ")}.`,
+    );
+  }
+  return tf;
+}
+
+function intParam(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+// ---------------------------------------------------------------------------
+// Mapeamento de linhas do banco
+// ---------------------------------------------------------------------------
+
+interface OperationRow {
+  id: number;
+  user_id: number;
+  broker: string;
+  account_id: string | null;
+  symbol: string;
+  strategy: string;
+  direction: string | null;
+  stake: string | null;
+  payout: string | null;
+  profit: string | null;
+  status: string | null;
+  external_id: string | null;
+  opened_at: string | null;
+  closed_at: string | null;
+  meta: Record<string, unknown> | null;
+}
+
+function mapOperation(row: OperationRow): OperationRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    broker: row.broker as Broker,
+    accountId: row.account_id,
+    symbol: row.symbol,
+    strategy: row.strategy,
+    direction: row.direction ?? "",
+    stake: toNumber(row.stake),
+    payout: toNumber(row.payout),
+    profit: toNumber(row.profit),
+    status: row.status ?? "",
+    externalId: row.external_id,
+    openedAt: row.opened_at,
+    closedAt: row.closed_at,
+    meta: row.meta ?? {},
+  };
+}
+
+interface OperationFilters {
+  broker?: string;
+  account?: string;
+  symbol?: string;
+  strategy?: string;
+  result?: string;
+  from?: Date;
+  to?: Date;
+}
+
+/** Monta WHERE sempre ancorado em user_id ($1). Valores só via params. */
+function operationWhere(
+  userId: number,
+  filters: OperationFilters,
+): { where: string; params: unknown[] } {
+  const clauses = ["user_id = $1"];
+  const params: unknown[] = [userId];
+  const add = (clause: string, value: unknown) => {
+    params.push(value);
+    clauses.push(clause.replace("?", `$${params.length}`));
+  };
+  if (filters.broker) add("broker = ?", filters.broker);
+  if (filters.account) add("account_id = ?", filters.account);
+  if (filters.symbol) add("symbol = ?", filters.symbol);
+  if (filters.strategy) add("strategy = ?", filters.strategy);
+  if (filters.result === "win") clauses.push("profit > 0");
+  else if (filters.result === "loss") clauses.push("profit < 0");
+  else if (filters.result === "breakeven") clauses.push("profit = 0");
+  else if (filters.result === "open") clauses.push("profit IS NULL");
+  else if (filters.result) {
+    throw new HttpError(400, "Filtro result inválido. Use win, loss, breakeven ou open.");
+  }
+  if (filters.from) add("COALESCE(closed_at, opened_at) >= ?", filters.from);
+  if (filters.to) add("COALESCE(closed_at, opened_at) <= ?", filters.to);
+  return { where: clauses.join(" AND "), params };
+}
+
+function parseDateParam(value: unknown, label: string): Date | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new HttpError(400, `Data inválida em '${label}'. Use formato ISO.`);
+  }
+  return date;
+}
+
+function filtersFromQuery(req: Request): OperationFilters {
+  const q = req.query;
+  return {
+    broker: typeof q.broker === "string" && q.broker ? brokerParam(q.broker) : undefined,
+    account: typeof q.account === "string" && q.account ? q.account : undefined,
+    symbol: typeof q.symbol === "string" && q.symbol ? q.symbol : undefined,
+    // Frontend usa slugs (manual|bit-action|sola-action); banco guarda o nome.
+    strategy:
+      typeof q.strategy === "string" && q.strategy
+        ? ({ manual: "Manual", "bit-action": "Bit Action", "sola-action": "Sola Action" } as Record<string, string>)[
+            q.strategy.toLowerCase()
+          ] ?? q.strategy
+        : undefined,
+    result: typeof q.result === "string" && q.result ? q.result : undefined,
+    from: parseDateParam(q.from, "from"),
+    to: parseDateParam(q.to, "to"),
+  };
+}
+
+/** Início do dia de hoje em America/Sao_Paulo, como instante UTC. */
+function startOfTodaySaoPaulo(now = new Date()): Date {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "01";
+  // Brasil sem horário de verão desde 2019: offset fixo -03:00.
+  return new Date(
+    `${get("year")}-${get("month")}-${get("day")}T00:00:00-03:00`,
+  );
+}
+
+function bucketLabel(date: Date, kind: "minute" | "hour" | "day"): string {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  if (kind === "day") return `${get("year")}-${get("month")}-${get("day")}`;
+  if (kind === "hour") return `${get("day")}/${get("month")} ${get("hour")}:00`;
+  return `${get("hour")}:${get("minute")}`;
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+export function createTerminalRouter(isAuthenticated: unknown): Router {
+  const router = Router();
+  // Todas as rotas do terminal exigem sessão — inclusive o SSE.
+  router.use(isAuthenticated as never);
+
+  // --- Status -------------------------------------------------------------
+  router.get(
+    "/status",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const dbAvailable = terminalDbAvailable();
+      const base = {
+        dbAvailable,
+        masterKeyConfigured: isMasterKeyConfigured(),
+        deriv: { connected: false, accounts: [] as unknown[], selectedAccountId: null as string | null },
+        binance: { connected: false, testnet: false },
+      };
+      if (!dbAvailable) {
+        res.json(base);
+        return;
+      }
+      await ensureTerminalTables();
+      const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
+      if (deriv) {
+        base.deriv = {
+          connected: true,
+          // Contas/saldos do momento da conexão (podem estar defasados).
+          accounts: deriv.payload.accounts ?? [],
+          selectedAccountId: deriv.selectedAccountId,
+        };
+      }
+      const binance = await getCredential<BinanceCredentialPayload>(userId, "binance");
+      if (binance) {
+        base.binance = { connected: true, testnet: binance.payload.testnet === true };
+      }
+      res.json(base);
+    }),
+  );
+
+  // --- Deriv: conectar / desconectar / selecionar conta -------------------
+  router.post(
+    "/brokers/deriv/connect",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          pat: z.string().trim().min(8, "Informe o PAT (token) da Deriv."),
+          appId: z.string().trim().min(1).optional(),
+        }),
+        req.body,
+      );
+      const appId = body.appId ?? process.env.DERIV_APP_ID?.trim();
+      if (!appId) {
+        throw new HttpError(
+          400,
+          "Informe o App ID da Deriv (ou configure DERIV_APP_ID no servidor).",
+        );
+      }
+      // Valida o PAT listando as contas ANTES de salvar qualquer coisa.
+      const accounts = await derivListAccounts(body.pat, appId);
+      const selected =
+        accounts.find((a) => a.type === "demo") ?? accounts[0];
+      const payload: DerivCredentialPayload = { pat: body.pat, appId, accounts };
+      await saveCredential(userId, "deriv", payload, selected.id);
+      res.json({ connected: true, accounts, selectedAccountId: selected.id });
+    }),
+  );
+
+  router.post(
+    "/brokers/deriv/disconnect",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await deleteCredential(userId, "deriv");
+      res.json({ connected: false });
+    }),
+  );
+
+  router.post(
+    "/brokers/deriv/select-account",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          accountId: z.string().trim().min(1, "Informe a conta a selecionar."),
+        }),
+        req.body,
+      );
+      const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
+      if (!cred) throw new HttpError(409, "Deriv não conectada.");
+      // Revalida contra a Deriv e atualiza saldos guardados no payload.
+      const accounts = await derivListAccounts(cred.payload.pat, cred.payload.appId);
+      if (!accounts.some((a) => a.id === body.accountId)) {
+        throw new HttpError(400, "Conta não pertence a este token da Deriv.");
+      }
+      await saveCredential(
+        userId,
+        "deriv",
+        { ...cred.payload, accounts },
+        body.accountId,
+      );
+      res.json({ connected: true, accounts, selectedAccountId: body.accountId });
+    }),
+  );
+
+  // --- Binance: conectar / desconectar ------------------------------------
+  router.post(
+    "/brokers/binance/connect",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          apiKey: z.string().trim().min(8, "Informe a API key da Binance."),
+          apiSecret: z.string().trim().min(8, "Informe o API secret da Binance."),
+          testnet: z.boolean().optional().default(false),
+        }),
+        req.body,
+      );
+      // Valida com GET /account antes de salvar.
+      // DECISÃO: se a Binance responder 451 (bloqueio geográfico do IP do
+      // servidor), NÃO salvamos a credencial: guardar uma chave que o
+      // servidor não consegue usar só cria um estado "conectado" mentiroso.
+      // Retornamos 502 com geoBlocked:true para a UI explicar o problema.
+      let account: Awaited<ReturnType<typeof binanceAccount>>;
+      try {
+        account = await binanceAccount(body.apiKey, body.apiSecret, body.testnet);
+      } catch (err) {
+        if (err instanceof BinanceError && err.code === "BINANCE_GEO_BLOCKED") {
+          throw new HttpError(502, err.message, {
+            code: err.code,
+            geoBlocked: true,
+          });
+        }
+        throw err;
+      }
+      const payload: BinanceCredentialPayload = {
+        apiKey: body.apiKey,
+        apiSecret: body.apiSecret,
+        testnet: body.testnet,
+      };
+      await saveCredential(userId, "binance", payload, "spot");
+      res.json({
+        connected: true,
+        testnet: body.testnet,
+        canTrade: account.canTrade,
+        balances: account.balances.filter((b) => b.free > 0 || b.locked > 0),
+      });
+    }),
+  );
+
+  router.post(
+    "/brokers/binance/disconnect",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await deleteCredential(userId, "binance");
+      res.json({ connected: false });
+    }),
+  );
+
+  // --- Mercado: símbolos, candles, ticker ---------------------------------
+  router.get(
+    "/symbols",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const broker = brokerParam(req.query.broker);
+      if (broker === "deriv") {
+        res.json({ broker, symbols: await derivPublicSymbols() });
+        return;
+      }
+      // Binance: usa testnet se a credencial conectada for de testnet.
+      let testnet = false;
+      if (terminalDbAvailable()) {
+        const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
+        testnet = cred?.payload.testnet === true;
+      }
+      res.json({ broker, symbols: await binanceExchangeInfoSymbols(testnet) });
+    }),
+  );
+
+  router.get(
+    "/candles",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const broker = brokerParam(req.query.broker);
+      const symbol =
+        typeof req.query.symbol === "string" ? req.query.symbol.trim() : "";
+      if (!symbol) throw new HttpError(400, "Informe o símbolo.");
+      const timeframe = timeframeOf(req.query.timeframe);
+      const count = intParam(req.query.count, 500, 1, 5000);
+      if (broker === "deriv") {
+        const candles = await derivPublicCandles(
+          symbol,
+          TIMEFRAMES[timeframe],
+          count,
+        );
+        res.json({ broker, symbol, timeframe, candles });
+        return;
+      }
+      let testnet = false;
+      if (terminalDbAvailable()) {
+        const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
+        testnet = cred?.payload.testnet === true;
+      }
+      const candles = await binanceKlines(
+        symbol,
+        timeframe,
+        Math.min(count, 1000),
+        testnet,
+      );
+      res.json({ broker, symbol, timeframe, candles });
+    }),
+  );
+
+  router.get(
+    "/ticker",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const broker = brokerParam(req.query.broker);
+      const symbol =
+        typeof req.query.symbol === "string" ? req.query.symbol.trim() : "";
+      if (!symbol) throw new HttpError(400, "Informe o símbolo.");
+      if (broker === "deriv") {
+        // Sem endpoint de tick único exposto: preço = close da vela de 1m.
+        const candles = await derivPublicCandles(symbol, 60, 2);
+        const last = candles[candles.length - 1];
+        if (!last) throw new HttpError(502, "Deriv não retornou preço para o símbolo.");
+        res.json({
+          broker,
+          ticker: { symbol, price: last.close, changePct24h: null, time: last.time },
+        });
+        return;
+      }
+      let testnet = false;
+      if (terminalDbAvailable()) {
+        const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
+        testnet = cred?.payload.testnet === true;
+      }
+      res.json({ broker, ticker: await binanceTicker(symbol, testnet) });
+    }),
+  );
+
+  // --- Cotação -------------------------------------------------------------
+  const quoteSchema = z.object({
+    broker: z.enum(["deriv", "binance"]).default("deriv"),
+    symbol: z.string().trim().min(1, "Informe o símbolo."),
+    direction: z.string().trim().optional(),
+    contractType: z.string().trim().optional(),
+    stake: z.number().positive("O valor (stake) deve ser maior que zero.").optional(),
+    amount: z.number().positive("O valor deve ser maior que zero.").optional(),
+    duration: z.number().positive("A duração deve ser maior que zero.").optional(),
+    durationUnit: z.enum(["t", "s", "m", "h", "d"]).optional(),
+    currency: z.string().trim().min(3).max(8).optional(),
+    multiplier: z.number().positive().optional(),
+    barrier: z.string().trim().optional(),
+  });
+
+  function derivContractType(direction?: string, contractType?: string): string {
+    if (contractType) return contractType.toUpperCase();
+    const d = (direction ?? "").toLowerCase();
+    if (["up", "call", "long", "buy", "rise"].includes(d)) return "CALL";
+    if (["down", "put", "short", "sell", "fall"].includes(d)) return "PUT";
+    throw new HttpError(
+      400,
+      "Informe a direção (up/down) ou o tipo de contrato (contractType).",
+    );
+  }
+
+  router.post(
+    "/quote",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const body = parseBody(quoteSchema, req.body);
+      const amount = body.stake ?? body.amount;
+      if (body.broker === "deriv") {
+        if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
+        const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        const proposal = await derivProposal(
+          payload.pat,
+          payload.appId,
+          selectedAccountId,
+          {
+            symbol: body.symbol,
+            amount,
+            contractType: derivContractType(body.direction, body.contractType),
+            duration: body.duration ?? 5,
+            durationUnit: body.durationUnit ?? "m",
+            currency: body.currency,
+            multiplier: body.multiplier,
+            barrier: body.barrier,
+          },
+        );
+        res.json({ broker: "deriv", symbol: body.symbol, proposal });
+        return;
+      }
+      const cred = await requireBinanceCredential(userId);
+      const ticker = await binanceTicker(body.symbol, cred.testnet);
+      res.json({
+        broker: "binance",
+        symbol: body.symbol,
+        ticker,
+        estimatedQuantity:
+          amount != null && ticker.price > 0 ? amount / ticker.price : null,
+      });
+    }),
+  );
+
+  // --- Trade manual (já confirmado pelo frontend) --------------------------
+  router.post(
+    "/trade/manual",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const body = parseBody(
+        quoteSchema.extend({
+          quantity: z.number().positive("A quantidade deve ser maior que zero.").optional(),
+          quoteOrderQty: z.number().positive().optional(),
+          side: z.enum(["BUY", "SELL"]).optional(),
+          strategy: z.string().trim().min(1).max(80).optional(),
+        }),
+        req.body,
+      );
+      const strategy = body.strategy ?? "Manual";
+
+      if (body.broker === "deriv") {
+        const amount = body.stake ?? body.amount;
+        if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
+        const contractType = derivContractType(body.direction, body.contractType);
+        const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        const { proposal, buy } = await derivProposalAndBuy(
+          payload.pat,
+          payload.appId,
+          selectedAccountId,
+          {
+            symbol: body.symbol,
+            amount,
+            contractType,
+            duration: body.duration ?? 5,
+            durationUnit: body.durationUnit ?? "m",
+            currency: body.currency,
+            multiplier: body.multiplier,
+            barrier: body.barrier,
+          },
+        );
+        const operationId = await recordOperation({
+          userId,
+          broker: "deriv",
+          accountId: selectedAccountId,
+          symbol: body.symbol,
+          strategy,
+          direction: contractType,
+          stake: toNumber(buy?.buy_price) ?? amount,
+          payout: toNumber(proposal?.payout),
+          profit: null,
+          status: "open",
+          externalId:
+            buy?.contract_id != null ? String(buy.contract_id) : null,
+          openedAt: new Date(),
+          meta: {
+            proposalId: proposal?.id ?? null,
+            duration: body.duration ?? 5,
+            durationUnit: body.durationUnit ?? "m",
+            longcode: buy?.longcode ?? proposal?.longcode ?? null,
+          },
+        });
+        res.json({ ok: true, operationId, proposal, buy });
+        return;
+      }
+
+      // Binance spot market.
+      const cred = await requireBinanceCredential(userId);
+      const side =
+        body.side ??
+        (["sell", "short", "down", "put"].includes((body.direction ?? "").toLowerCase())
+          ? "SELL"
+          : "BUY");
+      const quoteOrderQty = body.quoteOrderQty ?? body.stake ?? body.amount;
+      if (body.quantity == null && quoteOrderQty == null) {
+        throw new HttpError(
+          400,
+          "Informe a quantidade (quantity) ou o valor em quote (stake/quoteOrderQty).",
+        );
+      }
+      const order = await binanceOrder(
+        cred.apiKey,
+        cred.apiSecret,
+        {
+          symbol: body.symbol,
+          side,
+          type: "MARKET",
+          quantity: body.quantity,
+          quoteOrderQty: body.quantity == null ? quoteOrderQty : undefined,
+        },
+        cred.testnet,
+      );
+      const filled = String(order?.status ?? "").toUpperCase() === "FILLED";
+      const operationId = await recordOperation({
+        userId,
+        broker: "binance",
+        accountId: cred.testnet ? "testnet" : "spot",
+        symbol: body.symbol,
+        strategy,
+        direction: side,
+        stake: toNumber(order?.cummulativeQuoteQty) ?? quoteOrderQty ?? null,
+        payout: null,
+        // Spot não tem "lucro" na compra: profit fica null até uma venda
+        // pareada ser registrada — não inventamos P&L.
+        profit: null,
+        status: filled ? "filled" : String(order?.status ?? "sent").toLowerCase(),
+        externalId: order?.orderId != null ? String(order.orderId) : null,
+        openedAt: new Date(),
+        closedAt: filled ? new Date() : null,
+        meta: {
+          executedQty: order?.executedQty ?? null,
+          fills: Array.isArray(order?.fills) ? order.fills : [],
+          testnet: cred.testnet,
+        },
+      });
+      res.json({ ok: true, operationId, order });
+    }),
+  );
+
+  // --- Posições -------------------------------------------------------------
+  async function managedPositions(userId: number, broker?: Broker) {
+    const rows = await query<Record<string, unknown>>(
+      `SELECT * FROM terminal_positions
+        WHERE user_id = $1 AND status = 'open'
+          AND ($2::text IS NULL OR broker = $2)
+        ORDER BY opened_at DESC`,
+      [userId, broker ?? null],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      broker: r.broker,
+      accountId: r.account_id,
+      symbol: r.symbol,
+      strategy: r.strategy,
+      direction: r.direction,
+      entryPrice: toNumber(r.entry_price),
+      quantity: toNumber(r.quantity),
+      stake: toNumber(r.stake),
+      stopLoss: toNumber(r.stop_loss),
+      takeProfit1: toNumber(r.take_profit1),
+      takeProfit2: toNumber(r.take_profit2),
+      partialDone: r.partial_done === true,
+      breakEvenDone: r.break_even_done === true,
+      externalIds: Array.isArray(r.external_ids) ? r.external_ids : [],
+      status: r.status,
+      openedAt: r.opened_at,
+      closedAt: r.closed_at,
+      meta: r.meta ?? {},
+    }));
+  }
+
+  router.get(
+    "/positions",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const broker =
+        typeof req.query.broker === "string" && req.query.broker
+          ? brokerParam(req.query.broker)
+          : undefined;
+      const managed = await managedPositions(userId, broker);
+      const result: Record<string, unknown> = { managed };
+
+      if (!broker || broker === "deriv") {
+        const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
+        if (cred?.selectedAccountId) {
+          try {
+            const portfolio = await derivPortfolio(
+              cred.payload.pat,
+              cred.payload.appId,
+              cred.selectedAccountId,
+            );
+            result.deriv = {
+              connected: true,
+              accountId: cred.selectedAccountId,
+              contracts: Array.isArray(portfolio?.contracts)
+                ? portfolio.contracts
+                : portfolio,
+            };
+          } catch (err) {
+            result.deriv = {
+              connected: true,
+              accountId: cred.selectedAccountId,
+              contracts: [],
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "Falha ao buscar contratos na Deriv.",
+            };
+          }
+        } else {
+          result.deriv = { connected: false, contracts: [] };
+        }
+      }
+      if (!broker || broker === "binance") {
+        const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
+        if (cred) {
+          try {
+            const account = await binanceAccount(
+              cred.payload.apiKey,
+              cred.payload.apiSecret,
+              cred.payload.testnet,
+            );
+            result.binance = {
+              connected: true,
+              testnet: cred.payload.testnet,
+              balances: account.balances.filter(
+                (b) => b.free > 0 || b.locked > 0,
+              ),
+            };
+          } catch (err) {
+            result.binance = {
+              connected: true,
+              balances: [],
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "Falha ao buscar saldos na Binance.",
+              geoBlocked:
+                err instanceof BinanceError &&
+                err.code === "BINANCE_GEO_BLOCKED",
+            };
+          }
+        } else {
+          result.binance = { connected: false, balances: [] };
+        }
+      }
+      res.json(result);
+    }),
+  );
+
+  router.post(
+    "/positions/close",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          broker: z.enum(["deriv", "binance"]),
+          contractId: z.union([z.string(), z.number()]).optional(),
+          positionId: z.number().int().positive().optional(),
+          symbol: z.string().trim().min(1).optional(),
+          quantity: z.number().positive().optional(),
+          price: z.number().nonnegative().optional(),
+        }),
+        req.body,
+      );
+
+      // Posição gerenciada (se informada) precisa ser do próprio usuário.
+      let managed: Record<string, unknown> | null = null;
+      if (body.positionId != null) {
+        const rows = await query<Record<string, unknown>>(
+          `SELECT * FROM terminal_positions
+            WHERE id = $1 AND user_id = $2 AND status = 'open'`,
+          [body.positionId, userId],
+        );
+        if (rows.length === 0) {
+          throw new HttpError(404, "Posição não encontrada ou já fechada.");
+        }
+        managed = rows[0];
+      }
+
+      let detail: unknown = null;
+      if (body.broker === "deriv") {
+        const externalIds = Array.isArray(managed?.external_ids)
+          ? (managed.external_ids as unknown[])
+          : [];
+        const contractId = body.contractId ?? externalIds[0];
+        if (contractId == null) {
+          throw new HttpError(400, "Informe o contractId a fechar.");
+        }
+        const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        detail = await derivSell(payload.pat, payload.appId, selectedAccountId, {
+          contractId: contractId as string | number,
+          price: body.price,
+        });
+        await recordOperation({
+          userId,
+          broker: "deriv",
+          accountId: selectedAccountId,
+          symbol: String(managed?.symbol ?? body.symbol ?? ""),
+          strategy: String(managed?.strategy ?? "Manual"),
+          direction: String(managed?.direction ?? ""),
+          stake: toNumber(managed?.stake),
+          payout: toNumber((detail as Record<string, unknown>)?.sold_for),
+          profit: null, // lucro exato vem da reconciliação com a Deriv
+          status: "closed",
+          externalId: String(contractId),
+          openedAt: (managed?.opened_at as string | undefined) ?? new Date(),
+          closedAt: new Date(),
+          meta: { soldFor: (detail as Record<string, unknown>)?.sold_for ?? null },
+        });
+      } else {
+        const symbol = body.symbol ?? (managed?.symbol as string | undefined);
+        const quantity =
+          body.quantity ?? toNumber(managed?.quantity) ?? undefined;
+        if (!symbol || quantity == null) {
+          throw new HttpError(
+            400,
+            "Para fechar na Binance informe symbol e quantity (venda a mercado).",
+          );
+        }
+        const cred = await requireBinanceCredential(userId);
+        detail = await binanceOrder(
+          cred.apiKey,
+          cred.apiSecret,
+          { symbol, side: "SELL", type: "MARKET", quantity },
+          cred.testnet,
+        );
+        await recordOperation({
+          userId,
+          broker: "binance",
+          accountId: cred.testnet ? "testnet" : "spot",
+          symbol,
+          strategy: String(managed?.strategy ?? "Manual"),
+          direction: "SELL",
+          stake: toNumber(
+            (detail as Record<string, unknown>)?.cummulativeQuoteQty,
+          ),
+          profit: null,
+          status: "filled",
+          externalId:
+            (detail as Record<string, unknown>)?.orderId != null
+              ? String((detail as Record<string, unknown>).orderId)
+              : null,
+          openedAt: new Date(),
+          closedAt: new Date(),
+          meta: { closeOfPositionId: body.positionId ?? null },
+        });
+      }
+
+      if (body.positionId != null) {
+        await query(
+          `UPDATE terminal_positions
+              SET status = 'closed', closed_at = now()
+            WHERE id = $1 AND user_id = $2`,
+          [body.positionId, userId],
+        );
+      }
+      res.json({ ok: true, detail });
+    }),
+  );
+
+  // --- Operações e lucro ----------------------------------------------------
+  router.get(
+    "/operations",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const { where, params } = operationWhere(userId, filtersFromQuery(req));
+      const limit = intParam(req.query.limit, 200, 1, 1000);
+      const offset = intParam(req.query.offset, 0, 0, 100_000);
+      const rows = await query<OperationRow>(
+        `SELECT * FROM terminal_operations
+          WHERE ${where}
+          ORDER BY COALESCE(closed_at, opened_at) DESC NULLS LAST, id DESC
+          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, limit, offset],
+      );
+      res.json({ operations: rows.map(mapOperation), limit, offset });
+    }),
+  );
+
+  router.get(
+    "/profit",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const period =
+        typeof req.query.period === "string" && req.query.period
+          ? req.query.period
+          : "today";
+      const now = new Date();
+      const filters = filtersFromQuery(req);
+      // Período define from/to, salvo custom (usa from/to da query).
+      switch (period) {
+        case "15m":
+          filters.from = new Date(now.getTime() - 15 * 60_000);
+          break;
+        case "1h":
+          filters.from = new Date(now.getTime() - 60 * 60_000);
+          break;
+        case "6h":
+          filters.from = new Date(now.getTime() - 6 * 60 * 60_000);
+          break;
+        case "today":
+          filters.from = startOfTodaySaoPaulo(now);
+          break;
+        case "7d":
+          filters.from = new Date(now.getTime() - 7 * 24 * 60 * 60_000);
+          break;
+        case "30d":
+          filters.from = new Date(now.getTime() - 30 * 24 * 60 * 60_000);
+          break;
+        case "all":
+          filters.from = undefined;
+          filters.to = undefined;
+          break;
+        case "custom":
+          break; // from/to já vieram da query
+        default:
+          throw new HttpError(
+            400,
+            "Período inválido. Use 15m, 1h, 6h, today, 7d, 30d, all ou custom.",
+          );
+      }
+      if (period !== "all" && period !== "custom") filters.to = now;
+
+      const { where, params } = operationWhere(userId, filters);
+      const MAX_ROWS = 5000;
+      const rows = await query<OperationRow>(
+        `SELECT * FROM terminal_operations
+          WHERE ${where}
+          ORDER BY COALESCE(closed_at, opened_at) ASC NULLS LAST, id ASC
+          LIMIT ${MAX_ROWS}`,
+        params,
+      );
+      const operations = rows.map(mapOperation);
+
+      const closed = operations.filter((o) => o.profit != null);
+      const open = operations.filter((o) => o.profit == null);
+      const realized = closed.reduce((sum, o) => sum + (o.profit ?? 0), 0);
+      const openExposure = open.reduce((sum, o) => sum + (o.stake ?? 0), 0);
+      const wins = closed.filter((o) => (o.profit ?? 0) > 0);
+      const losses = closed.filter((o) => (o.profit ?? 0) < 0);
+      const grossWin = wins.reduce((s, o) => s + (o.profit ?? 0), 0);
+      const grossLoss = losses.reduce((s, o) => s + (o.profit ?? 0), 0);
+      const closedStake = closed.reduce((s, o) => s + (o.stake ?? 0), 0);
+
+      let cumulative = 0;
+      const series = closed.map((o) => {
+        cumulative += o.profit ?? 0;
+        const when = o.closedAt ?? o.openedAt;
+        return {
+          time: when ? Math.floor(new Date(when).getTime() / 1000) : 0,
+          cumulative,
+        };
+      });
+
+      const bars = (kind: "minute" | "hour" | "day") => {
+        const buckets = new Map<string, number>();
+        for (const o of closed) {
+          const when = o.closedAt ?? o.openedAt;
+          if (!when) continue;
+          const label = bucketLabel(new Date(when), kind);
+          buckets.set(label, (buckets.get(label) ?? 0) + (o.profit ?? 0));
+        }
+        const totalAbs = [...buckets.values()].reduce(
+          (s, v) => s + Math.abs(v),
+          0,
+        );
+        return [...buckets.entries()].map(([label, profit]) => ({
+          label,
+          profit,
+          // pct = participação no lucro/prejuízo absoluto do período.
+          pct: totalAbs > 0 ? (profit / totalAbs) * 100 : 0,
+        }));
+      };
+
+      const pieBy = (key: (o: OperationRecord) => string) => {
+        const groups = new Map<string, { label: string; value: number; profit: number }>();
+        for (const o of operations) {
+          const label = key(o) || "—";
+          const group = groups.get(label) ?? { label, value: 0, profit: 0 };
+          group.value += 1;
+          group.profit += o.profit ?? 0;
+          groups.set(label, group);
+        }
+        return [...groups.values()].sort((a, b) => b.value - a.value);
+      };
+
+      const goalRows = await query<{
+        daily: string | null;
+        weekly: string | null;
+        monthly: string | null;
+      }>(
+        `SELECT daily, weekly, monthly FROM terminal_profit_goals WHERE user_id = $1`,
+        [userId],
+      );
+      const goals = goalRows[0]
+        ? {
+            daily: toNumber(goalRows[0].daily),
+            weekly: toNumber(goalRows[0].weekly),
+            monthly: toNumber(goalRows[0].monthly),
+          }
+        : { daily: null, weekly: null, monthly: null };
+
+      res.json({
+        period,
+        from: filters.from?.toISOString() ?? null,
+        to: filters.to?.toISOString() ?? null,
+        summary: {
+          realized,
+          open: openExposure,
+          openCount: open.length,
+          count: operations.length,
+        },
+        kpis: {
+          winRate:
+            wins.length + losses.length > 0
+              ? (wins.length / (wins.length + losses.length)) * 100
+              : null,
+          returnPct: closedStake > 0 ? (realized / closedStake) * 100 : null,
+          average: closed.length > 0 ? realized / closed.length : null,
+          biggestWin: wins.length
+            ? Math.max(...wins.map((o) => o.profit ?? 0))
+            : null,
+          biggestLoss: losses.length
+            ? Math.min(...losses.map((o) => o.profit ?? 0))
+            : null,
+          // Sem prejuízo no período, profit factor é indefinido (não ∞).
+          profitFactor:
+            grossLoss < 0 ? grossWin / Math.abs(grossLoss) : null,
+        },
+        series,
+        barsMinute: bars("minute"),
+        barsHour: bars("hour"),
+        barsDay: bars("day"),
+        pie: {
+          result: pieBy((o) =>
+            o.profit == null
+              ? "open"
+              : o.profit > 0
+                ? "win"
+                : o.profit < 0
+                  ? "loss"
+                  : "breakeven",
+          ),
+          strategy: pieBy((o) => o.strategy),
+          broker: pieBy((o) => o.broker),
+          asset: pieBy((o) => o.symbol),
+        },
+        operations: [...operations].reverse(),
+        goals,
+        notes: [
+          "Lucro realizado considera apenas operações registradas neste terminal com profit conhecido.",
+          "Operações abertas entram como exposição (stake), sem marcação a mercado.",
+          "Compras spot na Binance não geram profit até a venda pareada ser registrada.",
+          "Períodos usam o fuso America/Sao_Paulo; 'today' começa à meia-noite de Brasília.",
+          ...(operations.length >= MAX_ROWS
+            ? [`Resultado limitado às ${MAX_ROWS} operações mais antigas do período.`]
+            : []),
+        ],
+      });
+    }),
+  );
+
+  // --- Metas ----------------------------------------------------------------
+  router.get(
+    "/goals",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const rows = await query<{
+        daily: string | null;
+        weekly: string | null;
+        monthly: string | null;
+      }>(
+        `SELECT daily, weekly, monthly FROM terminal_profit_goals WHERE user_id = $1`,
+        [userId],
+      );
+      res.json(
+        rows[0]
+          ? {
+              daily: toNumber(rows[0].daily),
+              weekly: toNumber(rows[0].weekly),
+              monthly: toNumber(rows[0].monthly),
+            }
+          : { daily: null, weekly: null, monthly: null },
+      );
+    }),
+  );
+
+  router.put(
+    "/goals",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const goal = z
+        .number()
+        .nonnegative("Meta não pode ser negativa.")
+        .nullable()
+        .optional();
+      const body = parseBody(
+        z.object({ daily: goal, weekly: goal, monthly: goal }),
+        req.body,
+      );
+      await ensureTerminalTables();
+      const rows = await query<{
+        daily: string | null;
+        weekly: string | null;
+        monthly: string | null;
+      }>(
+        `INSERT INTO terminal_profit_goals (user_id, daily, weekly, monthly, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (user_id) DO UPDATE SET
+           daily = EXCLUDED.daily,
+           weekly = EXCLUDED.weekly,
+           monthly = EXCLUDED.monthly,
+           updated_at = now()
+         RETURNING daily, weekly, monthly`,
+        [userId, body.daily ?? null, body.weekly ?? null, body.monthly ?? null],
+      );
+      res.json({
+        daily: toNumber(rows[0].daily),
+        weekly: toNumber(rows[0].weekly),
+        monthly: toNumber(rows[0].monthly),
+      });
+    }),
+  );
+
+  // --- Estratégia -------------------------------------------------------------
+  router.get(
+    "/strategy/settings",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const rows = await query<{
+        capital: string | null;
+        risk_pct: string | null;
+        enabled: boolean;
+        updated_at: string;
+      }>(
+        `SELECT capital, risk_pct, enabled, updated_at
+           FROM terminal_strategy_settings WHERE user_id = $1`,
+        [userId],
+      );
+      const capital = rows[0] ? toNumber(rows[0].capital) : null;
+      res.json({
+        capital,
+        riskPct: rows[0] ? (toNumber(rows[0].risk_pct) ?? 1) : 1,
+        enabled: rows[0] ? rows[0].enabled : true,
+        updatedAt: rows[0]?.updated_at ?? null,
+        // Capital é explícito: sem ele, avisamos em vez de assumir saldo.
+        ...(capital == null
+          ? {
+              warning:
+                "Capital não configurado: informe o capital de referência para o motor dimensionar posições.",
+            }
+          : {}),
+      });
+    }),
+  );
+
+  router.put(
+    "/strategy/settings",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          capital: z
+            .number()
+            .positive("Capital deve ser maior que zero.")
+            .nullable()
+            .optional(),
+          riskPct: z
+            .number()
+            .positive("Risco por operação deve ser maior que zero.")
+            .max(100, "Risco por operação não pode passar de 100%.")
+            .optional(),
+          enabled: z.boolean().optional(),
+        }),
+        req.body,
+      );
+      await ensureTerminalTables();
+      const rows = await query<{
+        capital: string | null;
+        risk_pct: string | null;
+        enabled: boolean;
+        updated_at: string;
+      }>(
+        `INSERT INTO terminal_strategy_settings (user_id, capital, risk_pct, enabled, updated_at)
+         VALUES ($1, $2, COALESCE($3, 1), COALESCE($4, true), now())
+         ON CONFLICT (user_id) DO UPDATE SET
+           capital = CASE WHEN $5 THEN EXCLUDED.capital
+                          ELSE terminal_strategy_settings.capital END,
+           risk_pct = COALESCE($3, terminal_strategy_settings.risk_pct),
+           enabled = COALESCE($4, terminal_strategy_settings.enabled),
+           updated_at = now()
+         RETURNING capital, risk_pct, enabled, updated_at`,
+        [
+          userId,
+          body.capital ?? null,
+          body.riskPct ?? null,
+          body.enabled ?? null,
+          body.capital !== undefined,
+        ],
+      );
+      const capital = toNumber(rows[0].capital);
+      res.json({
+        capital,
+        riskPct: toNumber(rows[0].risk_pct) ?? 1,
+        enabled: rows[0].enabled,
+        updatedAt: rows[0].updated_at,
+        ...(capital == null
+          ? {
+              warning:
+                "Capital não configurado: informe o capital de referência para o motor dimensionar posições.",
+            }
+          : {}),
+      });
+    }),
+  );
+
+  router.post(
+    "/strategy/analyze",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          asset: z.enum(["BTC", "ETH", "SOL"], {
+            message: "Ativo inválido. Use BTC, ETH ou SOL.",
+          }),
+        }),
+        req.body,
+      );
+      const result = await analyzeAsset(userId, body.asset);
+      res.json(result);
+    }),
+  );
+
+  router.get(
+    "/strategy/logs",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const asset =
+        typeof req.query.asset === "string" && req.query.asset
+          ? req.query.asset.toUpperCase()
+          : null;
+      const limit = intParam(req.query.limit, 100, 1, 500);
+      const rows = await query<{
+        id: number;
+        asset: string | null;
+        level: string;
+        message: string;
+        created_at: string;
+      }>(
+        `SELECT id, asset, level, message, created_at
+           FROM terminal_strategy_logs
+          WHERE user_id = $1 AND ($2::text IS NULL OR asset = $2)
+          ORDER BY id DESC
+          LIMIT $3`,
+        [userId, asset, limit],
+      );
+      res.json({ logs: rows.reverse() });
+    }),
+  );
+
+  router.get(
+    "/strategy/verdict",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      await ensureTerminalTables();
+      const asset =
+        typeof req.query.asset === "string" && req.query.asset
+          ? req.query.asset.toUpperCase()
+          : "BTC";
+      if (!["BTC", "ETH", "SOL"].includes(asset)) {
+        throw new HttpError(400, "Ativo inválido. Use BTC, ETH ou SOL.");
+      }
+      const rows = await query<Record<string, unknown>>(
+        `SELECT id, asset, strategy, session_open, signal, checklist, verdict, created_at
+           FROM terminal_strategy_analyses
+          WHERE user_id = $1 AND asset = $2
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+        [userId, asset],
+      );
+      if (rows.length === 0) {
+        res.json({ asset, analysis: null });
+        return;
+      }
+      const row = rows[0];
+      res.json({
+        asset,
+        analysis: {
+          id: row.id,
+          asset: row.asset,
+          strategy: row.strategy,
+          sessionOpen: row.session_open,
+          signal: row.signal,
+          checklist: row.checklist,
+          verdict: row.verdict,
+          createdAt: row.created_at,
+        },
+      });
+    }),
+  );
+
+  router.get(
+    "/strategy/state",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const state = await getStrategyState(userId);
+      res.json(state);
+    }),
+  );
+
+  // --- Stream SSE (logs da estratégia em tempo real) -------------------------
+  router.get("/stream", (req: Request, res: Response) => {
+    let userId: number;
+    try {
+      userId = userIdOf(req);
+      requireDb();
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res
+        .status(status)
+        .json({ error: err instanceof Error ? err.message : "Erro no stream." });
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    send("connected", { ok: true });
+
+    let lastId: number | null = null;
+    let polling = false;
+    let closed = false;
+
+    const poll = async () => {
+      if (polling || closed) return;
+      polling = true;
+      try {
+        await ensureTerminalTables();
+        if (lastId === null) {
+          // Começa do "agora": histórico vem de GET /strategy/logs.
+          const rows = await query<{ max: string | null }>(
+            `SELECT COALESCE(MAX(id), 0) AS max
+               FROM terminal_strategy_logs WHERE user_id = $1`,
+            [userId],
+          );
+          lastId = Number(rows[0]?.max ?? 0);
+        } else {
+          const rows = await query<{
+            id: number;
+            asset: string | null;
+            level: string;
+            message: string;
+            created_at: string;
+          }>(
+            `SELECT id, asset, level, message, created_at
+               FROM terminal_strategy_logs
+              WHERE user_id = $1 AND id > $2
+              ORDER BY id ASC
+              LIMIT 100`,
+            [userId, lastId],
+          );
+          for (const row of rows) {
+            lastId = Math.max(lastId, row.id);
+            send("log", row);
+          }
+        }
+      } catch {
+        // Falha transitória de polling não mata o stream; tenta no próximo ciclo.
+      } finally {
+        polling = false;
+      }
+    };
+
+    void poll();
+    const pollTimer = setInterval(() => void poll(), 2_000);
+    const heartbeat = setInterval(() => {
+      res.write(": heartbeat\n\n");
+    }, 25_000);
+
+    req.on("close", () => {
+      closed = true;
+      clearInterval(pollTimer);
+      clearInterval(heartbeat);
+    });
+  });
+
+  return router;
+}

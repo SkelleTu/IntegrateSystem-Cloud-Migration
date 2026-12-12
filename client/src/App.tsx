@@ -68,7 +68,7 @@ const AuraWindows = lazy(() => import("./pages/AuraWindows"));
 const Backup = lazy(() => import("./pages/Backup"));
 const SetupEnterprise = lazy(() => import("./pages/SetupEnterprise"));
 const MarketingHub = lazy(() => import("./pages/MarketingHub"));
-const RendaVariavel = lazy(() => import("./pages/RendaVariavel"));
+const TerminalDeriv = lazy(() => import("./pages/TerminalDeriv"));
 import DatabaseManager from "@/pages/DatabaseManager";
 
 function RouteLoading() {
@@ -220,7 +220,7 @@ function Router() {
             <Route path="/backup" component={Backup} />
             <Route path="/database" component={DatabaseManager} />
             <Route path="/marketing" component={MarketingHub} />
-            <Route path="/renda-variavel" component={RendaVariavel} />
+            <Route path="/renda-variavel" component={TerminalDeriv} />
             <Route component={NotFound} />
           </Switch>
           </Suspense>

@@ -31,6 +31,7 @@ import { neonPool } from "./neon-db.js";
 import { ensureAuditTriggers, localSqlite } from "./db.js";
 import { NeonSessionStore } from "./neon-session-store.js";
 import { registerMarketingAIRoutes } from "./marketing-ai.js";
+import { registerTerminalRoutes } from "./terminal/index.js";
 import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
 import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
 
@@ -131,6 +132,10 @@ function defaultSqlitePermissions(role: string): Record<string, Record<string, b
     for (const module of ACCOUNT_MODULE_KEYS.filter((module) => !["master","account_branches"].includes(module))) {
       permissions[module] = {view:true,create:true,edit:true,delete:true,approve:true,administer:false};
     }
+  } else if (normalized === "trader") {
+    // Papel trader (Terminal Deriv nativo): só Renda Variável.
+    permissions.dashboard = {view:true,create:false,edit:false,delete:false,approve:false,administer:false};
+    permissions.variable_income = {view:true,create:true,edit:true,delete:true,approve:true,administer:false};
   } else {
     permissions.dashboard = {view:true,create:false,edit:false,delete:false,approve:false,administer:false};
     permissions.cashier = {view:true,create:true,edit:true,delete:false,approve:false,administer:false};
@@ -151,7 +156,7 @@ function moduleForApiPath(pathname: string): string | null {
   if (p.startsWith("/api/admin/account-branches")) return "account_branches";
   if (p.startsWith("/api/admin/monitoring")) return "monitoring";
   if (p.startsWith("/api/marketing")) return "marketing";
-  if (p.startsWith("/api/renda-variavel")) return "variable_income";
+  if (p.startsWith("/api/terminal")) return "variable_income";
   if (p.startsWith("/api/time-clock") || p.startsWith("/api/auth/register-fingerprint")) return "timeclock";
   if (p.startsWith("/api/fiscal")) return "fiscal";
   if (p.startsWith("/api/labels")) return "labels";
@@ -233,8 +238,11 @@ async function getAuthoritativeUserByUsername(username: string): Promise<any | u
   const exact = await storage.getUserByUsername(normalized);
   if (exact) return exact;
   const users = await storage.getUsers();
+  const wanted = normalized.toLocaleLowerCase("en-US");
+  // Login aceita username OU e-mail (usuários do terminal logam com e-mail).
   return users.find((candidate: any) =>
-    String(candidate.username || "").trim().toLocaleLowerCase("en-US") === normalized.toLocaleLowerCase("en-US")
+    String(candidate.username || "").trim().toLocaleLowerCase("en-US") === wanted ||
+    String(candidate.email || "").trim().toLocaleLowerCase("en-US") === wanted
   );
 }
 
@@ -1212,6 +1220,58 @@ export async function registerRoutes(
     }
   });
 
+  // Cadastro de usuário trader do terminal (ex.: sócio). E-mail único e
+  // obrigatório; login por e-mail + senha; papel trader só enxerga Renda
+  // Variável e só as próprias credenciais/operações (isolamento por user_id).
+  app.post("/api/admin/register-trader", isAuthenticated, async (req, res) => {
+    const user = req.user as any;
+    if (!hasAdminRole(user)) return res.status(403).json({ message: "Apenas administradores podem cadastrar traders." });
+    if (!neonPool || !neonOperational) return res.status(503).json({ message: "Banco de dados indisponível para criar contas." });
+    try {
+      const schema = z.object({
+        email: z.string().trim().toLowerCase().email().max(160),
+        password: z.string().min(8).max(128),
+        username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9._-]+$/).optional(),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: "Informe e-mail válido e senha com pelo menos 8 caracteres." });
+      const email = parsed.data.email;
+      const existing = await getAuthoritativeUserByUsername(email);
+      if (existing) return res.status(409).json({ message: "Este e-mail já está em uso." });
+      const baseUsername = (parsed.data.username || email.split("@")[0]).toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 32) || "trader";
+      let username = baseUsername;
+      for (let i = 2; await getAuthoritativeUserByUsername(username); i++) username = `${baseUsername}${i}`.slice(0, 32);
+      const hashed = await hashPassword(parsed.data.password);
+      const nextIdResult = await neonPool.query("SELECT nextval(pg_get_serial_sequence('public.users','id')) AS id");
+      const newId = Number(nextIdResult.rows[0]?.id);
+      if (!Number.isSafeInteger(newId) || newId <= 0) throw new Error("Não foi possível reservar um ID para a nova conta.");
+      const inserted = await neonPool.query(
+        `INSERT INTO users (id,username,email,password,role,enterprise_id)
+         VALUES ($1,$2,$3,$4,'trader',NULL)
+         RETURNING id,username,email,role,enterprise_id AS "enterpriseId"`,
+        [newId, username, email, hashed],
+      );
+      const newUser = inserted.rows[0];
+      const permissions = defaultSqlitePermissions("trader");
+      await neonPool.query(
+        "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3) ON CONFLICT (user_id) DO UPDATE SET status='active',permissions=EXCLUDED.permissions,updated_by=EXCLUDED.updated_by,updated_at=NOW()",
+        [newUser.id, JSON.stringify(permissions), Number(user.id)],
+      );
+      try {
+        localSqlite.exec(
+          "INSERT OR IGNORE INTO aura_account_controls(user_id,status,permissions,updated_by,updated_at) VALUES (?,?,?,?,?)",
+          [Number(newUser.id), "active", JSON.stringify(permissions), Number(user.id), Date.now()],
+        );
+      } catch (mirrorError: any) {
+        console.warn("[TERMINAL] Trader controls mirror deferred:", mirrorError?.message || mirrorError);
+      }
+      return res.status(201).json(toPublicUser(newUser));
+    } catch (err: any) {
+      console.error("[TERMINAL] Trader creation failed:", err?.message || err);
+      return res.status(500).json({ message: "Não foi possível criar a conta trader." });
+    }
+  });
+
   // ─── Meus Estabelecimentos (para o usuário logado) ─────────────────────────
   app.get("/api/my-enterprises", isAuthenticated, async (req, res) => {
     const user = req.user as any;
@@ -2137,38 +2197,8 @@ export async function registerRoutes(
     }
   }
 
-  // Readiness proxy for the embedded Invista PRO V10 module.
-  // Aura keeps its own loader visible while the Render service wakes up.
-  app.get("/api/renda-variavel/health", isAuthenticated, async (_req: any, res: any) => {
-    const upstreamBase = String(process.env.INVISTA_PRO_V10_URL || "https://invista-pro-v10-kzlv.onrender.com").trim().replace(/\/+$/, "");
-    try {
-      const upstream = await fetch(upstreamBase + "/api/observability/health", {
-        method: "GET", headers: { Accept: "application/json" }, cache: "no-store",
-        signal: AbortSignal.timeout(9000),
-      });
-      const payload: any = await upstream.json().catch(() => ({}));
-      const ready = upstream.ok && payload?.status === "healthy" &&
-        payload?.routesReady === true && payload?.persistenceReady === true;
-      // Correção 11/12/2026: o cliente precisa distinguir "servidor acordando"
-      // de "servidor no ar, mas banco de dados indisponível" — sem isso a tela
-      // ficava travada em "AGUARDANDO DISPONIBILIDADE DO BANCO DE DADOS".
-      const degraded = upstream.ok && payload?.persistenceReady === false;
-      return res.status(ready ? 200 : 503).json({
-        ready,
-        status: ready ? "ready" : degraded ? "degraded" : String(payload?.status || "starting"),
-        degraded,
-        upstreamStatus: String(payload?.status || "unknown"),
-        routesReady: payload?.routesReady === true,
-        persistenceReady: payload?.persistenceReady === true,
-        retryAfterMs: 2500,
-      });
-    } catch (error: any) {
-      return res.status(503).json({
-        ready: false, status: "unreachable", degraded: false, upstreamStatus: "unreachable", retryAfterMs: 2500,
-        message: error?.name === "TimeoutError" ? "A plataforma ainda está inicializando." : "Aguardando a aplicação de investimentos.",
-      });
-    }
-  });
+  // Renda Variável: terminal nativo (server/terminal) substituiu o iframe
+  // da Invista PRO V10 e o proxy de health dela.
 
   // Fiscal Routes
   app.get("/api/download/app", (req, res) => {
@@ -4244,6 +4274,7 @@ export async function registerRoutes(
   });
 
   registerMarketingAIRoutes(app, isAuthenticated, marketingTenant);
+  registerTerminalRoutes(app, isAuthenticated);
 
   return httpServer;
 }

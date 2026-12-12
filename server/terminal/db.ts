@@ -1,0 +1,361 @@
+/**
+ * Persistência do terminal no Neon (Postgres), via `neonPool` do repo.
+ *
+ * Decisões:
+ * - Isolamento total por `user_id`: toda query de leitura/escrita filtra
+ *   pelo usuário logado. Não existe query "global" neste módulo.
+ * - `neonPool` pode ser null (Neon não configurado/indisponível). Nesse caso
+ *   `terminalDbAvailable()` é false e as rotas respondem 503 com mensagem
+ *   clara, sem derrubar o boot do servidor.
+ * - Tabelas criadas com CREATE TABLE IF NOT EXISTS (idempotente), com cache
+ *   de promise para não repetir DDL a cada requisição. Se a criação falhar,
+ *   o cache é limpo para permitir nova tentativa na próxima chamada.
+ * - Credencial é guardada como encryptSecret(JSON.stringify(payload)).
+ *   O objeto descriptografado só existe em memória, no servidor.
+ */
+import { neonPool } from "../neon-db.js";
+import { decryptSecret, encryptSecret } from "./crypto.js";
+import type { Broker } from "./types.js";
+
+export function terminalDbAvailable(): boolean {
+  return neonPool != null;
+}
+
+function requirePool(): NonNullable<typeof neonPool> {
+  if (neonPool == null) {
+    throw new Error(
+      "Banco do terminal indisponível (Neon não configurado). Tente novamente mais tarde.",
+    );
+  }
+  return neonPool;
+}
+
+/**
+ * Query parametrizada genérica. Nunca interpolar valores no SQL —
+ * sempre passar por `params` ($1, $2, ...).
+ */
+export async function query<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  const pool = requirePool();
+  const result = await pool.query(sql, params as never[]);
+  return result.rows as T[];
+}
+
+const DDL: string[] = [
+  `CREATE TABLE IF NOT EXISTS terminal_broker_credentials (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     broker text NOT NULL,
+     encrypted_payload text NOT NULL,
+     selected_account_id text,
+     meta jsonb NOT NULL DEFAULT '{}'::jsonb,
+     created_at timestamptz NOT NULL DEFAULT now(),
+     updated_at timestamptz NOT NULL DEFAULT now(),
+     UNIQUE (user_id, broker)
+   )`,
+  `CREATE TABLE IF NOT EXISTS terminal_operations (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     broker text NOT NULL,
+     account_id text,
+     symbol text NOT NULL,
+     strategy text NOT NULL DEFAULT 'Manual',
+     direction text,
+     stake numeric,
+     payout numeric,
+     profit numeric,
+     status text,
+     external_id text,
+     opened_at timestamptz,
+     closed_at timestamptz,
+     meta jsonb NOT NULL DEFAULT '{}'::jsonb
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_operations_user
+     ON terminal_operations (user_id, opened_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS terminal_positions (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     broker text NOT NULL,
+     account_id text,
+     symbol text NOT NULL,
+     strategy text,
+     direction text,
+     entry_price numeric,
+     quantity numeric,
+     stake numeric,
+     stop_loss numeric,
+     take_profit1 numeric,
+     take_profit2 numeric,
+     partial_done boolean NOT NULL DEFAULT false,
+     break_even_done boolean NOT NULL DEFAULT false,
+     external_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+     status text NOT NULL DEFAULT 'open',
+     opened_at timestamptz NOT NULL DEFAULT now(),
+     closed_at timestamptz,
+     meta jsonb NOT NULL DEFAULT '{}'::jsonb
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_positions_user
+     ON terminal_positions (user_id, status)`,
+  `CREATE TABLE IF NOT EXISTS terminal_strategy_analyses (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     asset text NOT NULL,
+     strategy text,
+     session_open boolean,
+     signal jsonb,
+     checklist jsonb,
+     verdict text,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_analyses_user
+     ON terminal_strategy_analyses (user_id, asset, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS terminal_strategy_logs (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     asset text,
+     level text NOT NULL DEFAULT 'info',
+     message text NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_logs_user
+     ON terminal_strategy_logs (user_id, id DESC)`,
+  // signal_key UNIQUE global: é a trava de idempotência da execução
+  // automática. A chave deve embutir user/asset/direção/janela (engine).
+  `CREATE TABLE IF NOT EXISTS terminal_auto_executions (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     signal_key text NOT NULL UNIQUE,
+     broker text,
+     account_id text,
+     status text,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE TABLE IF NOT EXISTS terminal_profit_goals (
+     user_id int PRIMARY KEY,
+     daily numeric,
+     weekly numeric,
+     monthly numeric,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE TABLE IF NOT EXISTS terminal_strategy_settings (
+     user_id int PRIMARY KEY,
+     capital numeric,
+     risk_pct numeric NOT NULL DEFAULT 1,
+     enabled boolean NOT NULL DEFAULT true,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  // Colunas usadas pelo engine de estratégias (alinhamento engine<->schema).
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS asset text`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS stop_price numeric`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS tp1_price numeric`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS tp2_price numeric`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS contract_ids jsonb NOT NULL DEFAULT '[]'::jsonb`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS signal_key text`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS breakeven_done boolean NOT NULL DEFAULT false`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS current_price numeric`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS pnl numeric`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS close_reason text`,
+  `ALTER TABLE terminal_positions ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()`,
+  `ALTER TABLE terminal_positions ALTER COLUMN symbol DROP NOT NULL`,
+  `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS price numeric`,
+  `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS bias text`,
+  `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS summary text`,
+  `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS zones jsonb`,
+];
+
+let ensurePromise: Promise<void> | null = null;
+
+/** Cria as tabelas do terminal (idempotente, com cache de promise). */
+export function ensureTerminalTables(): Promise<void> {
+  if (ensurePromise) return ensurePromise;
+  ensurePromise = (async () => {
+    const pool = requirePool();
+    for (const statement of DDL) {
+      await pool.query(statement);
+    }
+  })().catch((err) => {
+    // Limpa o cache: uma falha transitória do Neon não pode condenar
+    // o processo inteiro até o próximo restart.
+    ensurePromise = null;
+    throw err;
+  });
+  return ensurePromise;
+}
+
+// ---------------------------------------------------------------------------
+// Credenciais
+// ---------------------------------------------------------------------------
+
+export interface StoredCredential<T = Record<string, unknown>> {
+  payload: T;
+  selectedAccountId: string | null;
+  meta: Record<string, unknown>;
+  updatedAt: string;
+}
+
+/** Lê e descriptografa a credencial do usuário p/ o broker, ou null. */
+export async function getCredential<T = Record<string, unknown>>(
+  userId: number,
+  broker: Broker,
+): Promise<StoredCredential<T> | null> {
+  await ensureTerminalTables();
+  const rows = await query<{
+    encrypted_payload: string;
+    selected_account_id: string | null;
+    meta: Record<string, unknown> | null;
+    updated_at: string;
+  }>(
+    `SELECT encrypted_payload, selected_account_id, meta, updated_at
+       FROM terminal_broker_credentials
+      WHERE user_id = $1 AND broker = $2`,
+    [userId, broker],
+  );
+  if (rows.length === 0) return null;
+  const row = rows[0];
+  const payload = JSON.parse(decryptSecret(row.encrypted_payload)) as T;
+  return {
+    payload,
+    selectedAccountId: row.selected_account_id,
+    meta: row.meta ?? {},
+    updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * Salva (upsert) a credencial criptografada. Se `selectedAccountId` for
+ * undefined, preserva a conta já selecionada; passe null p/ limpar.
+ */
+export async function saveCredential(
+  userId: number,
+  broker: Broker,
+  payloadObj: unknown,
+  selectedAccountId?: string | null,
+  meta: Record<string, unknown> = {},
+): Promise<void> {
+  await ensureTerminalTables();
+  const encrypted = encryptSecret(JSON.stringify(payloadObj));
+  await query(
+    `INSERT INTO terminal_broker_credentials
+       (user_id, broker, encrypted_payload, selected_account_id, meta, updated_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, now())
+     ON CONFLICT (user_id, broker) DO UPDATE SET
+       encrypted_payload = EXCLUDED.encrypted_payload,
+       selected_account_id = CASE
+         WHEN $6 THEN EXCLUDED.selected_account_id
+         ELSE terminal_broker_credentials.selected_account_id
+       END,
+       meta = EXCLUDED.meta,
+       updated_at = now()`,
+    [
+      userId,
+      broker,
+      encrypted,
+      selectedAccountId ?? null,
+      JSON.stringify(meta),
+      selectedAccountId !== undefined,
+    ],
+  );
+}
+
+/** Atualiza só a conta selecionada (sem tocar no payload criptografado). */
+export async function setSelectedAccount(
+  userId: number,
+  broker: Broker,
+  accountId: string,
+): Promise<boolean> {
+  await ensureTerminalTables();
+  const rows = await query<{ id: number }>(
+    `UPDATE terminal_broker_credentials
+        SET selected_account_id = $3, updated_at = now()
+      WHERE user_id = $1 AND broker = $2
+      RETURNING id`,
+    [userId, broker, accountId],
+  );
+  return rows.length > 0;
+}
+
+export async function deleteCredential(
+  userId: number,
+  broker: Broker,
+): Promise<void> {
+  await ensureTerminalTables();
+  await query(
+    `DELETE FROM terminal_broker_credentials WHERE user_id = $1 AND broker = $2`,
+    [userId, broker],
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Logs e operações
+// ---------------------------------------------------------------------------
+
+export async function logStrategy(
+  userId: number,
+  asset: string | null,
+  level: "info" | "warn" | "error" | string,
+  message: string,
+): Promise<void> {
+  await ensureTerminalTables();
+  await query(
+    `INSERT INTO terminal_strategy_logs (user_id, asset, level, message)
+     VALUES ($1, $2, $3, $4)`,
+    [userId, asset, level, message],
+  );
+}
+
+export interface RecordOperationInput {
+  userId: number;
+  broker: Broker;
+  accountId?: string | null;
+  symbol: string;
+  strategy?: string;
+  direction?: string | null;
+  stake?: number | null;
+  payout?: number | null;
+  profit?: number | null;
+  status?: string | null;
+  externalId?: string | null;
+  openedAt?: Date | string | null;
+  closedAt?: Date | string | null;
+  meta?: Record<string, unknown>;
+}
+
+/** Registra uma operação (manual ou automática) e devolve o id criado. */
+export async function recordOperation(
+  input: RecordOperationInput,
+): Promise<number> {
+  await ensureTerminalTables();
+  const rows = await query<{ id: number }>(
+    `INSERT INTO terminal_operations
+       (user_id, broker, account_id, symbol, strategy, direction, stake,
+        payout, profit, status, external_id, opened_at, closed_at, meta)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)
+     RETURNING id`,
+    [
+      input.userId,
+      input.broker,
+      input.accountId ?? null,
+      input.symbol,
+      input.strategy ?? "Manual",
+      input.direction ?? null,
+      input.stake ?? null,
+      input.payout ?? null,
+      input.profit ?? null,
+      input.status ?? null,
+      input.externalId ?? null,
+      input.openedAt ?? new Date(),
+      input.closedAt ?? null,
+      JSON.stringify(input.meta ?? {}),
+    ],
+  );
+  return rows[0].id;
+}
+
+/** Converte numeric do pg (string) p/ number|null sem NaN silencioso. */
+export function toNumber(value: unknown): number | null {
+  if (value == null) return null;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
