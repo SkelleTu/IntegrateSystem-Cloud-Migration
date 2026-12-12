@@ -9,9 +9,10 @@ name: Deploy to Cloud Run (production)
 # Pré-requisitos (ver docs/deploy-cloud-run.md):
 #   - Secrets do repositório: GCP_WORKLOAD_IDENTITY_PROVIDER e
 #     GCP_SERVICE_ACCOUNT (Workload Identity Federation — sem chave JSON).
-#   - O serviço já existe no Cloud Run com o secret /etc/secrets/render.env
-#     montado; este workflow NÃO altera env vars nem secrets — o deploy
-#     preserva a configuração existente do serviço.
+#   - O serviço já existe no Cloud Run com o secret de ambiente montado
+#     (/etc/secrets/aura.env; o nome antigo render.env ainda é aceito como
+#     fallback pelo boot). Este workflow NÃO altera env vars nem secrets —
+#     o deploy preserva a configuração existente do serviço.
 
 on:
   push:
@@ -20,6 +21,7 @@ on:
       - migration/google-cloud-run
     paths:
       - "Dockerfile"
+      - "scripts/start.mjs"
       - ".dockerignore"
       - "package.json"
       - "package-lock.json"
@@ -36,6 +38,7 @@ on:
       - migration/google-cloud-run
     paths:
       - "Dockerfile"
+      - "scripts/start.mjs"
       - ".dockerignore"
       - "package.json"
       - "package-lock.json"
