@@ -1,23 +1,24 @@
 name: AuraPrinter Windows build
 
+# Compila o AuraPrinter (gateway Windows de etiquetas) e publica o
+# download oficial na release "auraprinter-latest" do GitHub.
+# A plataforma (GET /api/download/app) redireciona para essa release,
+# então o botão de download em Etiquetas sempre entrega o build novo.
+# O .exe NÃO entra na imagem do Cloud Run nem é commitado no repo.
+
 on:
   push:
-    branches: [fix/aura-system-hardening-qa]
+    branches: [main]
     paths:
       - "attached_assets/windows_app/AuraPrinter/**"
-      - "electron/**"
-      - "electron-builder.config.json"
-      - "forge.config.js"
-      - "package.json"
-      - "package-lock.json"
       - ".github/workflows/windows-printer-build.yml"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build-windows:
+  build-auraprinter:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -25,6 +26,47 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - name: Publish AuraPrinter (single-file, self-contained)
+        run: dotnet publish attached_assets/windows_app/AuraPrinter/AuraPrinter.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o artifacts/AuraPrinter
+      - name: Include secure launcher
+        shell: pwsh
+        run: |
+          Copy-Item "attached_assets/windows_app/AuraPrinter/Iniciar AuraPrinter.bat" "artifacts/AuraPrinter/Iniciar AuraPrinter.bat"
+          Copy-Item "attached_assets/windows_app/AuraPrinter/Iniciar AuraPrinter.ps1" "artifacts/AuraPrinter/Iniciar AuraPrinter.ps1"
+          if (-not (Test-Path "artifacts/AuraPrinter/AuraPrinter.exe")) { throw "AuraPrinter.exe nao foi gerado" }
+          $exe = Get-Item "artifacts/AuraPrinter/AuraPrinter.exe"
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          Write-Host "AuraPrinter.exe: $($exe.Length) bytes, SHA256 $hash"
+          "AuraPrinter.exe: $($exe.Length) bytes" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "SHA256: $hash" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          Compress-Archive -Path "artifacts/AuraPrinter/*" -DestinationPath "artifacts/AuraPrinter-win-x64.zip" -Force
+      - name: Upload Windows application artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraPrinter-win-x64
+          path: artifacts/AuraPrinter/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish download release (auraprinter-latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "auraprinter-latest"
+          $notes = "AuraPrinter Windows x64 (gateway de etiquetas da Aura System).`n`nBaixe AuraPrinter-win-x64.zip, extraia a pasta e execute 'Iniciar AuraPrinter.bat' (pede o token privado do gateway).`n`nBuild do commit $env:GITHUB_SHA em $(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC. Conexao: wss://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/ws/labels"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "AuraPrinter (Windows) - download" --notes $notes --target $env:GITHUB_SHA
+          } else {
+            gh release edit $tag --title "AuraPrinter (Windows) - download" --notes $notes
+          }
+          gh release upload $tag "artifacts/AuraPrinter-win-x64.zip" "artifacts/AuraPrinter/AuraPrinter.exe" --clobber
+
+  build-electron:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -33,20 +75,6 @@ jobs:
         run: npm install --include=dev --no-audit --no-fund
       - name: Build Aura System Electron desktop app
         run: npm run build:electron
-      - name: Publish AuraPrinter
-        run: dotnet publish attached_assets/windows_app/AuraPrinter/AuraPrinter.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o artifacts/AuraPrinter
-      - name: Include secure launcher
-        shell: pwsh
-        run: |
-          Copy-Item "attached_assets/windows_app/AuraPrinter/Iniciar AuraPrinter.bat" "artifacts/AuraPrinter/Iniciar AuraPrinter.bat"
-          Copy-Item "attached_assets/windows_app/AuraPrinter/Iniciar AuraPrinter.ps1" "artifacts/AuraPrinter/Iniciar AuraPrinter.ps1"
-      - name: Upload Windows application
-        uses: actions/upload-artifact@v4
-        with:
-          name: AuraPrinter-win-x64
-          path: artifacts/AuraPrinter/
-          if-no-files-found: error
-          retention-days: 14
       - name: Upload Aura System Electron desktop application
         uses: actions/upload-artifact@v4
         with:
