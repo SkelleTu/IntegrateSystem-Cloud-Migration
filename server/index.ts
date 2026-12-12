@@ -1,4 +1,5 @@
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
+import express, { type Express } from "express";
 
 import {
   installConsoleCapture,
@@ -6,6 +7,7 @@ import {
   runtimeEvent,
   stopRuntimeMonitor,
 } from "./runtimeMonitor";
+import { serveStatic } from "./static";
 
 installConsoleCapture();
 
@@ -43,6 +45,44 @@ process.on("beforeExit", (code) => {
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 
+// Correção 12/12/2026 (init preso / "Servidor iniciando" persistente):
+// o import de ./app arrasta server/db.ts, cujo top-level await restaura o
+// SQLite canônico do Google Drive (download de 50+ MiB + quick_check) ANTES
+// de qualquer listen — medido em produção: instância nova levava ~8s só
+// para abrir a porta, e o Cloud Run escalava instâncias que nunca ficavam
+// prontas a tempo. Agora a porta abre de imediato com um bootstrap mínimo
+// (estáticos/SPA + /health "starting" + /api 503 JSON) e, quando o app real
+// termina de importar, o mesmo servidor passa a delegar para ele. Este
+// arquivo NÃO pode importar nada que arraste o banco (db/storage/routes).
+let realApp: Express | null = null;
+
+function buildBootstrapApp(): Express {
+  const bootstrap = express();
+  const startingPayload = () => ({
+    status: "starting",
+    service: "integrated-system",
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.floor(process.uptime()),
+    sentry: false,
+  });
+  bootstrap.get("/health", (_req, res) => {
+    res.status(503).type("application/json").json(startingPayload());
+  });
+  bootstrap.get("/api/health", (_req, res) => {
+    res.status(503).type("application/json").json(startingPayload());
+  });
+  bootstrap.get("/api/runtime/status", (_req, res) => {
+    res.status(503).json(startingPayload());
+  });
+  bootstrap.use("/api", (_req, res) => {
+    res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
+  });
+  if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
+    serveStatic(bootstrap);
+  }
+  return bootstrap;
+}
+
 (async () => {
   try {
     runtimeEvent("server-start", "Processo Node do servidor iniciado", {
@@ -50,7 +90,10 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
       progress: 0,
     });
 
-    const { initApp, log, httpServer } = await import("./app");
+    const bootstrapApp = buildBootstrapApp();
+    const httpServer = createServer((req, res) => {
+      (realApp ?? bootstrapApp)(req, res);
+    });
     activeHttpServer = httpServer;
     const port = parseInt(process.env.PORT || "5010", 10);
 
@@ -66,14 +109,11 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
       });
     });
 
-    // Correção 12/12/2026: abrir a porta ANTES da restauração do banco.
-    // Os estáticos/SPA respondem de imediato (sem página branca no reload)
-    // e a API devolve 503 JSON até o initApp terminar (gate em app.ts);
-    // o cliente tenta de novo sozinho.
+    const bootStartedAt = Date.now();
     httpServer.listen(
       { port, host: "0.0.0.0", reusePort: true },
       () => {
-        log(`serving on port ${port}`);
+        console.log(`serving on port ${port} (bootstrap)`);
         runtimeEvent("server-listening", `Servidor ouvindo na porta ${port}`, {
           phase: "server",
           progress: 100,
@@ -82,7 +122,13 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
       },
     );
 
-    await initApp();
+    const { initApp, log, app } = await import("./app");
+    realApp = app;
+    console.log(`[BOOT] app importado em ${Date.now() - bootStartedAt}ms (inclui restauração do SQLite)`);
+
+    await initApp(httpServer);
+    console.log(`[BOOT] initApp concluído em ${Date.now() - bootStartedAt}ms; API pronta`);
+    log(`serving on port ${port}`);
 
     void import("./mcp-compatibility-controller").then(
       ({ startMcpCompatibilityLoop }) => startMcpCompatibilityLoop(),

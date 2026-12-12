@@ -1277,22 +1277,56 @@ export async function setupDatabase() {
     }
   }
 
-  // Neon is authoritative when DATABASE_URL is configured. Apply additive price-basis
-  // migrations before schema parity validation so existing production data is preserved.
+  // Correção 12/12/2026: no caminho crítico do boot fica SÓ o essencial
+  // para as sessões compartilhadas (verificar conexão + tabela de sessões).
+  // Triggers de auditoria, paridade de schema, migração de sessões antigas e
+  // ALTERs foram para verifyNeonInBackground(), executado depois que a API
+  // já está pronta — antes, essa sequência de round-trips ao Neon segurava
+  // o appReady e mantinha /api em 503 "Servidor iniciando" por minutos.
   if (neonPool) {
     try {
       await verifyNeonConnection();
       // Neon connectivity is informational only; it must never become the read/write authority.
       neonOperational = false;
-    // Neon roles can arrive with an empty/nonexistent search_path; guarantee the application schema exists before unqualified DDL.
-    await neonPool.query("CREATE SCHEMA IF NOT EXISTS public");
+      // Neon roles can arrive with an empty/nonexistent search_path; guarantee the application schema exists before unqualified DDL.
+      await neonPool.query("CREATE SCHEMA IF NOT EXISTS public");
+      await neonPool.query(`
+        CREATE TABLE IF NOT EXISTS public.aura_sessions (
+          sid TEXT PRIMARY KEY,
+          sess TEXT NOT NULL,
+          expire BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS aura_sessions_expire_idx ON public.aura_sessions(expire);
+      `);
+      neonSessionStoreReady = true;
+      console.log("[SESSION] Shared Neon session store verified; independent device sessions enabled.");
+    } catch (error: any) {
+      neonOperational = false;
+      neonSessionStoreReady = false;
+      console.error(`[DB FAILOVER] Neon indisponível durante bootstrap. SQLite local assumirá o serviço: ${error?.message || String(error)}`);
+      dbRemote = null;
+      setActiveDatabase(dbLocal);
+    }
+  }
+
+  // Ensure local sql.js changes made with prepare().run() are persisted.
+  persistLocalSqlite();
+}
+
+// Verificação completa do Neon fora do caminho crítico do boot (12/12/2026).
+// Roda depois que a API já está pronta: tabela de eventos de runtime,
+// migração de sessões antigas do SQLite, triggers de auditoria, ALTERs
+// aditivos e paridade de schema. Falha aqui mantém a semântica de failover
+// anterior (Neon fora, SQLite local assume) sem derrubar a aplicação.
+export async function verifyNeonInBackground(): Promise<void> {
+  if (!neonPool) return;
+  if (!neonSessionStoreReady) {
+    console.warn("[DB] Verificação do Neon em segundo plano ignorada: store de sessões não ficou pronto no boot.");
+    return;
+  }
+  const startedAt = Date.now();
+  try {
     await neonPool.query(`
-      CREATE TABLE IF NOT EXISTS public.aura_sessions (
-        sid TEXT PRIMARY KEY,
-        sess TEXT NOT NULL,
-        expire BIGINT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS aura_sessions_expire_idx ON public.aura_sessions(expire);
       CREATE TABLE IF NOT EXISTS public.runtime_events (
         id BIGSERIAL PRIMARY KEY,
         sequence INTEGER NOT NULL,
@@ -1398,19 +1432,14 @@ export async function setupDatabase() {
     const report = await auditDatabaseParity();
     if (!report.ok) throw new Error(JSON.stringify(report.mismatches));
     console.log(`[DB] Neon PostgreSQL verified: ${report.tablesChecked} application tables and required columns.`);
-    neonSessionStoreReady = true;
-    console.log("[SESSION] Shared Neon session store verified; independent device sessions enabled.");
-    } catch (error: any) {
-      neonOperational = false;
-      neonSessionStoreReady = false;
-      console.error(`[DB FAILOVER] Neon indisponível durante bootstrap. SQLite local assumirá o serviço: ${error?.message || String(error)}`);
-      dbRemote = null;
-      setActiveDatabase(dbLocal);
-    }
+    console.log(`[DB] Verificação do Neon em segundo plano concluída em ${Date.now() - startedAt}ms.`);
+  } catch (error: any) {
+    neonOperational = false;
+    neonSessionStoreReady = false;
+    console.error(`[DB FAILOVER] Neon indisponível na verificação em segundo plano. SQLite local assumirá o serviço: ${error?.message || String(error)}`);
+    dbRemote = null;
+    setActiveDatabase(dbLocal);
   }
-
-  // Ensure local sql.js changes made with prepare().run() are persisted.
-  persistLocalSqlite();
 }
 
 export async function auditDatabaseParity() {

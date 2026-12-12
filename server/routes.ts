@@ -848,14 +848,23 @@ export async function registerRoutes(
       return res.status(429).json({ message: "Muitas tentativas de login. Aguarde antes de tentar novamente." });
     }
     passport.authenticate("local", async (err: any, user: any, info: any) => {
-      if (err) return res.status(500).json({ message: "Login failed." });
+      // Correção 12/12/2026: falha de infra (banco/sessão indisponível) é
+      // 503 transitório — nunca pode virar "credenciais inválidas" na tela.
+      if (err) {
+        console.error("[AUTH] Login indisponível por falha de infra:", err?.message || err);
+        return res.status(503).json({ message: "Servidor iniciando ou indisponível. Tente de novo em instantes." });
+      }
       if (!user) {
         if (neonPool && neonOperational) {
-          const failedAccount = attemptedUsername ? await getAuthoritativeUserByUsername(attemptedUsername).catch(() => undefined) : undefined;
-          await neonPool.query(
-            "INSERT INTO aura_account_audit (actor_user_id,target_user_id,action,details,ip_address,user_agent) VALUES (NULL,$1,'account.login_failed',$2::jsonb,$3,$4)",
-            [failedAccount?.id || null, JSON.stringify({ username:attemptedUsername, reason:info?.message === "ACCOUNT_SUSPENDED" ? "suspended" : "invalid_credentials" }), String(req.ip || "").slice(0,200), String(req.get("user-agent") || "").slice(0,500)],
-          );
+          try {
+            const failedAccount = attemptedUsername ? await getAuthoritativeUserByUsername(attemptedUsername).catch(() => undefined) : undefined;
+            await neonPool.query(
+              "INSERT INTO aura_account_audit (actor_user_id,target_user_id,action,details,ip_address,user_agent) VALUES (NULL,$1,'account.login_failed',$2::jsonb,$3,$4)",
+              [failedAccount?.id || null, JSON.stringify({ username:attemptedUsername, reason:info?.message === "ACCOUNT_SUSPENDED" ? "suspended" : "invalid_credentials" }), String(req.ip || "").slice(0,200), String(req.get("user-agent") || "").slice(0,500)],
+            );
+          } catch (auditError: any) {
+            console.warn("[AUTH] Auditoria de login falhou (resposta preservada):", auditError?.message || auditError);
+          }
         }
         if (info?.message === "ACCOUNT_PENDING_APPROVAL") {
           return res.status(403).json({ message: "Cadastro recebido. Sua instituição ainda aguarda aprovação do administrador." });
@@ -864,7 +873,8 @@ export async function registerRoutes(
       }
       req.login(user, async (loginErr: any) => {
         if (loginErr) {
-          return res.status(500).json({ message: "Login failed." });
+          console.error("[AUTH] Falha ao criar sessão de login:", loginErr?.message || loginErr);
+          return res.status(503).json({ message: "Servidor iniciando ou indisponível. Tente de novo em instantes." });
         }
         (req.session as any).auraDevice = {
           userAgent: String(req.get("user-agent") || "Dispositivo desconhecido").slice(0, 300),
@@ -879,16 +889,26 @@ export async function registerRoutes(
           console.error("[SESSION] Failed to persist new device session:", sessionError);
           return res.status(503).json({ message: "Não foi possível salvar a sessão deste dispositivo. Tente novamente." });
         }
-        await storage.logUserSession({
-          userId: user.id,
-          type: "login",
-          ipAddress: req.ip,
-          userAgent: req.get("user-agent")
-        });
-        if (neonPool && neonOperational) await neonPool.query(
-          "INSERT INTO aura_account_audit (actor_user_id,target_user_id,action,details,ip_address,user_agent) VALUES ($1,$1,'account.login',$2::jsonb,$3,$4)",
-          [Number(user.id), JSON.stringify({ username:user.username }), String(req.ip || "").slice(0,200), String(req.get("user-agent") || "").slice(0,500)],
-        );
+        try {
+          await storage.logUserSession({
+            userId: user.id,
+            type: "login",
+            ipAddress: req.ip,
+            userAgent: req.get("user-agent")
+          });
+        } catch (logError: any) {
+          console.warn("[AUTH] Registro de sessão de login falhou (login preservado):", logError?.message || logError);
+        }
+        if (neonPool && neonOperational) {
+          try {
+            await neonPool.query(
+              "INSERT INTO aura_account_audit (actor_user_id,target_user_id,action,details,ip_address,user_agent) VALUES ($1,$1,'account.login',$2::jsonb,$3,$4)",
+              [Number(user.id), JSON.stringify({ username:user.username }), String(req.ip || "").slice(0,200), String(req.get("user-agent") || "").slice(0,500)],
+            );
+          } catch (auditError: any) {
+            console.warn("[AUTH] Auditoria de login falhou (login preservado):", auditError?.message || auditError);
+          }
+        }
         const publicUser: any = toPublicUser(user);
         if (!isMasterAccount(user)) {
           const control = localSqlite.exec("SELECT status,permissions FROM aura_account_controls WHERE user_id=? LIMIT 1",[Number(user.id)])[0]?.values?.[0];

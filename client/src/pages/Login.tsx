@@ -24,7 +24,14 @@ export default function Login() {
       await login.mutateAsync({ username, password });
       setLocation("/app");
     } catch (err: any) {
-      setError("Credenciais inválidas. Tente novamente.");
+      // Só 401 é credencial inválida; boot/indisponibilidade tem texto próprio.
+      if (err?.status === 401) {
+        setError("Credenciais inválidas. Tente novamente.");
+      } else if (err?.status === 403 || err?.status === 429) {
+        setError(err.message || "Acesso não liberado. Tente novamente.");
+      } else {
+        setError("Servidor iniciando. Aguarde alguns segundos e tente de novo.");
+      }
     }
   };
 
