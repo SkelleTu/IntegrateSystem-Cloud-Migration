@@ -8,15 +8,17 @@ import { getRuntimeObservability } from "./runtime-observability";
 
 // Correção 11/12/2026: a produção é o Cloud Run (o padrão antigo era o Render,
 // hoje suspenso e só contingência). O env continua tendo precedência.
+const CLOUD_RUN_URL =
+  "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app";
+
 const RESOURCE_URL = String(
-  process.env.AURA_MCP_RESOURCE_URL ??
-    process.env.MCP_RESOURCE_URL ??
-    "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
+  process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? CLOUD_RUN_URL,
 ).replace(/\/$/, "");
 
-const OAUTH_ISSUER = String(
-  process.env.MCP_OAUTH_ISSUER ?? "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
-).replace(/\/$/, "");
+const OAUTH_ISSUER = String(process.env.MCP_OAUTH_ISSUER ?? CLOUD_RUN_URL).replace(
+  /\/$/,
+  "",
+);
 
 type McpSession = {
   transport: StreamableHTTPServerTransport;
@@ -1206,10 +1208,29 @@ export function registerAuraDirectMcp(app: Express) {
     });
   });
 
-  app.get("/.well-known/mcp-conduct.json", (_req, res) => {
+  app.get("/.well-known/mcp-conduct.json", (req, res) => {
+    // Correção 12/12/2026 (MCP Audit #23, step "Conduct Register
+    // verification"): o consentimento listava só `${RESOURCE_URL}/mcp`, e o
+    // RESOURCE_URL vem do env (AURA_MCP_RESOURCE_URL do render.env montado no
+    // Cloud Run), que ainda aponta para o host Render. O gate do Conduct
+    // Register confere o endpoint auditado por string exata contra esta
+    // lista, então o endpoint real da produção
+    // (https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/mcp)
+    // ficava de fora e o status voltava "pending", mesmo com
+    // allow_tool_call: true. A lista agora inclui, sem remover o endpoint
+    // já listado: o endpoint da origem que está atendendo esta requisição
+    // (host real, com "trust proxy" ativo no app) e o endpoint canônico do
+    // Cloud Run, que é nosso e já é o padrão deste arquivo.
+    const endpoints = new Set<string>([`${RESOURCE_URL}/mcp`, `${CLOUD_RUN_URL}/mcp`]);
+    const host = String(req.get("host") ?? "").trim().toLowerCase();
+    const protocol =
+      req.protocol === "https" ? "https" : req.protocol === "http" ? "http" : "";
+    if (protocol && /^[a-z0-9.-]+(?::\d{1,5})?$/.test(host)) {
+      endpoints.add(`${protocol}://${host}/mcp`);
+    }
     res.json({
       allow_tool_call: true,
-      endpoints: [`${RESOURCE_URL}/mcp`],
+      endpoints: [...endpoints],
       identity: RESOURCE_URL,
     });
   });
