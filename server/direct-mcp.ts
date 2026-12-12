@@ -1362,6 +1362,27 @@ export function registerAuraDirectMcp(app: Express) {
       }
     }
 
+    // Notificações MCP (p. ex. notifications/initialized) não têm resposta útil:
+    // o SDK as trata como fire-and-forget (202) e o cliente não espera conteúdo.
+    // Elas nunca devem depender da sessão estar no mapa da instância que atendeu
+    // o initialize — o Cloud Run balanceia sem afinidade, então a notificação pode
+    // cair numa instância que nunca viu esse session id (run #18, passo 5). Com o
+    // token válido (o requireToken acima já validou), aceitar e responder 202
+    // direto, sem reidratar transporte nem exigir sessão no mapa. Sem token, a
+    // requisição já foi rejeitada com 401 acima. Batches (array) não entram aqui:
+    // vão pelo transporte normal, que precisa da sessão.
+    if (
+      req.method === "POST" &&
+      req.body &&
+      !Array.isArray(req.body) &&
+      typeof req.body === "object" &&
+      typeof req.body.method === "string" &&
+      req.body.method.startsWith("notifications/") &&
+      !("id" in req.body)
+    ) {
+      return res.status(202).end();
+    }
+
     if (!sessionId) {
       return res.status(400).json({
         jsonrpc: "2.0",
@@ -1423,6 +1444,7 @@ export function registerAuraDirectMcp(app: Express) {
       // equivalente a reutilizá-la: a sessão é reidratada de forma stateless
       // (sem sessionIdGenerator) e a requisição é atendida normalmente, em
       // qualquer instância. O token já foi validado pelo requireToken acima.
+      // Notificações nem chegam aqui: são aceitas com 202 antes, sem exigir sessão.
       if (req.method !== "POST") {
         return res.status(404).json({
           jsonrpc: "2.0",

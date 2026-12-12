@@ -5,7 +5,7 @@ const required = [
   ["server/runtime-observability.ts", ["aura-runtime-ledger", "nextSequence", "limit + 1"]],
   ["server/aura-request-context.ts", ["AsyncLocalStorage", "traceId", "requestId"]],
   ["server/supreme-operator.ts", ['req.path === "/api/runtime/status"', 'req.method === "GET"']],
-  ["server/app.ts", ["runWithAuraContext", "await getRuntimeObservability", 'status: appReady ? "ok" : "starting"', 'verifyMcpAccessToken(token, "aura.read")', 'verifyMcpAccessToken(token, "aura.execute")', 'res.removeHeader("X-Trace-Id")', 'res.removeHeader("X-Request-Id")', 'res.removeHeader("X-Aurora-Operator-Mode")']],
+  ["server/app.ts", ["runWithAuraContext", "await getRuntimeObservability", 'status: appReady ? "ok" : "starting"', "sentry:", 'verifyMcpAccessToken(token, "aura.read")', 'verifyMcpAccessToken(token, "aura.execute")', 'res.removeHeader("X-Trace-Id")', 'res.removeHeader("X-Request-Id")', 'res.removeHeader("X-Aurora-Operator-Mode")']],
   ["server/routes.ts", ['lastAction: req.isAuthenticated?.() ?']],
   ["server/storage.ts", ["sale-created", "sale-items-created", "sale-payments-created", "sale-financial-transaction", "sale-completed", "cash-register-opened", "cash-register-closed"]],
   ["shared/schema.ts", ['runtimeEvents = pgTable("runtime_events"']],
