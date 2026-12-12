@@ -66,10 +66,10 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
       });
     });
 
-    // Finish database restoration, route registration and readiness checks before
-    // opening the port. Render detects the service only when the application is usable.
-    await initApp();
-
+    // Correção 12/12/2026: abrir a porta ANTES da restauração do banco.
+    // Os estáticos/SPA respondem de imediato (sem página branca no reload)
+    // e a API devolve 503 JSON até o initApp terminar (gate em app.ts);
+    // o cliente tenta de novo sozinho.
     httpServer.listen(
       { port, host: "0.0.0.0", reusePort: true },
       () => {
@@ -81,6 +81,8 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
         });
       },
     );
+
+    await initApp();
 
     void import("./mcp-compatibility-controller").then(
       ({ startMcpCompatibilityLoop }) => startMcpCompatibilityLoop(),
