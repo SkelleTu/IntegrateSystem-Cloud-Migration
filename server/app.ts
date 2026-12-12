@@ -28,7 +28,7 @@ import { registerCreditInternalSqliteRoutes } from "./credit-internal-sqlite";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
 
-const app = express();
+export const app = express();
 export const httpServer = createServer(app);
 let appReady = false;
 
@@ -239,15 +239,17 @@ app.get("/api/runtime/status", (_req: Request, res: Response) => {
   });
 });
 
-export async function initApp() {
+export async function initApp(httpServerOverride?: import("http").Server) {
+  const initStartedAt = Date.now();
   try {
     runtimeEvent("database-init", "Iniciando banco de dados", {
       phase: "initialization",
       progress: 10,
     });
 
-    const { setupDatabase } = await import("./db");
+    const { setupDatabase, verifyNeonInBackground } = await import("./db");
     await setupDatabase();
+    console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
     // One-time-by-absence master provisioning. The password is supplied only as
     // a Render secret; it is scrypt-hashed and never logged or returned by an API.
@@ -318,43 +320,19 @@ export async function initApp() {
       }
     }
 
-    await enableDurableRuntimePersistence();
-
     runtimeEvent("database-ready", "Banco de dados SQLite inicializado", {
       phase: "initialization",
       progress: 25,
     });
 
-    // The first durable SQLite checkpoint has priority over replica publication.
-    // This avoids holding the maintenance lock on a potentially slow replica request
-    // while the canonical Google Drive backup is still waiting to start.
-    startGoogleDriveBackupScheduler();
-    runtimeEvent("backup-scheduler-ready", "Backup prioritário do SQLite/Google Drive iniciado", {
-      phase: "initialization",
-      progress: 30,
-    });
-
-    // Replica publication starts after the canonical backup has acquired the lock;
-    // if it is still running, the replica worker safely waits for the next interval.
-    startReplicaSyncScheduler();
-    runtimeEvent("database-replica", "Fila persistente iniciada após o agendamento prioritário do backup SQLite/Google Drive", {
-      phase: "initialization",
-      intervalMs: Number(process.env.AURA_REPLICA_SYNC_INTERVAL_MS || 300000),
-    });
-
-    try {
-      await ensureCreditInternalSchema();
-    } catch (creditSchemaError: any) {
-      // The credit-internal module is Neon-backed. A quota/outage in that optional
-      // subsystem must not take the entire application offline when another
-      // configured database is serving the core application.
-      console.error("[DB DEGRADED] Crédito Interno indisponível durante a inicialização; aplicação principal continuará ativa:", creditSchemaError?.message || String(creditSchemaError));
-      runtimeEvent("credit-internal-schema-unavailable", "Módulo Crédito Interno temporariamente indisponível; aplicação principal preservada", {
-        phase: "database",
-        reason: creditSchemaError?.code || "schema-bootstrap-failed",
-      });
-    }
-    await registerRoutes(httpServer, app);
+    // Correção 12/12/2026: nada que dependa de rede externa (Neon, Drive,
+    // réplicas, schema de crédito) pode segurar o appReady — era isso que
+    // mantinha /api em 503 "Servidor iniciando" por minutos e fazia o
+    // Cloud Run escalar instâncias que nunca ficavam prontas. As rotas sobem
+    // já; o restante roda em segundo plano logo após o ready (abaixo), com
+    // falha registrada e degradação explícita, nunca 503 eterno.
+    await registerRoutes(httpServerOverride ?? httpServer, app);
+    console.log(`[BOOT] rotas registradas em ${Date.now() - initStartedAt}ms`);
 
     // Browser renderer telemetry must run after Passport session middleware.
     // Electron/MCP clients may alternatively authenticate with a scoped bearer token.
@@ -537,7 +515,54 @@ export async function initApp() {
       phase: "server",
       progress: 100,
     });
-    return { app, httpServer };
+    console.log(`[BOOT] API pronta em ${Date.now() - initStartedAt}ms; verificações externas seguem em segundo plano`);
+
+    // Segundo plano (não bloqueia a API): verificação completa do Neon
+    // (triggers de auditoria, paridade, migração de sessões), persistência
+    // durável de eventos, schema do Crédito Interno e schedulers de
+    // backup/réplica. Falha aqui degrada só o subsistema, com motivo logado.
+    void (async () => {
+      try {
+        await verifyNeonInBackground();
+      } catch (neonError: any) {
+        console.error("[DB DEGRADED] Verificação do Neon em segundo plano falhou; aplicação principal preservada:", neonError?.message || String(neonError));
+        runtimeEvent("neon-background-verify-failed", "Verificação do Neon em segundo plano falhou; aplicação principal preservada", {
+          phase: "database",
+          reason: neonError?.code || "neon-verify-failed",
+        });
+      }
+      try {
+        await enableDurableRuntimePersistence();
+      } catch (persistenceError: any) {
+        console.error("[RUNTIME DEGRADED] Persistência durável de eventos indisponível:", persistenceError?.message || String(persistenceError));
+      }
+      try {
+        await ensureCreditInternalSchema();
+      } catch (creditSchemaError: any) {
+        // The credit-internal module is Neon-backed. A quota/outage in that optional
+        // subsystem must not take the entire application offline when another
+        // configured database is serving the core application.
+        console.error("[DB DEGRADED] Crédito Interno indisponível durante a inicialização; aplicação principal continuará ativa:", creditSchemaError?.message || String(creditSchemaError));
+        runtimeEvent("credit-internal-schema-unavailable", "Módulo Crédito Interno temporariamente indisponível; aplicação principal preservada", {
+          phase: "database",
+          reason: creditSchemaError?.code || "schema-bootstrap-failed",
+        });
+      }
+      // The first durable SQLite checkpoint has priority over replica publication.
+      startGoogleDriveBackupScheduler();
+      runtimeEvent("backup-scheduler-ready", "Backup prioritário do SQLite/Google Drive iniciado", {
+        phase: "initialization",
+        progress: 30,
+      });
+      startReplicaSyncScheduler();
+      runtimeEvent("database-replica", "Fila persistente iniciada após o agendamento prioritário do backup SQLite/Google Drive", {
+        phase: "initialization",
+        intervalMs: Number(process.env.AURA_REPLICA_SYNC_INTERVAL_MS || 300000),
+      });
+      console.log(`[BOOT] tarefas de segundo plano concluídas em ${Date.now() - initStartedAt}ms`);
+    })();
+
+    return { app, httpServer: httpServerOverride ?? httpServer };
   } catch (error) {
     runtimeError(error, "Falha crítica durante a inicialização do servidor", {
       phase: "initialization",

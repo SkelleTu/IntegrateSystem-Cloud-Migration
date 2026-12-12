@@ -60,18 +60,35 @@ export function useLogin() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (credentials: LoginRequest) => {
-      const res = await fetch(api.auth.login.path, {
-        method: api.auth.login.method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(credentials),
-        credentials: "include",
-      });
-      
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.message || "Login failed");
+      // Correção 12/12/2026: 503/502/504/rede durante o boot NÃO é
+      // credencial inválida — tentar de novo por até ~30s antes de desistir.
+      // Só 401/403/429 são resposta definitiva do servidor.
+      let lastError: any = null;
+      for (let attempt = 0; attempt < 9; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, Math.min(1500 * attempt, 5000)));
+        }
+        try {
+          const res = await fetch(api.auth.login.path, {
+            method: api.auth.login.method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(credentials),
+            credentials: "include",
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) return data;
+          const err: any = new Error(data.message || "Login failed");
+          err.status = res.status;
+          if (res.status !== 503 && res.status !== 502 && res.status !== 504) throw err;
+          lastError = err;
+        } catch (error: any) {
+          if (error?.status && error.status !== 503 && error.status !== 502 && error.status !== 504) {
+            throw error;
+          }
+          lastError = error;
+        }
       }
-      return data;
+      throw lastError || new Error("Servidor iniciando. Tente de novo em instantes.");
     },
     onSuccess: (data: any) => {
       queryClient.setQueryData([api.auth.me.path], normalizeUser(data));
