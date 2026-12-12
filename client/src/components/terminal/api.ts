@@ -21,11 +21,11 @@ export interface TerminalStatus {
 export interface SymbolInfo { symbol: string; display: string; marketOpen: boolean }
 export interface SymbolGroup { name: string; symbols: SymbolInfo[] }
 export interface Candle { time: number; open: number; high: number; low: number; close: number; volume: number }
-export interface Ticker { symbol: string; price: number; changePct: number }
+export interface Ticker { symbol: string; price: number; changePct: number | null }
 export interface Quote { quoteId: string; askPrice: number; payout: number }
 export interface Position {
   id: string; symbol: string; direction: string; stake: number;
-  entryPrice: number; currentPrice: number; profit: number; strategy: string; status: string;
+  entryPrice: number | null; currentPrice: number | null; profit: number | null; strategy: string; status: string;
 }
 
 export interface ProfitBar { label: string; profit: number; pct: number }

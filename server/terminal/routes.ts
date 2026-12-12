@@ -347,6 +347,19 @@ function bucketLabel(date: Date, kind: "minute" | "hour" | "day"): string {
   return `${get("hour")}:${get("minute")}`;
 }
 
+function groupSymbols(
+  symbols: { symbol: string; display: string; group: string; marketOpen: boolean }[],
+): { name: string; symbols: { symbol: string; display: string; marketOpen: boolean }[] }[] {
+  const byGroup = new Map<string, { symbol: string; display: string; marketOpen: boolean }[]>();
+  for (const s of symbols) {
+    const name = s.group || "Outros";
+    const list = byGroup.get(name) ?? [];
+    list.push({ symbol: s.symbol, display: s.display, marketOpen: s.marketOpen });
+    byGroup.set(name, list);
+  }
+  return [...byGroup.entries()].map(([name, list]) => ({ name, symbols: list }));
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -362,11 +375,24 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     wrap(async (req, res) => {
       const userId = userIdOf(req);
       const dbAvailable = terminalDbAvailable();
+      const authed = (req as AuthedRequest).user;
       const base = {
+        user: {
+          id: userId,
+          email: authed?.email ?? authed?.username ?? "",
+          role: authed?.role ?? "",
+        },
         dbAvailable,
         masterKeyConfigured: isMasterKeyConfigured(),
-        deriv: { connected: false, accounts: [] as unknown[], selectedAccountId: null as string | null },
-        binance: { connected: false, testnet: false },
+        brokers: {
+          deriv: { connected: false, accounts: [] as unknown[], selectedAccountId: null as string | null },
+          binance: {
+            connected: false,
+            balances: [] as { asset: string; free: number; locked: number }[],
+            geoBlocked: false,
+            testnet: false,
+          },
+        },
       };
       if (!dbAvailable) {
         res.json(base);
@@ -375,7 +401,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       await ensureTerminalTables();
       const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
       if (deriv) {
-        base.deriv = {
+        base.brokers.deriv = {
           connected: true,
           // Contas/saldos do momento da conexão (podem estar defasados).
           accounts: deriv.payload.accounts ?? [],
@@ -384,7 +410,21 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       }
       const binance = await getCredential<BinanceCredentialPayload>(userId, "binance");
       if (binance) {
-        base.binance = { connected: true, testnet: binance.payload.testnet === true };
+        base.brokers.binance.connected = true;
+        base.brokers.binance.testnet = binance.payload.testnet === true;
+        try {
+          const account = await binanceAccount(
+            binance.payload.apiKey,
+            binance.payload.apiSecret,
+            binance.payload.testnet,
+          );
+          base.brokers.binance.balances = account.balances.filter(
+            (b) => b.free > 0 || b.locked > 0,
+          );
+        } catch (err) {
+          base.brokers.binance.geoBlocked =
+            err instanceof BinanceError && err.code === "BINANCE_GEO_BLOCKED";
+        }
       }
       res.json(base);
     }),
@@ -521,7 +561,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       const broker = brokerParam(req.query.broker);
       if (broker === "deriv") {
-        res.json({ broker, symbols: await derivPublicSymbols() });
+        res.json({ broker, groups: groupSymbols(await derivPublicSymbols()) });
         return;
       }
       // Binance: usa testnet se a credencial conectada for de testnet.
@@ -530,7 +570,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
         testnet = cred?.payload.testnet === true;
       }
-      res.json({ broker, symbols: await binanceExchangeInfoSymbols(testnet) });
+      res.json({ broker, groups: groupSymbols(await binanceExchangeInfoSymbols(testnet)) });
     }),
   );
 
@@ -581,10 +621,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         const candles = await derivPublicCandles(symbol, 60, 2);
         const last = candles[candles.length - 1];
         if (!last) throw new HttpError(502, "Deriv não retornou preço para o símbolo.");
-        res.json({
-          broker,
-          ticker: { symbol, price: last.close, changePct24h: null, time: last.time },
-        });
+        res.json({ symbol, price: last.close, changePct: null });
         return;
       }
       let testnet = false;
@@ -592,7 +629,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         const cred = await getCredential<BinanceCredentialPayload>(userId, "binance");
         testnet = cred?.payload.testnet === true;
       }
-      res.json({ broker, ticker: await binanceTicker(symbol, testnet) });
+      const t = await binanceTicker(symbol, testnet);
+      res.json({ symbol: t.symbol, price: t.price, changePct: t.changePct24h });
     }),
   );
 
@@ -646,15 +684,20 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
             barrier: body.barrier,
           },
         );
-        res.json({ broker: "deriv", symbol: body.symbol, proposal });
+        const p = (proposal ?? {}) as Record<string, unknown>;
+        res.json({
+          quoteId: String(p.id ?? p.proposal_id ?? ""),
+          askPrice: toNumber(p.ask_price ?? p.price) ?? amount,
+          payout: toNumber(p.payout) ?? 0,
+        });
         return;
       }
       const cred = await requireBinanceCredential(userId);
       const ticker = await binanceTicker(body.symbol, cred.testnet);
       res.json({
-        broker: "binance",
-        symbol: body.symbol,
-        ticker,
+        quoteId: "",
+        askPrice: ticker.price,
+        payout: 0,
         estimatedQuantity:
           amount != null && ticker.price > 0 ? amount / ticker.price : null,
       });
@@ -884,7 +927,20 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           result.binance = { connected: false, balances: [] };
         }
       }
-      res.json(result);
+      const positions = managed
+        .filter((m) => !broker || m.broker === broker)
+        .map((m) => ({
+          id: String(m.id),
+          symbol: m.symbol,
+          direction: m.direction ?? "",
+          stake: m.stake,
+          entryPrice: m.entryPrice,
+          currentPrice: null,
+          profit: null,
+          strategy: m.strategy,
+          status: m.status,
+        }));
+      res.json({ ...result, positions });
     }),
   );
 
@@ -1409,7 +1465,15 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           LIMIT $3`,
         [userId, asset, limit],
       );
-      res.json({ logs: rows.reverse() });
+      res.json({
+        logs: rows.reverse().map((r) => ({
+          id: r.id,
+          asset: r.asset ?? "—",
+          level: r.level,
+          message: r.message,
+          createdAt: r.created_at,
+        })),
+      });
     }),
   );
 
@@ -1427,7 +1491,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         throw new HttpError(400, "Ativo inválido. Use BTC, ETH ou SOL.");
       }
       const rows = await query<Record<string, unknown>>(
-        `SELECT id, asset, strategy, session_open, signal, checklist, verdict, created_at
+        `SELECT *
            FROM terminal_strategy_analyses
           WHERE user_id = $1 AND asset = $2
           ORDER BY created_at DESC, id DESC
@@ -1435,21 +1499,33 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         [userId, asset],
       );
       if (rows.length === 0) {
-        res.json({ asset, analysis: null });
+        res.json({ verdict: null });
         return;
       }
       const row = rows[0];
+      const checklistRaw = Array.isArray(row.checklist) ? row.checklist : [];
       res.json({
-        asset,
-        analysis: {
-          id: row.id,
+        verdict: {
           asset: row.asset,
           strategy: row.strategy,
-          sessionOpen: row.session_open,
-          signal: row.signal,
-          checklist: row.checklist,
-          verdict: row.verdict,
           createdAt: row.created_at,
+          sessionOpen: row.session_open === true,
+          summary:
+            (typeof row.summary === "string" && row.summary) ||
+            (typeof row.verdict === "string" ? row.verdict : ""),
+          checklist: checklistRaw.map((item) => {
+            const it = (item ?? {}) as Record<string, unknown>;
+            return {
+              label: String(it.label ?? ""),
+              ok: it.ok === true,
+              detail: String(it.detail ?? ""),
+            };
+          }),
+          signal: typeof row.signal === "string" && row.signal ? row.signal : null,
+          missingTrigger:
+            typeof row.missing_trigger === "string" && row.missing_trigger
+              ? row.missing_trigger
+              : null,
         },
       });
     }),
