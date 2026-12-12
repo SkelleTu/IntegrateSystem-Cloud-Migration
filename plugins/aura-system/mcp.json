@@ -3,7 +3,7 @@
   "mcpServers": {
     "aura": {
       "type": "streamable-http",
-      "url": "https://integrated-system-gzyu.onrender.com/mcp"
+      "url": "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/mcp"
     }
   }
 }

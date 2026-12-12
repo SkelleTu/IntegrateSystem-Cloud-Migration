@@ -13,30 +13,9 @@ void installAuraWebMCP().then((cleanup) => {
   console.warn("WebMCP do Aura não pôde ser instalado:", error);
 });
 
-// Executa o failover entre os dois endereços oficiais quando o Render suspende
-// o serviço de origem. O marcador evita alternância infinita se ambos falharem.
+// Service worker (limpeza de caches antigos). Google Cloud Run é a única
+// origem de produção; não há failover para outro endereço.
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
-  navigator.serviceWorker.addEventListener("message", (event) => {
-    const message = event.data;
-    if (
-      message?.type !== "AURA_AUTOMATIC_FAILOVER" ||
-      typeof message.target !== "string"
-    ) return;
-
-    try {
-      const target = new URL(message.target);
-      if (target.protocol !== "https:") return;
-      target.pathname = window.location.pathname;
-      target.search = window.location.search;
-      target.hash = window.location.hash;
-      target.searchParams.set(message.marker || "__aura_failover", "1");
-      if (target.origin !== window.location.origin) {
-        window.location.replace(target.toString());
-      }
-    } catch (error) {
-      console.error("Falha ao executar o failover automático do Aura:", error);
-    }
-  });
   window.addEventListener("load", () => {
     void navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((error) => {
       console.error("Falha ao registrar o Service Worker do Aurora Agent:", error);

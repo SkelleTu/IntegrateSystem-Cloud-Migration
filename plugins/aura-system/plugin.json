@@ -5,10 +5,10 @@
   "description": "Conecte o ChatGPT ao Aura System para consultar status, dados e executar operações autorizadas nos módulos integrados do sistema.",
   "author": {
     "name": "Aura System",
-    "url": "https://integrated-system-gzyu.onrender.com"
+    "url": "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app"
   },
-  "homepage": "https://integrated-system-gzyu.onrender.com",
-  "repository": "https://github.com/SkelleTu/IntegrateSystem",
+  "homepage": "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
+  "repository": "https://github.com/SkelleTu/IntegrateSystem-Cloud-Migration",
   "keywords": [
     "ERP",
     "PDV",
@@ -30,7 +30,7 @@
           "Read",
           "Write"
         ],
-        "websiteURL": "https://integrated-system-gzyu.onrender.com",
+        "websiteURL": "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app",
         "defaultPrompt": [
           "Use o Aura System para consultar o estado integrado dos módulos.",
           "Use o Aura System para executar operações autorizadas e verificar o resultado entre Caixa, Estoque, Financeiro e Fiscal."

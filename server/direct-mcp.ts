@@ -5,20 +5,12 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { verifyMcpAccessToken } from "./mcp-oauth";
 import { getRuntimeObservability } from "./runtime-observability";
+import { CLOUD_RUN_URL, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
 
-// Correção 11/12/2026: a produção é o Cloud Run (o padrão antigo era o Render,
-// hoje suspenso e só contingência). O env continua tendo precedência.
-const CLOUD_RUN_URL =
-  "https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app";
-
-const RESOURCE_URL = String(
-  process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? CLOUD_RUN_URL,
-).replace(/\/$/, "");
-
-const OAUTH_ISSUER = String(process.env.MCP_OAUTH_ISSUER ?? CLOUD_RUN_URL).replace(
-  /\/$/,
-  "",
-);
+// 12/12/2026: Google Cloud Run é a única plataforma de produção. Valores de
+// env apontando para host Render removido são ignorados (ver cloud-run-url.ts).
+const RESOURCE_URL = mcpResourceUrl();
+const OAUTH_ISSUER = mcpIssuerUrl();
 
 type McpSession = {
   transport: StreamableHTTPServerTransport;
@@ -638,7 +630,7 @@ function createServer(token: string) {
   // escrita/consequencial = aura.execute. O controle de acesso por módulo/ação
   // do servidor (owner/admin/Conta Mestre) continua valendo por trás.
   //
-  // NÃO expostas de propósito (lacunas documentadas em docs/muse-mcp-render.md):
+  // NÃO expostas de propósito (lacunas documentadas em docs/muse-mcp-cloud-run.md):
   // - POST /api/auth/login, /logout, /change-password, /authorize-master,
   //   /register-fingerprint: credenciais/sessão — o MCP usa OAuth, não senha.
   // - POST /api/public/register, /public/upload, /admin/upload e
@@ -1209,18 +1201,10 @@ export function registerAuraDirectMcp(app: Express) {
   });
 
   app.get("/.well-known/mcp-conduct.json", (req, res) => {
-    // Correção 12/12/2026 (MCP Audit #23, step "Conduct Register
-    // verification"): o consentimento listava só `${RESOURCE_URL}/mcp`, e o
-    // RESOURCE_URL vem do env (AURA_MCP_RESOURCE_URL do render.env montado no
-    // Cloud Run), que ainda aponta para o host Render. O gate do Conduct
-    // Register confere o endpoint auditado por string exata contra esta
-    // lista, então o endpoint real da produção
-    // (https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/mcp)
-    // ficava de fora e o status voltava "pending", mesmo com
-    // allow_tool_call: true. A lista agora inclui, sem remover o endpoint
-    // já listado: o endpoint da origem que está atendendo esta requisição
-    // (host real, com "trust proxy" ativo no app) e o endpoint canônico do
-    // Cloud Run, que é nosso e já é o padrão deste arquivo.
+    // Conduct Register: o gate confere o endpoint auditado por string exata
+    // contra esta lista. Ela inclui o recurso resolvido, o endpoint canônico
+    // do Cloud Run e o endpoint da origem que está atendendo esta requisição
+    // (host real, com "trust proxy" ativo no app).
     const endpoints = new Set<string>([`${RESOURCE_URL}/mcp`, `${CLOUD_RUN_URL}/mcp`]);
     const host = String(req.get("host") ?? "").trim().toLowerCase();
     const protocol =

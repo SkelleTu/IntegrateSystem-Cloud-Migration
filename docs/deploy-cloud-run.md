@@ -35,10 +35,9 @@ Mudança no Muse ──► push via integração GitHub (App meta-muse-ai)
   push dispara o workflow sozinho — nada manual, em tempo real.
 - **GitHub → Cloud Run:** o workflow `deploy-cloud-run.yml` faz tudo:
   build, push da imagem, deploy, health-check e promoção de tráfego.
-- **Render:** produção no Render está **suspensa** (quota esgotada) e fica
-  só como contingência futura, com outra conta. Este pipeline não toca no
-  Render. O espelho de imagem `ghcr-mirror.yml` continua existindo como
-  backup (imagem privada no GHCR), separado deste deploy.
+- **Google Cloud é a única plataforma** (decisão de 12/12/2026): o Render
+  foi removido de vez — não é mais nem contingência. Não há deploy, fallback
+  nem failover para fora do Google Cloud.
 
 ## 2. O que dispara o deploy (e o que não dispara)
 
@@ -126,12 +125,35 @@ workflow (e o projeto/serviço já são públicos pela própria URL `run.app`).
 
 - [ ] WIF criado e secrets cadastrados (seção 3.1–3.2).
 - [ ] Confirmar no Console que o serviço `integratesystem-cloud-migration`
-      tem o secret `/etc/secrets/render.env` montado (o `Dockerfile` dá boot
-      com `node --env-file=/etc/secrets/render.env dist/index.js`). O
+      tem o secret de ambiente montado. O boot (`scripts/start.mjs`) procura,
+      nesta ordem: `$AURA_ENV_FILE`, `/etc/secrets/aura.env` (nome novo) e
+      `/etc/secrets/render.env` (nome antigo, fallback durante a troca). O
       workflow **não** mexe em env vars nem secrets — o deploy preserva a
-      configuração existente. Se o secret não existir, o container não sobe
-      e o health-check barra a promoção de tráfego (a produção continua na
-      revisão antiga).
+      configuração existente. Se nenhum arquivo existir, o container sobe
+      só com `process.env` e o health-check barra a promoção se faltar
+      variável obrigatória (a produção continua na revisão antiga).
+
+### 3.4. Troca do secret de ambiente (nome antigo → nome novo)
+
+O secret atual no Secret Manager chama-se `integrate-system-render-env` e é
+montado em `/etc/secrets/render.env` — herança da época do Render. Para
+aposentar o nome, sem janela de quebra:
+
+1. No Secret Manager, crie o secret **`aura-env`** com o **mesmo conteúdo**
+   da versão atual de `integrate-system-render-env` (copie o valor no
+   Console; nunca cole segredo em chat/código). Aproveite para remover/
+   corrigir linhas antigas `AURA_MCP_RESOURCE_URL` e `MCP_OAUTH_ISSUER`
+   apontando para host removido — o código já ignora esses valores, mas o
+   secret limpo é o estado final.
+2. No Cloud Run (serviço `integratesystem-cloud-migration` → Editar →
+   Variáveis e segredos), monte `aura-env` como volume em
+   `/etc/secrets/aura.env` (mantenha o mount antigo nesta revisão).
+3. Publique a nova revisão e confirme `/health` + login + auditoria MCP
+   manual. O boot prefere `aura.env` automaticamente.
+4. Remova o mount de `/etc/secrets/render.env` numa revisão seguinte e
+   confirme de novo.
+5. Só então apague o secret `integrate-system-render-env` no Secret
+   Manager e desligue/apague os serviços antigos fora do Google Cloud.
 - [ ] Fazer um push pequeno na `migration/google-cloud-run` (ou um
       `workflow_dispatch`) e acompanhar a run em
       Actions → "Deploy to Cloud Run (production)" até o resumo final com
@@ -225,7 +247,7 @@ migração. **Não mergear sem revisar**: são muitos commits além da `main`.
 | Run falha em "Authenticate to Google Cloud" | Secrets `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` ausentes ou errados; ou o WIF não confia no repositório | Conferir os valores dos secrets e a `--attribute-condition` do provedor (tem que ser exatamente `SkelleTu/IntegrateSystem-Cloud-Migration`) |
 | `Permission denied` no `gcloud run deploy` | Falta `roles/run.admin` ou `roles/iam.serviceAccountUser` na service account | Rodar os bindings do passo 2 da seção 3.1 |
 | `denied` no push para o `gcr.io` | Falta `roles/storage.admin` (o GCR guarda a imagem num bucket GCS) | Rodar o binding do passo 2 da seção 3.1 |
-| Health-check falha (novo deploy não promove) | O container não subiu — quase sempre falta o secret `/etc/secrets/render.env` ou alguma env var que o boot exige | Ver os logs da revisão no Console (Cloud Run → serviço → Logs). A produção **não** foi afetada. Corrigir o secret/env e republicar |
+| Health-check falha (novo deploy não promove) | O container não subiu — quase sempre falta o secret de ambiente (`/etc/secrets/aura.env`) ou alguma env var que o boot exige | Ver os logs da revisão no Console (Cloud Run → serviço → Logs). A produção **não** foi afetada. Corrigir o secret/env e republicar |
 | Build Docker falha | Erro de `npm ci` / `npm run build` | Reproduzir localmente com `docker build .` — o erro aparece no log do passo "Build and push image to GCR" |
 | Push não dispara nada | O push foi numa branch sem o workflow, ou só mexeu em arquivos fora dos `paths` | Ver a tabela da seção 2. Push na `main` só deploya depois do merge da seção 6 |
 

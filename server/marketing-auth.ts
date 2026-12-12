@@ -1,6 +1,7 @@
 import { localSqlite } from "./db.js";
 import { neonPool } from "./neon-db.js";
 import { verifyMcpAccessToken } from "./mcp-oauth.js";
+import { mcpResourceUrl } from "./cloud-run-url.js";
 
 /**
  * Autenticação compartilhada das rotas novas da Central de Marketing IA.
@@ -22,11 +23,7 @@ function bearerToken(req: any): string {
 }
 
 function mcpResource(): string {
-  return String(
-    process.env.AURA_MCP_RESOURCE_URL ??
-      process.env.MCP_RESOURCE_URL ??
-      "https://integrated-system-1c86.onrender.com",
-  ).replace(/\/$/, "");
+  return mcpResourceUrl();
 }
 
 function verifyMcp(raw: string, scope: McpScope): any {

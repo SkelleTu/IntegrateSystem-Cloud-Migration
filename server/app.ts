@@ -1,3 +1,4 @@
+import { CLOUD_RUN_URL, isRemovedRenderHost } from "./cloud-run-url";
 import express, { type Express, Request, Response, NextFunction } from "express";
 import { randomUUID, randomBytes, scrypt } from "node:crypto";
 import { promisify } from "node:util";
@@ -69,7 +70,7 @@ app.use(express.urlencoded({ extended: false }));
 app.set("trust proxy", 1);
 
 // Stable JSON liveness probes must be registered before the SPA/static fallback.
-// Render and external monitors must never receive index.html from /health.
+// Cloud Run health checks and external monitors must never receive index.html from /health.
 const healthPayload = () => ({
   status: appReady ? "ok" : "starting",
   service: "integrated-system",
@@ -104,7 +105,7 @@ const normalizeCorsOrigin = (value: string): string => {
   try { return new URL(value.trim()).origin; } catch { return ""; }
 };
 const allowedCorsOrigins = new Set([
-  process.env.RENDER_EXTERNAL_URL || "",
+  CLOUD_RUN_URL,
   process.env.APP_URL || "",
   process.env.FRONTEND_URL || "",
   ...(process.env.AURA_ALLOWED_ORIGINS || "").split(","),
@@ -253,7 +254,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
     // One-time-by-absence master provisioning. The password is supplied only as
-    // a Render secret; it is scrypt-hashed and never logged or returned by an API.
+    // a Secret Manager secret; it is scrypt-hashed and never logged or returned by an API.
     const masterUsername = String(process.env.AURA_MASTER_USERNAME || "master").trim();
     const masterPassword = String(process.env.AURA_MASTER_PASSWORD || "");
     if (masterPassword) {
@@ -286,11 +287,11 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         process.env.AURA_MASTER_PASSWORD = "";
       }
     } else {
-      console.log("[BOOT] Master account provisioning skipped; secure Render secret is not configured.");
+      console.log("[BOOT] Master account provisioning skipped; secure master secret is not configured.");
     }
 
     // Explicitly authorized, narrowly scoped bootstrap for the named MCP operator.
-    // Never promotes arbitrary users: the exact username must be configured in Render.
+    // Never promotes arbitrary users: the exact username must be configured in the environment (Secret Manager).
     const promoteAdminUsername = String(process.env.AURA_PROMOTE_ADMIN_USERNAME || process.env.MCP_MASTER_USERNAME || process.env.AURA_AGENT_OPERATOR_USERNAME || "").trim();
     if (promoteAdminUsername) {
       try {
@@ -474,8 +475,21 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       progress: 90,
     });
 
-    const universalServerUrl = (process.env.UNIVERSAL_SERVER_URL || "https://universal-server1.onrender.com").replace(/\/$/, "");
+    // Sem UNIVERSAL_SERVER_URL apontando para um serviço no Google Cloud, o
+    // status responde "não configurado" em vez de chamar host removido.
+    const universalServerUrl = String(process.env.UNIVERSAL_SERVER_URL || "").trim().replace(/\/$/, "");
+    const universalConfigured = Boolean(universalServerUrl) && !isRemovedRenderHost(universalServerUrl);
     app.get("/api/universal/status", async (req: Request, res: Response) => {
+      if (!universalConfigured) {
+        return res.status(503).json({
+          connected: false,
+          configured: false,
+          url: null,
+          latencyMs: 0,
+          operatorMode: req.locals.operatorMode || "supreme",
+          error: "UNIVERSAL_SERVER_URL não configurada no Google Cloud.",
+        });
+      }
       const startedAt = Date.now();
       try {
         const response = await fetch(universalServerUrl + "/api/healthz", {

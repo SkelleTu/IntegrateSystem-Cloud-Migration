@@ -1,3 +1,4 @@
+import { mcpResourceUrl } from "./cloud-run-url.js";
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { DatabaseStorage, storage } from "./storage";
@@ -48,7 +49,7 @@ const uploadStorage = multer.diskStorage({
 const privateRegistrationUploadsPath = path.resolve(
   process.env.AURA_PRIVATE_UPLOAD_DIR || (process.env.VERCEL ? path.join("/tmp", "private-registration-uploads") : path.join(process.cwd(), "private_registration_uploads")),
 );
-const privateRegistrationStorageConfigured = (!process.env.RENDER && !process.env.RENDER_EXTERNAL_URL && !process.env.VERCEL && process.env.NODE_ENV !== "production") || Boolean(process.env.AURA_PRIVATE_UPLOAD_DIR);
+const privateRegistrationStorageConfigured = (!process.env.VERCEL && process.env.NODE_ENV !== "production") || Boolean(process.env.AURA_PRIVATE_UPLOAD_DIR);
 const privateRegistrationStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: any) => {
     fs.mkdir(privateRegistrationUploadsPath, { recursive: true }, (error) => cb(error, privateRegistrationUploadsPath));
@@ -421,10 +422,9 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
-  const isIsolatedQaRuntime = process.env.RENDER_GIT_BRANCH === "fix/aura-system-hardening-qa"
-    || process.env.RENDER_SERVICE_ID === "srv-dbqfjttg1s2s73e6moag"
-    || process.env.RENDER_SERVICE_NAME === "integrated-system-qa-aura"
-    || process.env.RENDER_EXTERNAL_URL === "https://integrated-system-qa-aura.onrender.com";
+  // QA isolado só existe se for explicitamente marcado (ex.: um serviço
+  // Cloud Run de homologação com AURA_QA_RUNTIME=true). Produção nunca.
+  const isIsolatedQaRuntime = process.env.AURA_QA_RUNTIME === "true";
   // Trusted Aurora/Universal service-to-service operator authentication.
   // This keeps the normal browser session flow intact while allowing the
   // Universal Server to execute the same authenticated Aura modules on behalf
@@ -433,7 +433,7 @@ export async function registerRoutes(
     const expectedToken = String(process.env.AURORA_OPERATOR_TOKEN || process.env.AURA_AGENT_TOKEN || "").trim();
     const suppliedToken = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
     const isDirectMcp = String(req.headers["x-mcp-direct-control"] || "") === "true";
-    const mcpResource = String(process.env.AURA_MCP_RESOURCE_URL || "https://integrated-system-1c86.onrender.com").replace(/\/$/, "");
+    const mcpResource = mcpResourceUrl();
     const mcpClaims = isDirectMcp
       ? (verifyMcpAccessToken(suppliedToken, "aura.read", mcpResource) || verifyMcpAccessToken(suppliedToken, "aura.execute", mcpResource))
       : null;
@@ -3029,7 +3029,7 @@ export async function registerRoutes(
   // Aura MCP operator. It exercises the same storage/business operations used by
   // the normal cashier flow, then removes every test artifact in a finally block.
   app.post("/api/audit/e2e/cash", async (req, res) => {
-    if (!isIsolatedQaRuntime && (process.env.NODE_ENV === "production" || Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL || process.env.VERCEL)) && process.env.AURA_ENABLE_E2E_WRITES !== "true") {
+    if (!isIsolatedQaRuntime && (process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL)) && process.env.AURA_ENABLE_E2E_WRITES !== "true") {
       return res.status(403).json({ message: "Testes com escrita são proibidos em produção. Execute somente em homologação autorizada." });
     }
     const qaAdminAudit = isIsolatedQaRuntime && hasAdminRole((req as any).user);

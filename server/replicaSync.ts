@@ -251,7 +251,7 @@ export async function runReplicaSync() {
 
     // Read and publish one bounded SQLite batch at a time. The previous
     // implementation materialized every table and row in a single JS array,
-    // which could exceed the 512 MiB Render instance memory limit.
+    // which could exceed the Cloud Run instance memory limit.
     await forEachSnapshotBatch(plan, async (batch) => {
       if (!supabaseError && supabaseKey) {
         try {

@@ -1,11 +1,7 @@
-# Correção 11/12/2026: a produção é o Cloud Run — o BASE antigo apontava para
-# o Render (https://integrated-system-1c86.onrender.com), hoje suspenso e só
-# contingência. O job e2e falhava em ~3 s no passo 1 porque o Render não
-# responde 200 em /api/runtime/status. O recurso MCP agora é descoberto nos
-# metadados (/.well-known/oauth-protected-resource) em vez de presumido como
-# BASE + "/mcp": o recurso anunciado pelo serviço pode ser outro host
-# (o env AURA_MCP_RESOURCE_URL do render.env), e o fluxo OAuth tem que usar
-# o recurso anunciado, não o presumido.
+# Google Cloud Run é a única plataforma de produção (12/12/2026; o Render
+# foi removido de vez). O recurso MCP é descoberto nos metadados
+# (/.well-known/oauth-protected-resource) e o fluxo OAuth usa o recurso
+# anunciado — que tem que ser o host do Cloud Run, nunca host removido.
 name: Aura MCP Full Audit
 # Audit rerun after Cloud Run deployment to verify the live MCP surface.
 
@@ -150,10 +146,12 @@ jobs:
           assert issuer, pr
           assert auth["authorization_endpoint"] == issuer.rstrip("/") + "/oauth/authorize", auth
           assert auth["token_endpoint"] == issuer.rstrip("/") + "/oauth/token", auth
-          # Os endpoints de OAuth e o recurso MCP têm que pertencer ao mesmo host
-          # anunciado; se o env ainda apontar para o Render, a auditoria avisa
-          # em vez de presumir o Cloud Run.
+          # Os endpoints de OAuth e o recurso MCP têm que pertencer ao mesmo
+          # host anunciado, e esse host é o do Google Cloud Run — nunca um
+          # host removido (onrender.com).
           assert urlparse(MCP_RESOURCE).netloc == urlparse(issuer).netloc, {"resource": MCP_RESOURCE, "issuer": issuer}
+          assert not urlparse(MCP_RESOURCE).netloc.endswith("onrender.com"), MCP_RESOURCE
+          assert not urlparse(issuer).netloc.endswith("onrender.com"), issuer
           card = json_get("/.well-known/agent-card.json")
           assert card["name"] == "Aura System", card
           conduct = json_get("/.well-known/mcp-conduct.json")

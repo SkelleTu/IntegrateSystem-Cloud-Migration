@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from "express";
 import crypto from "node:crypto";
 import { runtimeEvent } from "./runtimeMonitor";
+import { CLOUD_RUN_URL, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
 
 type CompatibilityState = {
   startedAt: string;
@@ -25,21 +26,15 @@ type CompatibilityState = {
   };
 };
 
-const RESOURCE = String(
-  process.env.AURA_MCP_RESOURCE_URL ??
-    process.env.MCP_RESOURCE_URL ??
-    "https://integrated-system-gzyu.onrender.com",
-).replace(/\/$/, "");
+const RESOURCE = mcpResourceUrl();
 
-const ISSUER = String(
-  process.env.MCP_OAUTH_ISSUER ?? RESOURCE,
-).replace(/\/$/, "");
+const ISSUER = mcpIssuerUrl();
 
 const RESOURCE_CANDIDATES = [
   `${RESOURCE}/mcp`,
   RESOURCE,
-  "https://integrated-system-gzyu.onrender.com/mcp",
-  "https://integrated-system-gzyu.onrender.com",
+  `${CLOUD_RUN_URL}/mcp`,
+  CLOUD_RUN_URL,
 ].filter((value, index, all) => value && all.indexOf(value) === index);
 
 const PROTOCOL_CANDIDATES = [

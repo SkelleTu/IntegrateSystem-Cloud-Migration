@@ -1,3 +1,4 @@
+import { mcpResourceUrl } from "./cloud-run-url.js";
 import type { Express, Response } from "express";
 import { neonPool } from "./neon-db.js";
 import { localSqlite, persistLocalSqlite } from "./db.js";
@@ -198,7 +199,7 @@ export type MuseSettings = { mode: MuseMode; baseUrl: string; model: string };
 
 const MUSE_INSTRUCTIONS = [
   "1. Conecte a Muse ao MCP da Aura: autorize a Aura em /mcp com OAuth (escopos aura.read para leitura e aura.execute para ações).",
-  "2. Escolha o modo: MCP (a Muse opera a Aura pelas tools do MCP) ou endpoint compatível (configure MUSE_BASE_URL e MUSE_API_KEY como variáveis de ambiente no Render — nunca cole a chave nesta tela).",
+  "2. Escolha o modo: MCP (a Muse opera a Aura pelas tools do MCP) ou endpoint compatível (configure MUSE_BASE_URL e MUSE_API_KEY como variáveis de ambiente no Google Cloud (Secret Manager do Cloud Run) — nunca cole a chave nesta tela).",
   "3. Salve a preferência abaixo e clique em Testar conexão.",
 ];
 
@@ -446,7 +447,7 @@ export function registerMarketingAIRoutes(
     const requested = String(req.body?.provider || "auto");
     const configs = providerConfigs();
     let candidates = requested === "auto" ? providerOrder(configs, agent) : configs.filter((item) => item.id === requested && (item.configured || (item.id === "kilo" && item.anonymousFree)));
-    if (!candidates.length) return res.status(503).json({ message: "Nenhum provedor de IA está disponível. Configure um provedor no Render ou use o Kilo gratuito." });
+    if (!candidates.length) return res.status(503).json({ message: "Nenhum provedor de IA está disponível. Configure um provedor no Google Cloud (Secret Manager do Cloud Run) ou use o Kilo gratuito." });
     const history = Array.isArray(req.body?.history) ? req.body.history.slice(-12).filter((item: any) => ["user", "assistant"].includes(item?.role) && typeof item?.content === "string").map((item: any) => ({ role: item.role, content: item.content.slice(0, 12000) })) : [];
     let memoryContext = "";
     try {
@@ -519,7 +520,7 @@ export function registerMarketingAIRoutes(
     if (mode !== "mcp" && mode !== "compat") return res.status(400).json({ message: "mode deve ser 'mcp' ou 'compat'." });
     if (baseUrl && !/^https?:\/\//.test(baseUrl)) return res.status(400).json({ message: "baseUrl deve começar com http:// ou https://." });
     if (req.body?.apiKey !== undefined || req.body?.token !== undefined) {
-      return res.status(400).json({ message: "Chaves nunca são enviadas por esta tela. Configure MUSE_API_KEY como variável de ambiente no Render." });
+      return res.status(400).json({ message: "Chaves nunca são enviadas por esta tela. Configure MUSE_API_KEY como variável de ambiente no Google Cloud (Secret Manager do Cloud Run)." });
     }
     const settings: MuseSettings = { mode: mode as MuseMode, baseUrl, model: model || "muse-spark-1.3" };
     await saveMuseSettings(enterpriseId, settings);
@@ -527,7 +528,7 @@ export function registerMarketingAIRoutes(
     emitMarketingEvent(enterpriseId, status.configured ? "marketing.muse.connected" : "marketing.integration.status",
       status.configured
         ? `Muse Meta AI conectada (modo ${mode}).`
-        : `Preferência Muse salva (modo ${mode}). Aguardando MUSE_BASE_URL e MUSE_API_KEY no Render para ativar o endpoint compatível — ou use o MCP /mcp.`,
+        : `Preferência Muse salva (modo ${mode}). Aguardando MUSE_BASE_URL e MUSE_API_KEY no Google Cloud (Secret Manager do Cloud Run) para ativar o endpoint compatível — ou use o MCP /mcp.`,
       { mode, configured: status.configured });
     return res.json({
       ok: true, mode, configured: status.configured,
@@ -535,7 +536,7 @@ export function registerMarketingAIRoutes(
         ? "Teste a conexão com o botão Testar conexão."
         : mode === "mcp"
           ? "Conecte a Muse ao MCP da Aura em /mcp com OAuth (aura.read / aura.execute) e teste novamente."
-          : "Configure MUSE_BASE_URL e MUSE_API_KEY no Render e teste novamente. A chave nunca passa por esta tela.",
+          : "Configure MUSE_BASE_URL e MUSE_API_KEY no Google Cloud (Secret Manager do Cloud Run) e teste novamente. A chave nunca passa por esta tela.",
       instructions: MUSE_INSTRUCTIONS,
     });
   });
@@ -567,9 +568,9 @@ export function registerMarketingAIRoutes(
     }
     if (!muse || !muse.configured) {
       emitMarketingEvent(enterpriseId, "marketing.ai.run.failed",
-        "Muse Meta AI: teste falhou — Muse não configurada. Defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte um usuário Muse ao MCP /mcp (modo MCP).",
+        "Muse Meta AI: teste falhou — Muse não configurada. Defina MUSE_BASE_URL e MUSE_API_KEY no Google Cloud (Secret Manager do Cloud Run) (modo compat) ou conecte um usuário Muse ao MCP /mcp (modo MCP).",
         { provider: "muse" });
-      return res.status(503).json({ ok: false, configured: false, userConnected: Boolean(user), message: "Muse não configurada: defina MUSE_BASE_URL e MUSE_API_KEY no Render (modo compat) ou conecte a Muse ao MCP /mcp (modo MCP).", instructions: MUSE_INSTRUCTIONS });
+      return res.status(503).json({ ok: false, configured: false, userConnected: Boolean(user), message: "Muse não configurada: defina MUSE_BASE_URL e MUSE_API_KEY no Google Cloud (Secret Manager do Cloud Run) (modo compat) ou conecte a Muse ao MCP /mcp (modo MCP).", instructions: MUSE_INSTRUCTIONS });
     }
     try {
       const result = await complete(muse, [
@@ -645,7 +646,7 @@ export function registerMarketingAIRoutes(
     const bridgeToken = String(req.headers["x-muse-bridge-token"] || "");
     const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
     const bridgeOk = Boolean(env("MUSE_BRIDGE_TOKEN")) && bridgeToken === env("MUSE_BRIDGE_TOKEN");
-    const mcpResource = String(process.env.AURA_MCP_RESOURCE_URL ?? process.env.MCP_RESOURCE_URL ?? "https://integrated-system-1c86.onrender.com").replace(/\/$/, "");
+    const mcpResource = mcpResourceUrl();
     const mcpOk = Boolean(bearer) && Boolean(
       verifyMcpAccessToken(bearer, "aura.execute", mcpResource) ||
       verifyMcpAccessToken(bearer, "aura.execute", `${mcpResource}/mcp`),

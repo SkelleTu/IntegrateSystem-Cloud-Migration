@@ -4,6 +4,7 @@ import { neonPool } from "./neon-db.js";
 import { emitMarketingEvent } from "./marketing-events.js";
 import { marketingTenantFromRequest } from "./marketing-auth.js";
 import { verifyMcpAccessToken } from "./mcp-oauth.js";
+import { mcpResourceUrl } from "./cloud-run-url.js";
 import { AFFILIATE_PRODUCTS, PILLAR_RULES } from "./marketing-pillar.js";
 
 /**
@@ -76,11 +77,7 @@ export type RuleTransferAudit = {
 type Identity = { userId: number; displayName: string; email: string | null; authMethod: "session" | "mcp" };
 
 function mcpResource(): string {
-  return String(
-    process.env.AURA_MCP_RESOURCE_URL ??
-      process.env.MCP_RESOURCE_URL ??
-      "https://integrated-system-1c86.onrender.com",
-  ).replace(/\/$/, "");
+  return mcpResourceUrl();
 }
 
 function verifyMcp(raw: string, scope: "aura.read" | "aura.execute"): any {

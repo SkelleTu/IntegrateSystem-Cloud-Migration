@@ -14,6 +14,8 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/node_modules/sql.js ./node_modules/sql.js
+COPY scripts/start.mjs ./scripts/start.mjs
 EXPOSE 8080
-# Cloud Run mounts the encrypted Render environment export as a Secret Manager volume.
-CMD ["node", "--env-file=/etc/secrets/render.env", "dist/index.js"]
+# Cloud Run mounts the environment secret (Secret Manager) as a volume;
+# scripts/start.mjs picks /etc/secrets/aura.env (fallback: render.env).
+CMD ["node", "scripts/start.mjs"]
