@@ -788,7 +788,7 @@ export async function registerRoutes(
         message: replicas.pendingSupabase || replicas.pendingNeon
           ? "SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas secundárias em sincronização."
           : "SQLite principal ativo; checkpoint íntegro confirmado no Google Drive e réplicas sincronizadas.",
-        lastAction: storage.getLastAction ? storage.getLastAction() : "Sistema ocioso",
+        lastAction: req.isAuthenticated?.() ? (storage.getLastAction ? storage.getLastAction() : "Sistema ocioso") : undefined,
         timestamp: Date.now(),
       });
     }
@@ -803,7 +803,7 @@ export async function registerRoutes(
       lastError: driveBackup.lastErrorMessage,
       replicas,
       message: "O último checkpoint íntegro do SQLite no Google Drive está ausente ou ultrapassou a janela de segurança de 10 minutos.",
-      lastAction: storage.getLastAction ? storage.getLastAction() : "Sistema ocioso",
+      lastAction: req.isAuthenticated?.() ? (storage.getLastAction ? storage.getLastAction() : "Sistema ocioso") : undefined,
       timestamp: Date.now(),
     });
   });
