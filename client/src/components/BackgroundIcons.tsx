@@ -32,7 +32,7 @@ function generateIcons(): FloatingIcon[] {
     x,
     y,
     size: 17 + (i % 5) * 4,
-    opacity: 0.045 + (i % 4) * 0.012,
+    opacity: 0.16 + (i % 4) * 0.035,
     duration: 18 + (i % 7) * 3,
     delay: -(i % 9) * 2,
     direction: i % 2 === 0 ? 1 : -1,

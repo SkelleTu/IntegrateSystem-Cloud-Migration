@@ -123,7 +123,7 @@ function WindowFrame(props: {
       aria-label={props.titulo}
       onPointerDown={flutuante ? props.onFoco : undefined}
       style={estilo}
-      className={`flex min-h-0 flex-col overflow-hidden rounded-xl border border-cyan-400/15 bg-[#0a0e14] shadow-[0_18px_50px_rgba(0,0,0,.65)] ${
+      className={`flex min-h-0 flex-col overflow-hidden rounded-xl border border-cyan-400/15 bg-[#0a0e14]/85 backdrop-blur-md shadow-[0_18px_50px_rgba(0,0,0,.65)] ${
         flutuante ? "absolute" : `relative w-full ${props.alturaTile}`}`}
     >
       <header
@@ -191,10 +191,10 @@ export default function TerminalDeriv() {
   const [apiKey, setApiKey] = useState(""); const [apiSecret, setApiSecret] = useState("");
   const [testnet, setTestnet] = useState(false);
 
-  const conectado = broker === "deriv" ? Boolean(status?.brokers.deriv.connected) : Boolean(status?.brokers.binance.connected);
-  const contaSelecionadaId = status?.brokers.deriv.selectedAccountId ?? null;
-  const contaDeriv = status?.brokers.deriv.accounts.find((a) => a.id === contaSelecionadaId)
-    ?? status?.brokers.deriv.accounts[0] ?? null;
+  const conectado = broker === "deriv" ? Boolean(status?.brokers?.deriv.connected) : Boolean(status?.brokers?.binance.connected);
+  const contaSelecionadaId = status?.brokers?.deriv.selectedAccountId ?? null;
+  const contaDeriv = status?.brokers?.deriv?.accounts?.find((a) => a.id === contaSelecionadaId)
+    ?? status?.brokers?.deriv?.accounts?.[0] ?? null;
   const ehDemo = contaDeriv ? /demo|virtual/i.test(contaDeriv.type) : null;
   const flutuante = larguraTela >= 1440;
   const tablet = larguraTela >= 768 && larguraTela < 1440;
@@ -352,8 +352,8 @@ export default function TerminalDeriv() {
   }, [grupos, busca, soFavoritos, favoritos, broker]);
 
   const temSolNaLista = grupos.some((g) => g.symbols.some((s) => ehSol(s.symbol)));
-  const saldoBinance = status?.brokers.binance.balances.find((b) => b.asset === "USDT")
-    ?? status?.brokers.binance.balances[0] ?? null;
+  const saldoBinance = status?.brokers?.binance?.balances?.find((b) => b.asset === "USDT")
+    ?? status?.brokers?.binance?.balances?.[0] ?? null;
 
   const trazerParaFrente = (id: WindowId) =>
     setLayout((l) => ({ ...l, [id]: { ...l[id], z: Math.max(...JANELAS.map((j) => l[j.id].z)) + 1 } }));
@@ -526,7 +526,7 @@ export default function TerminalDeriv() {
                   <td className="px-2 py-1.5 text-right tabular-nums">{fmtNumero(p.stake)}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{fmtPreco(p.entryPrice)}</td>
                   <td className="px-2 py-1.5 text-right tabular-nums">{fmtPreco(p.currentPrice)}</td>
-                  <td className={`px-2 py-1.5 text-right font-bold tabular-nums ${p.profit > 0 ? "text-emerald-300" : p.profit < 0 ? "text-red-300" : "text-zinc-300"}`}>{fmtNumero(p.profit)}</td>
+                  <td className={`px-2 py-1.5 text-right font-bold tabular-nums ${(p.profit ?? 0) > 0 ? "text-emerald-300" : (p.profit ?? 0) < 0 ? "text-red-300" : "text-zinc-300"}`}>{fmtNumero(p.profit)}</td>
                   <td className="px-2 py-1.5 text-zinc-400">{p.strategy || "—"}</td>
                   <td className="px-2 py-1.5 text-right">
                     <button type="button" disabled={ocupado !== null}
@@ -569,7 +569,7 @@ export default function TerminalDeriv() {
               Chave mestra de criptografia não configurada no servidor — as credenciais podem não ser salvas com segurança. Avise o administrador.
             </p>
           )}
-          {broker === "binance" && status?.brokers.binance.geoBlocked && (
+          {broker === "binance" && status?.brokers?.binance.geoBlocked && (
             <p className="mb-2 rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">
               A Binance bloqueou o acesso a partir da região do servidor (geo-block). A conexão pode falhar mesmo com chaves válidas.
             </p>
@@ -606,8 +606,8 @@ export default function TerminalDeriv() {
   );
 
   return (
-    <div className="relative flex flex-col overflow-hidden bg-[#05070a] text-zinc-200"
-      style={{ height: "calc(100dvh - 5rem)", backgroundImage: "linear-gradient(rgba(0,229,255,.045) 1px, transparent 1px), linear-gradient(90deg, rgba(0,229,255,.045) 1px, transparent 1px)", backgroundSize: "44px 44px" }}>
+    <div className="relative flex flex-col overflow-hidden bg-transparent text-zinc-200"
+      style={{ height: "calc(100dvh - 5rem)" }}>
       {/* Brilhos ciano/violeta de fundo */}
       <div aria-hidden="true" className="pointer-events-none absolute -left-32 -top-32 h-96 w-96 rounded-full bg-cyan-500/15 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute -bottom-40 -right-24 h-96 w-96 rounded-full bg-violet-600/15 blur-3xl" />
@@ -617,7 +617,7 @@ export default function TerminalDeriv() {
         {menu("Corretora", <>
           {(["deriv", "binance"] as Broker[]).map((b) => (
             <button key={b} type="button" className={itemMenu} onClick={() => setBroker(b)}>
-              <span className={`h-2 w-2 rounded-full ${(b === "deriv" ? status?.brokers.deriv.connected : status?.brokers.binance.connected) ? "bg-emerald-400" : "bg-zinc-600"}`} />
+              <span className={`h-2 w-2 rounded-full ${(b === "deriv" ? status?.brokers?.deriv.connected : status?.brokers?.binance.connected) ? "bg-emerald-400" : "bg-zinc-600"}`} />
               {b === "deriv" ? "Deriv" : "Binance"}{broker === b ? " · ativa" : ""}
             </button>
           ))}
@@ -627,8 +627,8 @@ export default function TerminalDeriv() {
             : <p className="px-3 py-2 text-xs text-zinc-500">Use o formulário abaixo para conectar.</p>}
         </>)}
         {menu("Conta", broker === "deriv" ? (
-          status?.brokers.deriv.accounts.length
-            ? status.brokers.deriv.accounts.map((a) => (
+          status?.brokers?.deriv?.accounts?.length
+            ? (status.brokers?.deriv?.accounts ?? []).map((a) => (
               <button key={a.id} type="button" className={itemMenu}
                 onClick={() => void acao("conta", async () => { await selecionarContaDeriv(a.id); await atualizarStatus(); })}>
                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${/demo|virtual/i.test(a.type) ? "bg-cyan-400/20 text-cyan-200" : "bg-red-500/20 text-red-200"}`}>
@@ -641,8 +641,8 @@ export default function TerminalDeriv() {
             ))
             : <p className="px-3 py-2 text-xs text-zinc-500">Nenhuma conta Deriv conectada.</p>
         ) : (
-          status?.brokers.binance.balances.length
-            ? status.brokers.binance.balances.slice(0, 8).map((b) => (
+          status?.brokers?.binance?.balances?.length
+            ? (status.brokers?.binance?.balances ?? []).slice(0, 8).map((b) => (
               <p key={b.asset} className="flex items-center justify-between px-3 py-1.5 text-xs">
                 <strong className="text-white">{b.asset}</strong>
                 <span className="tabular-nums text-zinc-400">{fmtNumero(b.free, 6)} livre{b.locked ? ` · ${fmtNumero(b.locked, 6)} travado` : ""}</span>
