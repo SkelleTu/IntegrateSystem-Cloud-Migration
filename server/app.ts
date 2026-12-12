@@ -75,6 +75,10 @@ const healthPayload = () => ({
   service: "integrated-system",
   timestamp: new Date().toISOString(),
   uptimeSeconds: Math.floor(process.uptime()),
+  // Correção 12/12/2026: o /health não devolvia a chave `sentry` (run #19).
+  // Não existe integração Sentry neste projeto (sem dependência @sentry/* nem
+  // DSN): o valor real é false — nunca inventar Sentry configurado.
+  sentry: false,
 });
 app.get("/health", (_req: Request, res: Response) => {
   res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
