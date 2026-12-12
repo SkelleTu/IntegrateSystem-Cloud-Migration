@@ -75,6 +75,7 @@ const healthPayload = () => ({
   service: "integrated-system",
   timestamp: new Date().toISOString(),
   uptimeSeconds: Math.floor(process.uptime()),
+  rssMb: Math.round(process.memoryUsage().rss / 1048576),
   // Correção 12/12/2026: o /health não devolvia a chave `sentry` (run #19).
   // Não existe integração Sentry neste projeto (sem dependência @sentry/* nem
   // DSN): o valor real é false — nunca inventar Sentry configurado.
@@ -522,6 +523,13 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // durável de eventos, schema do Crédito Interno e schedulers de
     // backup/réplica. Falha aqui degrada só o subsistema, com motivo logado.
     void (async () => {
+      // Correção 12/12/2026 (2ª rodada): o processo morria ~4s após o
+      // ready, em ciclo de ~13s, mesmo sem export imediato de backup.
+      // Nada pesado roda nos primeiros 45s; tarefas escalonadas com log
+      // de rss para provar o pico que derruba a instância.
+      const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      await wait(45_000);
+      console.log(`[BOOT] segundo plano iniciando; rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB uptime=${Math.floor(process.uptime())}s`);
       try {
         await verifyNeonInBackground();
       } catch (neonError: any) {
