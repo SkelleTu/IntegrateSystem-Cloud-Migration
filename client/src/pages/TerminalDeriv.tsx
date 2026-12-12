@@ -123,7 +123,7 @@ function WindowFrame(props: {
       aria-label={props.titulo}
       onPointerDown={flutuante ? props.onFoco : undefined}
       style={estilo}
-      className={`flex min-h-0 flex-col overflow-hidden rounded-xl border border-cyan-400/15 bg-[#0a0e14] shadow-[0_18px_50px_rgba(0,0,0,.65)] ${
+      className={`flex min-h-0 flex-col overflow-hidden rounded-xl border border-cyan-400/15 bg-[#0a0e14]/85 backdrop-blur-md shadow-[0_18px_50px_rgba(0,0,0,.65)] ${
         flutuante ? "absolute" : `relative w-full ${props.alturaTile}`}`}
     >
       <header
@@ -606,8 +606,8 @@ export default function TerminalDeriv() {
   );
 
   return (
-    <div className="relative flex flex-col overflow-hidden bg-[#05070a] text-zinc-200"
-      style={{ height: "calc(100dvh - 5rem)", backgroundImage: "linear-gradient(rgba(0,229,255,.045) 1px, transparent 1px), linear-gradient(90deg, rgba(0,229,255,.045) 1px, transparent 1px)", backgroundSize: "44px 44px" }}>
+    <div className="relative flex flex-col overflow-hidden bg-transparent text-zinc-200"
+      style={{ height: "calc(100dvh - 5rem)" }}>
       {/* Brilhos ciano/violeta de fundo */}
       <div aria-hidden="true" className="pointer-events-none absolute -left-32 -top-32 h-96 w-96 rounded-full bg-cyan-500/15 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute -bottom-40 -right-24 h-96 w-96 rounded-full bg-violet-600/15 blur-3xl" />
