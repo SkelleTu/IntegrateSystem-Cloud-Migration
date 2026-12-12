@@ -515,7 +515,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       phase: "server",
       progress: 100,
     });
-    console.log(`[BOOT] API pronta em ${Date.now() - initStartedAt}ms; verificações externas seguem em segundo plano`);
+    console.log(`[BOOT] API pronta em ${Date.now() - initStartedAt}ms; rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB; verificações externas seguem em segundo plano`);
 
     // Segundo plano (não bloqueia a API): verificação completa do Neon
     // (triggers de auditoria, paridade, migração de sessões), persistência
