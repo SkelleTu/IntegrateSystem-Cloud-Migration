@@ -31,13 +31,22 @@ const args = envFile
   ? [`--env-file=${envFile}`, "dist/index.js"]
   : ["dist/index.js"];
 
+console.log(
+  `[BOOT] start.mjs: envFile=${envFile ?? "(nenhum, só process.env)"} ` +
+  `PORT=${process.env.PORT ?? "(default do app)"} node=${process.version}`,
+);
 const child = spawn(process.execPath, args, { stdio: "inherit" });
+child.on("error", (error) => {
+  console.error("[BOOT] Falha ao spawnar dist/index.js:", error);
+  process.exit(1);
+});
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => child.kill(signal));
 }
 
 child.on("exit", (code, signal) => {
+  console.error(`[BOOT] dist/index.js encerrou code=${code} signal=${signal}`);
   if (signal) {
     process.kill(process.pid, signal);
     return;
