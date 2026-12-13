@@ -4,9 +4,10 @@ import * as schema from "../shared/schema";
 import path from "path";
 import fs from "fs";
 import { sql } from "drizzle-orm";
-import { neonDb, neonPool, verifyNeonConnection } from "./neon-db.js";
+import { neonDb, neonPool } from "./neon-db.js";
 import * as pgSchema from "../shared/pg-schema.js";
 import { getTableConfig } from "drizzle-orm/pg-core";
+import { createHash } from "node:crypto";
 
 // ─── 1. SQLite canônico no Google Drive; banco de trabalho em memória ────────
 // Cloud Run define K_SERVICE em toda revisão; NODE_ENV=production vem do Dockerfile.
@@ -14,6 +15,10 @@ const isProductionRuntime = process.env.NODE_ENV === "production" || Boolean(pro
 const localDevelopmentFile = process.env.VERCEL ? "/tmp/sqlite.db" : path.join(process.cwd(), "sqlite.db");
 
 export let lastRestoredDriveCheckpointAt: number | null = null;
+// Start the WASM engine once, in parallel with the Drive token/list/download.
+// Previously initSqlJs() ran after the listing and again at top level, adding
+// two serial WASM startups to every request-based cold start.
+const sqlJsPromise = initSqlJs();
 export let lastRestoredDriveFileName: string | null = null;
 
 async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
@@ -35,7 +40,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       refresh_token: refreshToken,
       grant_type: "refresh_token",
     }),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(8000),
   });
   const tokenBody: any = await tokenResponse.json().catch(() => ({}));
   if (!tokenResponse.ok || !tokenBody.access_token) {
@@ -46,11 +51,11 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   const query = "'" + escapedFolder + "' in parents and trashed = false and (name = 'sqlite-backup.db' or name contains 'sqlite-')";
   const listResponse = await fetch(
     "https://www.googleapis.com/drive/v3/files?q=" + encodeURIComponent(query) +
-    "&pageSize=100&orderBy=modifiedTime desc&fields=files(id,name,size,modifiedTime)",
-    { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(15000) },
+    "&pageSize=100&orderBy=modifiedTime desc&fields=files(id,name,size,modifiedTime,md5Checksum)",
+    { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(8000) },
   );
   if (!listResponse.ok) throw new Error("[DB FATAL] Listagem do Google Drive falhou (HTTP " + listResponse.status + ").");
-  const files = (((await listResponse.json()) as any).files || []) as Array<{id:string;name:string;size?:string;modifiedTime?:string}>;
+  const files = (((await listResponse.json()) as any).files || []) as Array<{id:string;name:string;size?:string;modifiedTime?:string;md5Checksum?:string}>;
   const validFiles = files.filter(file =>
     file.name === "sqlite-backup.db" ||
     /^sqlite-\d{4}-\d{2}-\d{2}\.db$/.test(file.name) ||
@@ -63,7 +68,6 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   );
   if (!candidates.length) throw new Error("[DB FATAL] Nenhum backup SQLite reconhecido no Google Drive. Banco vazio não será criado.");
 
-  const SQL = await initSqlJs();
   const failures: string[] = [];
   // No máximo 3 candidatos por tentativa: baixar + quick_check de dezenas de
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
@@ -80,11 +84,36 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       if (bytes.byteLength < 100 || bytes.subarray(0, 16).toString("binary") !== "SQLite format 3\u0000") {
         throw new Error("assinatura SQLite inválida");
       }
+      // The upload path already verifies size+MD5 in Drive after writing.
+      // Re-checking that native MD5 plus the SQLite header/schema proves the
+      // downloaded bytes are exactly the verified checkpoint without a full
+      // quick_check scan of a 300+ MiB database on every cold start (the scan
+      // was CPU-bound and, under request-based throttling, could keep the
+      // instance in "starting" indefinitely). If Drive gives no MD5, keep
+      // the old full quick_check as the fallback.
+      const expectedSize = Number(candidate.size || 0);
+      if (expectedSize > 0 && bytes.byteLength !== expectedSize) {
+        throw new Error(`tamanho divergente: ${bytes.byteLength} != ${expectedSize}`);
+      }
+      const expectedMd5 = String(candidate.md5Checksum || "").toLowerCase();
+      if (expectedMd5 && createHash("md5").update(bytes).digest("hex") !== expectedMd5) {
+        throw new Error("md5Checksum divergente do checkpoint verificado");
+      }
+      const SQL = await sqlJsPromise;
       const restoredDatabase = new SQL.Database(bytes);
       try {
-        const integrity = restoredDatabase.exec("PRAGMA quick_check");
-        const check = String(integrity[0]?.values?.[0]?.[0] || "");
-        if (check !== "ok") throw new Error("quick_check: " + check);
+        const tables = restoredDatabase.exec(
+          "SELECT count(*) FROM sqlite_master WHERE type='table'",
+        );
+        const tableCount = Number(tables[0]?.values?.[0]?.[0] || 0);
+        if (!Number.isFinite(tableCount) || tableCount < 10) {
+          throw new Error("schema SQLite inesperado: " + tableCount + " tabelas");
+        }
+        if (!expectedMd5) {
+          const integrity = restoredDatabase.exec("PRAGMA quick_check");
+          const check = String(integrity[0]?.values?.[0]?.[0] || "");
+          if (check !== "ok") throw new Error("quick_check: " + check);
+        }
       } catch (error) {
         restoredDatabase.close();
         throw error;
@@ -119,7 +148,7 @@ async function loadCanonicalWithRetry(): Promise<any> {
     } catch (error: any) {
       lastError = error;
       console.error(`[DB RESTORE] Tentativa ${attempt}/3 falhou: ${error?.message || String(error)}`);
-      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 3000));
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 500));
     }
   }
   throw lastError;
@@ -132,10 +161,10 @@ if (isProductionRuntime) {
   initialSqliteDatabase = await loadCanonicalWithRetry();
 }
 
-const SQL = await initSqlJs();
+const SQL = await sqlJsPromise;
 let sqlJsDb: any;
 try {
-  // Production Drive restore already returns a quick_check-validated database.
+  // Production Drive restore already returns a validated database (MD5/schema).
   // Keep one sql.js instance instead of importing the 50+ MiB Buffer twice.
   sqlJsDb = initialSqliteDatabase || (initialSqliteBytes ? new SQL.Database(initialSqliteBytes) : new SQL.Database());
   if (initialSqliteBytes) {
@@ -1130,8 +1159,12 @@ export async function setupDatabase() {
 
     // Recupera DDL que não foi aplicado pelo lote. Cada falha é fatal e explícita:
     // nunca continuar o boot fingindo que a estrutura remota está pronta.
+    const existingTables = new Set(
+      (await Promise.all(expectedTables.map(async (table) => (await tableExists(table)) ? table : null)))
+        .filter((table): table is string => Boolean(table)),
+    );
     for (const table of expectedTables) {
-      if (await tableExists(table)) continue;
+      if (existingTables.has(table)) continue;
       const ddl = TABLE_DEFINITIONS.find((statement) =>
         new RegExp("^\\s*CREATE TABLE IF NOT EXISTS\\s+" + table + "\\b", "i").test(statement)
       );
@@ -1226,8 +1259,14 @@ export async function setupDatabase() {
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
       .filter((table): table is string => Boolean(table)))];
 
+    const mirrorRemoteInfos = new Map(
+      await Promise.all(mirrorSchemaTables.map(async (table) => [
+        table,
+        await tursoClient.execute(`PRAGMA table_info("${table}")`),
+      ] as const)),
+    );
     for (const table of mirrorSchemaTables) {
-      const remoteInfo = await tursoClient.execute(`PRAGMA table_info("${table}")`);
+      const remoteInfo = mirrorRemoteInfos.get(table)!;
       const remoteIdInfo = (remoteInfo.rows as any[]).find((column) => String(column.name) === "id");
       if (table === "users" && remoteIdInfo) {
         console.log(`[DB] Turso users.id schema: type=${String(remoteIdInfo.type || "unknown")}, primaryKey=${Number(remoteIdInfo.pk || 0) > 0}`);
@@ -1348,12 +1387,13 @@ export async function setupDatabase() {
   // o appReady e mantinha /api em 503 "Servidor iniciando" por minutos.
   if (neonPool) {
     try {
-      await verifyNeonConnection();
       // Neon connectivity is informational only; it must never become the read/write authority.
       neonOperational = false;
-      // Neon roles can arrive with an empty/nonexistent search_path; guarantee the application schema exists before unqualified DDL.
-      await neonPool.query("CREATE SCHEMA IF NOT EXISTS public");
+      // One qualified DDL round trip on the cold-start path (the old
+      // verify SELECT + CREATE SCHEMA + CREATE TABLE sequence added two
+      // extra Neon round trips before appReady on every scale-from-zero).
       await neonPool.query(`
+        CREATE SCHEMA IF NOT EXISTS public;
         CREATE TABLE IF NOT EXISTS public.aura_sessions (
           sid TEXT PRIMARY KEY,
           sess TEXT NOT NULL,

@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "tsx server/index.ts",
     "build": "tsx script/build.ts",
-    "build:electron": "npm run build && electron-builder --config electron-builder.config.json --config.npmRebuild=false --config.asar=false",
+    "build:electron": "npm run build && electron-builder --config electron-builder.config.json --config.npmRebuild=false --config.asar=false --publish never",
     "vercel-build": "npm run build",
     "start": "node dist/index.js",
     "check": "tsc",

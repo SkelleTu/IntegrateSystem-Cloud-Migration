@@ -95,6 +95,32 @@ Preservação com min=0/request-based:
 Comando para o pai aplicar (não é workflow, é config do serviço):
 ```bash
 gcloud run services update integratesystem-cloud-migration \
-  --region southamerica-east1 --cpu-throttling \
-  --min-instances=0 --max-instances=1 --cpu=1 --memory=2Gi --concurrency=80
+  --region southamerica-east1 --cpu-throttling --cpu-boost \
+  --min-instances=0 --max-instances=1 --cpu=1 --memory=2Gi --concurrency=80 \
+  --startup-probe=httpGet.path=/ready,httpGet.port=8080,initialDelaySeconds=0,periodSeconds=2,timeoutSeconds=3,failureThreshold=90
 ```
+
+
+## Boot request-based/min=0: probe HTTP em /ready + startup CPU boost
+
+Causa do "starting" ciclando: com `--cpu-throttling` (request-based), a CPU
+só é alocada enquanto há request em andamento, no startup e no shutdown. A
+probe padrão é TCP: ela passa assim que o bootstrap abre a porta, o startup
+termina para o Cloud Run e o restore do checkpoint (download + validação +
+setup) continua em background com CPU limitada quase a zero entre requests —
+a instância fica em `starting`, escala a zero e repete.
+
+Correção de configuração (comando acima, sem workflow): probe HTTP em
+`/ready` (503 até `appReady`, 200 depois) com janela de 180s
+(2s × 90) + `--cpu-boost`. Assim o startup só conclui quando a API está
+pronta de verdade e o boost (1 vCPU → 2 vCPU durante o startup e por 10s
+depois) cobre restore/setup inteiros. Não usar `/health` na probe: ele é
+liveness e responde 200 já no bootstrap.
+
+Custo: continua request-based, min=0, max=1, 1 vCPU/2 GiB, concorrência 80.
+O boost cobra a CPU dobrada só nos segundos de cada cold start (ex.: 20s de
+boot ≈ 20 vCPU-s extras ≈ fração de centavo por start; mesmo dezenas de
+starts/dia ficam em poucos reais/mês, dentro da projeção bruta de
+R$ 8–25/mês e do teto de R$ 50/mês para 12h/dia). Fora do uso, escala a
+zero e custa zero. Aplicar uma vez no serviço; revisões seguintes herdam a
+configuração (o workflow de deploy não sobrescreve probe/boost/escala).
