@@ -9,12 +9,8 @@
     "electron/main.cjs",
     "electron/preload.cjs",
     "electron/package.json",
-    "dist/**/*",
-    "node_modules/electron/dist/**/*",
-    "node_modules/electron/path.txt",
-    "node_modules/electron/index.js",
-    "ico.ico",
-    "electron/icon.png"
+    "electron/icon.png",
+    "ico.ico"
   ],
   "extraMetadata": {
     "main": "electron/main.cjs"
@@ -25,12 +21,6 @@
     "target": [
       {
         "target": "nsis",
-        "arch": [
-          "x64"
-        ]
-      },
-      {
-        "target": "portable",
         "arch": [
           "x64"
         ]
