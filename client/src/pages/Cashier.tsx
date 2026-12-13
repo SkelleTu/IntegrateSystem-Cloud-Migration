@@ -611,6 +611,15 @@ export default function Cashier() {
   const [reviewDialogOpen, setReviewDialogOpen] = useState(false);
   const [selectedReviewRegister, setSelectedReviewRegister] = useState<any>(null);
   const [reviewClosingAmount, setReviewClosingAmount] = useState("");
+  // Hooks do menu Opções (turno fechado) ANTES de qualquer return condicional:
+  // declarar depois dos returns de loading/erro mudava a contagem de hooks
+  // entre renders e derrubava a tela do Caixa (React error #310).
+  const [closedOption, setClosedOption] = useState<CashierOptionAction | null>(null);
+  const { data: suspended = [] } = useQuery({
+    queryKey: ["/api/cash-register/suspended-sales"],
+    queryFn: cashierApi.listSuspended,
+    enabled: true, // também com turno fechado: menu Opções verificável sem abrir turno
+  });
 
   const reviewMutation = useMutation({
     mutationFn: async ({ id, closingAmount }: { id: number; closingAmount: number }) => {
@@ -785,12 +794,6 @@ export default function Cashier() {
     );
   }
 
-  const [closedOption, setClosedOption] = useState<CashierOptionAction | null>(null);
-  const { data: suspended = [] } = useQuery({
-    queryKey: ["/api/cash-register/suspended-sales"],
-    queryFn: cashierApi.listSuspended,
-    enabled: true, // também com turno fechado: menu Opções verificável sem abrir turno
-  });
   if (!register) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
