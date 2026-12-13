@@ -785,7 +785,7 @@ export default function Cashier() {
     );
   }
 
-  const [option, setOption] = useState<CashierOptionAction | null>(null);
+  const [closedOption, setClosedOption] = useState<CashierOptionAction | null>(null);
   const { data: suspended = [] } = useQuery({
     queryKey: ["/api/cash-register/suspended-sales"],
     queryFn: cashierApi.listSuspended,
@@ -853,7 +853,7 @@ export default function Cashier() {
                   configurações/retomar sem abrir turno nem movimentar nada. */}
               <CashierOptionsMenu registerOpen={false} cartEmpty={cart.length === 0}
                 suspendedCount={suspended.length} canManageDrawer={true}
-                onAction={(a) => setOption(a)} />
+                onAction={(a) => setClosedOption(a)} />
             </div>
           </CardHeader>
           <CardContent className="p-8 space-y-8">
@@ -883,7 +883,7 @@ export default function Cashier() {
           </Card>
         </div>
 
-        <CashierSettingsDialog open={option === "settings"} onOpenChange={(o) => !o && setOption(null)}
+        <CashierSettingsDialog open={closedOption === "settings"} onOpenChange={(o) => !o && setClosedOption(null)}
           settings={platform.state.settings.cashier}
           onSave={async (s: any) => { platform.update("settings", (d: any) => { d.settings.cashier = s; return d; }); }} />
         <Dialog open={reviewDialogOpen} onOpenChange={setReviewDialogOpen}>
@@ -1001,6 +1001,12 @@ function CashierContent({
   // do escopo do componente pai. Isso evita ReferenceError ao adicionar o
   // primeiro pagamento e mantém a composição exibida no próprio Caixa.
   const totalPaid = (payments || []).reduce((sum: number, p: any) => sum + Number(p?.amount || 0), 0);
+  const [option, setOption] = useState<CashierOptionAction | null>(null);
+  const { data: suspended = [] } = useQuery({
+    queryKey: ["/api/cash-register/suspended-sales"],
+    queryFn: cashierApi.listSuspended,
+    enabled: !!register,
+  });
 
   // Scanner detection: scanners type characters very fast (< 50ms between each char)
   const lastKeystrokeTimeRef = useRef<number>(0);
