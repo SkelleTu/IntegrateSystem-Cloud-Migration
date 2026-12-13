@@ -186,6 +186,46 @@ const DDL: string[] = [
         WHERE daily IS NOT NULL OR weekly IS NOT NULL OR monthly IS NOT NULL;
      END IF;
    END $$`,
+  // Sincronização espelho interno (Muse) -> Aura pública (13/12/2026):
+  // token de serviço por usuário (só hash), estado por campo versionado,
+  // conflitos visíveis e modo espelho (default desligado).
+  `CREATE TABLE IF NOT EXISTS terminal_sync_tokens (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     token_hash text NOT NULL UNIQUE,
+     label text NOT NULL DEFAULT '',
+     scope text NOT NULL DEFAULT 'terminal-sync',
+     created_at timestamptz NOT NULL DEFAULT now(),
+     last_used_at timestamptz,
+     revoked_at timestamptz
+   )`,
+  `CREATE TABLE IF NOT EXISTS terminal_sync_fields (
+     user_id int NOT NULL,
+     field text NOT NULL,
+     value jsonb NOT NULL DEFAULT 'null'::jsonb,
+     updated_at timestamptz NOT NULL,
+     origin text NOT NULL,
+     version int NOT NULL DEFAULT 1,
+     received_at timestamptz NOT NULL DEFAULT now(),
+     PRIMARY KEY (user_id, field)
+   )`,
+  `CREATE TABLE IF NOT EXISTS terminal_sync_conflicts (
+     id serial PRIMARY KEY,
+     user_id int NOT NULL,
+     field text NOT NULL,
+     kept_updated_at timestamptz NOT NULL,
+     kept_origin text NOT NULL,
+     rejected_updated_at timestamptz NOT NULL,
+     rejected_origin text NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_sync_conflicts_user
+     ON terminal_sync_conflicts (user_id, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS terminal_sync_mode (
+     user_id int PRIMARY KEY,
+     mirror_mode boolean NOT NULL DEFAULT false,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
 ];
 
 let ensurePromise: Promise<void> | null = null;
