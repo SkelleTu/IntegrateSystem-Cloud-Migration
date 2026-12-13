@@ -34,6 +34,7 @@ import LandingPage from "@/pages/LandingPage";
 
 import NotFound from "@/pages/not-found";
 import { BackgroundIcons } from "@/components/BackgroundIcons";
+import { InstallAppBanner } from "@/components/InstallApp";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/app-sidebar";
 import { Menu } from "lucide-react";
@@ -317,6 +318,7 @@ function AppContent() {
       <Toaster />
       <MasterAuthorizationDialog />
       {user && <StatusBar />}
+      {user && !isLandingPage && !isAuthPage && <InstallAppBanner />}
       <div className="fixed bottom-6 right-6 z-[9999] pointer-events-none opacity-20 hover:opacity-40 transition-opacity duration-500 hidden sm:block">
         <img src={auraLogo} alt="Aura Logo Overlay" className="w-12 h-auto grayscale brightness-200" />
       </div>

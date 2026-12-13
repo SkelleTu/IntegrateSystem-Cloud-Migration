@@ -10,6 +10,7 @@ const auraLogo = "/aura-system-logo.webp?v=1";
 import luxuryBg from "@assets/stock_images/professional_busines_cc21c314.jpg";
 
 import { LandingFooter } from "@/components/layout/LandingFooter";
+import { InstallAppButtons } from "@/components/InstallApp";
 
 
 export default function LandingPage() {
@@ -175,6 +176,7 @@ export default function LandingPage() {
               JÁ SOU ASSINANTE
             </Button>
           </div>
+          <div className="pt-2"><InstallAppButtons /></div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-24">
             {[
               { icon: ShieldCheck, title: "CYBER SECURITY", desc: "Controles de acesso e proteção de dados para apoiar a segurança da operação." },

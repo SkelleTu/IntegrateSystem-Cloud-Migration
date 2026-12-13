@@ -161,7 +161,7 @@ function createWindow() {
     });
   });
 
-  mainWindow.loadURL('http://localhost:5010').catch((error) => {
+  mainWindow.loadURL(process.env.AURA_APP_URL || 'https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app').catch((error) => {
     sendRuntimeEvent('electron-load-error', 'Falha ao carregar Aura System', {
       phase: 'electron',
       error: {
@@ -173,7 +173,7 @@ function createWindow() {
 
     dialog.showErrorBox(
       'Aura System',
-      'Não foi possível conectar ao servidor local na porta 5010.\n\n' +
+      'Não foi possível conectar à Aura System. Verifique sua internet.\n\n' +
         error.message
     );
   });
