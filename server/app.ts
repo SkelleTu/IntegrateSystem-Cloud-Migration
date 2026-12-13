@@ -198,7 +198,7 @@ export function log(message: string, source = "express") {
   });
 
   console.log(`${formattedTime} [${source}] ${message}`);
-  runtimeEvent("server-log", message, { source });
+  // Sem runtimeEvent aqui: log de rotina não grava em arquivo/banco.
 }
 
 app.use((req, res, next) => {
@@ -213,7 +213,8 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
 
-    runtimeEvent("http-request", `${req.method} ${requestPath}`, {
+    // Só erro/lentidão viram evento persistido; request normal é só log.
+    if (res.statusCode >= 400 || duration > 2000) runtimeEvent("http-request", `${req.method} ${requestPath}`, {
       phase: "http",
       method: req.method,
       path: requestPath,
@@ -355,19 +356,24 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       }
 
       const body = req.body && typeof req.body === "object" ? req.body : {};
-      const event = typeof body.event === "string" ? body.event.slice(0, 200) : "renderer-event";
-      const message = typeof body.message === "string" ? body.message.slice(0, 2000) : "Evento recebido do renderer";
-      const data = body.data && typeof body.data === "object" ? body.data : {};
-      runtimeEvent(event, message, {
-        phase: "renderer",
-        source: sessionAuthorized ? "renderer" : "mcp",
-        userId: sessionAuthorized ? Number((req as any).user?.id) || null : null,
-        traceId: res.locals.traceId || null,
-        requestId: res.locals.requestId || null,
-        operatorMode: res.locals.operatorMode || null,
-        ...data,
-      });
-      res.json({ ok: true });
+      // Lote do cliente (telemetria em batch) ou evento único (MCP/legado).
+      const items = Array.isArray(body.events) ? body.events.slice(0, 100) : [body];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const event = typeof item.event === "string" ? item.event.slice(0, 200) : "renderer-event";
+        const message = typeof item.message === "string" ? item.message.slice(0, 2000) : "Evento recebido do renderer";
+        const data = item.data && typeof item.data === "object" ? item.data : {};
+        runtimeEvent(event, message, {
+          phase: "renderer",
+          source: sessionAuthorized ? "renderer" : "mcp",
+          userId: sessionAuthorized ? Number((req as any).user?.id) || null : null,
+          traceId: res.locals.traceId || null,
+          requestId: res.locals.requestId || null,
+          operatorMode: res.locals.operatorMode || null,
+          ...data,
+        });
+      }
+      res.json({ ok: true, accepted: items.length });
     });
 
     // Runtime diagnostics are visible to authenticated system administrators only.

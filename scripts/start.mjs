@@ -27,9 +27,12 @@ const envFile = candidates.find((candidate) => {
   }
 });
 
+// Heap limitado a 1,5 GiB: container de 2 GiB precisa de folga para o
+// sql.js (WASM) e buffers; sem teto o V8 cresce até o OOM do Cloud Run.
+const heapArg = `--max-old-space-size=${process.env.AURA_NODE_HEAP_MB || "1536"}`;
 const args = envFile
-  ? [`--env-file=${envFile}`, "dist/index.js"]
-  : ["dist/index.js"];
+  ? [heapArg, `--env-file=${envFile}`, "dist/index.js"]
+  : [heapArg, "dist/index.js"];
 
 console.log(
   `[BOOT] start.mjs: envFile=${envFile ?? "(nenhum, só process.env)"} ` +

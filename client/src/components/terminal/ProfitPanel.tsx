@@ -156,7 +156,7 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
   useEffect(() => { void carregar(); }, [carregar]);
   // Atualização leve a cada 30s (lucro aberto muda com o mercado).
   useEffect(() => {
-    const id = window.setInterval(() => { void carregar(); }, 30000);
+    const id = window.setInterval(() => { if (!document.hidden) void carregar(); }, 60000);
     return () => window.clearInterval(id);
   }, [carregar]);
 
