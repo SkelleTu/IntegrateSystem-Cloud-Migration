@@ -22,7 +22,11 @@ export default function Login() {
     setError("");
     try {
       await login.mutateAsync({ username, password });
-      setLocation("/app");
+      // Honra o redirect que o App.tsx anexa ao mandar p/ login e, sem ele,
+      // cai em /app — onde o PlatformStateProvider restaura a última tela.
+      const redirect = new URLSearchParams(window.location.search).get("redirect") || "";
+      const safe = /^\/[A-Za-z0-9/_-]*$/.test(redirect) && !redirect.startsWith("/login") ? redirect : "/app";
+      setLocation(safe);
     } catch (err: any) {
       // Só 401 é credencial inválida; boot/indisponibilidade tem texto próprio.
       if (err?.status === 401) {

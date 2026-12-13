@@ -785,6 +785,12 @@ export default function Cashier() {
     );
   }
 
+  const [option, setOption] = useState<CashierOptionAction | null>(null);
+  const { data: suspended = [] } = useQuery({
+    queryKey: ["/api/cash-register/suspended-sales"],
+    queryFn: cashierApi.listSuspended,
+    enabled: true, // também com turno fechado: menu Opções verificável sem abrir turno
+  });
   if (!register) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
@@ -841,6 +847,14 @@ export default function Cashier() {
           <CardHeader className="flex flex-row items-center gap-6 p-8 bg-white/5">
             <Button variant="ghost" size="icon" className="text-white hover:text-primary hover:bg-white/5 w-12 h-12 rounded-full" onClick={() => setLocation("/")}><ArrowLeft className="w-7 h-7" /></Button>
             <div className="flex flex-col"><CardTitle className="text-white uppercase italic tracking-tighter text-3xl font-black leading-none">Abertura de Caixa</CardTitle></div>
+            <div className="ml-auto">
+              {/* Opções do Caixa acessível também com turno fechado (itens de
+                  gaveta/turno desabilitados no menu): dá pra verificar e usar
+                  configurações/retomar sem abrir turno nem movimentar nada. */}
+              <CashierOptionsMenu registerOpen={false} cartEmpty={cart.length === 0}
+                suspendedCount={suspended.length} canManageDrawer={true}
+                onAction={(a) => setOption(a)} />
+            </div>
           </CardHeader>
           <CardContent className="p-8 space-y-8">
             <div className="space-y-3">
@@ -869,6 +883,9 @@ export default function Cashier() {
           </Card>
         </div>
 
+        <CashierSettingsDialog open={option === "settings"} onOpenChange={(o) => !o && setOption(null)}
+          settings={platform.state.settings.cashier}
+          onSave={async (s: any) => { platform.update("settings", (d: any) => { d.settings.cashier = s; return d; }); }} />
         <Dialog open={reviewDialogOpen} onOpenChange={setReviewDialogOpen}>
           <DialogContent className="bg-zinc-950 border-amber-400/30 text-white max-w-sm rounded-2xl">
             <DialogHeader>
@@ -1050,12 +1067,6 @@ function CashierContent({
     const next = typeof updater === "function" ? updater(viewMode) : updater;
     platform.update("settings", (d: any) => { d.settings.cashier = { ...d.settings.cashier, viewMode: next }; return d; });
   };
-  const [option, setOption] = useState<CashierOptionAction | null>(null);
-  const { data: suspended = [] } = useQuery({
-    queryKey: ["/api/cash-register/suspended-sales"],
-    queryFn: cashierApi.listSuspended,
-    enabled: !!register,
-  });
 
   useEffect(() => {
     if (fiscalSettingsData) {

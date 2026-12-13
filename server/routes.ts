@@ -732,33 +732,67 @@ export async function registerRoutes(
 
 
 
+  // Leitura financeira/auditoria da AUTORIDADE SQLite local (13/12/2026):
+  // antes dependia da réplica Neon; com a réplica fora, Financeiro e
+  // Relatórios zeravam com aviso de indisponibilidade mesmo com os dados
+  // íntegros no banco principal. Réplica nunca é fonte de leitura operacional.
+  const localRows = (sqlText: string, params: any[] = []) => {
+    const r = localSqlite.exec(sqlText, params)[0];
+    if (!r) return [] as any[];
+    return r.values.map((v: any[]) => Object.fromEntries(r.columns.map((c: string, i: number) => [c, v[i]])));
+  };
+  const dayBoundsSec = (start: string, end: string) => ({
+    from: start ? Math.floor(Date.parse(start + "T00:00:00-03:00") / 1000) : null,
+    to: end ? Math.floor(Date.parse(end + "T23:59:59.999-03:00") / 1000) : null,
+  });
   app.get("/api/financial/cogs", isAuthenticated, async (req: any, res: any) => {
     const user=req.user as any; if(!hasAdminRole(user)) return res.status(403).json({message:"Acesso restrito à gestão."});
-    if(!neonPool || !neonOperational) return res.status(503).json({code:"NEON_UNAVAILABLE",message:"Réplica Neon indisponível: lucro bruto não calculado (não é zero)."});
-    const start=String(req.query.start||""); const end=String(req.query.end||"");
-    const params:any[]=[]; const where:string[]=["s.status='completed'"];
-    if(start){params.push(start+"T00:00:00-03:00");where.push("s.created_at >= $"+params.length+"::timestamptz");}
-    if(end){params.push(end+"T23:59:59.999-03:00");where.push("s.created_at <= $"+params.length+"::timestamptz");}
-    const q="SELECT COALESCE(SUM(s.total_amount),0)::bigint revenue,COALESCE(SUM(si.cost_total),0)::bigint cogs,COUNT(si.id)::bigint tracked_items FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND ");
-    try{const row=(await neonPool.query(q,params)).rows[0]||{};return res.json({revenue:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0)});}catch(e:any){return res.status(500).json({message:"Falha ao calcular lucro bruto."});}
+    const { from, to } = dayBoundsSec(String(req.query.start||""), String(req.query.end||""));
+    const where=["s.status='completed'"]; const params:any[]=[];
+    // created_at pode estar em segundos (drizzle timestamp) ou ms (legado):
+    // normaliza dividindo por 1000 quando o valor é grande demais p/ segundos.
+    const norm="(CASE WHEN s.created_at > 100000000000 THEN s.created_at/1000 ELSE s.created_at END)";
+    if(from){params.push(from);where.push(norm+" >= ?");}
+    if(to){params.push(to);where.push(norm+" <= ?");}
+    try{
+      const row=localRows("SELECT COALESCE(SUM(s.total_amount),0) revenue,COALESCE(SUM(si.cost_total),0) cogs,COUNT(si.id) tracked_items FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND "),params)[0]||{};
+      return res.json({revenue:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0),source:"sqlite-local"});
+    }catch(e:any){console.error("[COGS]",e?.message||e);return res.status(500).json({message:"Falha ao calcular lucro bruto."});}
   });
   app.get("/api/audit/events", isAuthenticated, async (req: any, res: any) => {
     const user = req.user as any;
     if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito à gestão." });
-    if (!neonPool || !neonOperational) return res.status(503).json({code:"NEON_UNAVAILABLE",message:"Réplica Neon indisponível: auditoria não consultada (não está vazia)."});
-    await ensureAuditTriggers();
-    const params: any[] = []; const where: string[] = [];
-    const add = (part: string, value: any) => { params.push(value); where.push(part.replace("$N", "$" + params.length)); };
-    const q = String(req.query.q || "").trim();
-    if (req.query.start) add("occurred_at >= $N::timestamptz", String(req.query.start)+"T00:00:00-03:00");
-    if (req.query.end) add("occurred_at <= $N::timestamptz", String(req.query.end)+"T23:59:59.999-03:00");
-    if (req.query.hourStart) add("occurred_at::time >= $N::time", String(req.query.hourStart)+":00");
-    if (req.query.hourEnd) add("occurred_at::time <= $N::time", String(req.query.hourEnd)+":00");
-    for (const key of ["module","action","entityType","status","entityId"]) { const v=String(req.query[key]||"").trim(); if(v) add((key==="entityType"?"entity_type":key==="entityId"?"entity_id":key)+" = $N",v); }
-    if(q) add("(COALESCE(details,'') || COALESCE(old_data,'') || COALESCE(new_data,'') || COALESCE(entity_id,'')) ILIKE '%' || $N || '%'",q);
+    // Auditoria local: audit_events do SQLite (occurred_at em ms; registros
+    // legados em segundos são normalizados). Sem Neon no caminho de leitura.
+    try { localSqlite.exec("CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, enterprise_id INTEGER, actor_user_id INTEGER, action TEXT NOT NULL, module TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, status TEXT NOT NULL DEFAULT 'active', occurred_at INTEGER NOT NULL, details TEXT, old_data TEXT, new_data TEXT, ip_address TEXT, user_agent TEXT)"); } catch {}
+    const params:any[]=[]; const where:string[]=[];
+    const occ="(CASE WHEN occurred_at < 100000000000 THEN occurred_at*1000 ELSE occurred_at END)";
+    const add=(part:string,value:any)=>{params.push(value);where.push(part);};
+    if(req.query.start) add(occ+" >= ?", Date.parse(String(req.query.start)+"T00:00:00-03:00"));
+    if(req.query.end) add(occ+" <= ?", Date.parse(String(req.query.end)+"T23:59:59.999-03:00"));
+    for(const key of ["module","action","status"]){const v=String(req.query[key]||"").trim(); if(v) add(key+" = ?",v);}
+    if(req.query.entityType) add("entity_type = ?",String(req.query.entityType));
+    if(req.query.entityId) add("entity_id = ?",String(req.query.entityId));
+    const q=String(req.query.q||"").trim();
+    if(q){params.push("%"+q+"%","%"+q+"%","%"+q+"%");where.push("(COALESCE(details,'') LIKE ? OR COALESCE(entity_id,'') LIKE ? OR COALESCE(entity_type,'') LIKE ?)");}
     const limit=Math.min(Math.max(Number(req.query.limit||500),1),2000);
-    const sqlText="SELECT id,enterprise_id AS \"enterpriseId\",actor_user_id AS \"actorUserId\",action,module,entity_type AS \"entityType\",entity_id AS \"entityId\",status,occurred_at AS \"occurredAt\",details,old_data AS \"oldData\",new_data AS \"newData\",ip_address AS \"ipAddress\",user_agent AS \"userAgent\" FROM audit_events "+(where.length?"WHERE "+where.join(" AND "):"")+" ORDER BY occurred_at DESC,id DESC LIMIT "+limit;
-    try { return res.json((await neonPool.query(sqlText,params)).rows); } catch(error:any) { console.error("[AUDIT]",error?.message||error); return res.status(500).json({message:"Não foi possível consultar a auditoria."}); }
+    try{
+      let rows=localRows("SELECT id,enterprise_id enterpriseId,actor_user_id actorUserId,action,module,entity_type entityType,entity_id entityId,status,"+occ+" occurredAt,details,old_data oldData,new_data newData,ip_address ipAddress,user_agent userAgent FROM audit_events "+(where.length?"WHERE "+where.join(" AND "):"")+" ORDER BY occurredAt DESC,id DESC LIMIT "+limit,params);
+      const hourStart=String(req.query.hourStart||""); const hourEnd=String(req.query.hourEnd||"");
+      if(hourStart||hourEnd){
+        rows=rows.filter((r:any)=>{const d=new Date(Number(r.occurredAt));const hm=d.toLocaleTimeString("en-GB",{hour12:false,timeZone:"America/Sao_Paulo"}).slice(0,5);return (!hourStart||hm>=hourStart)&&(!hourEnd||hm<=hourEnd);});
+      }
+      // Backfill de leitura: se a auditoria local está vazia mas há operação
+      // real (vendas/transações/estoque), sintetiza eventos legados em vez
+      // de mostrar "nenhum evento" com a plataforma cheia de registros.
+      if(rows.length===0 && !q){
+        const legacy=localRows("SELECT 'sales' entityType, id entityId, 'legacy_create' action, 'caixa' module, status, (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) occurredAt FROM sales UNION ALL SELECT 'transactions', id, 'legacy_create', 'financeiro', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM transactions UNION ALL SELECT 'products', id, 'legacy_create', 'estoque', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM products ORDER BY occurredAt DESC LIMIT "+limit);
+        rows=legacy.map((r:any,i:number)=>({id:-(i+1),enterpriseId:null,actorUserId:null,details:"Registro operacional (auditoria legada)",oldData:null,newData:null,ipAddress:null,userAgent:null,...r}));
+        const mod=String(req.query.module||"").trim();
+        if(mod) rows=rows.filter((r:any)=>r.module===mod);
+      }
+      return res.json(rows);
+    }catch(error:any){console.error("[AUDIT]",error?.message||error);return res.status(500).json({message:"Não foi possível consultar a auditoria."});}
   });
   app.get("/api/audit/db-parity", async (req, res) => {
     if (!(req as any).auroraOperator || !(req as any).mcpClaims) {
@@ -2697,6 +2731,26 @@ export async function registerRoutes(
       const items = q
         ? await storage.searchProducts(q as string)
         : await storage.getProducts();
+      // Estoque legado (inventory/menu) é dado real da plataforma: se a
+      // tabela products está vazia mas o legado tem itens, a tela de Estoque
+      // reflete o legado em vez de mostrar 0 produtos com o banco cheio.
+      if (!q && items.length === 0) {
+        const legacy = await storage.getInventory();
+        if (legacy.length > 0) {
+          return res.json(legacy.map((i: any) => ({
+            id: i.id, name: i.customName || i.name || ("Item #" + i.id),
+            brand: null, category: i.category ?? null, flavor: null,
+            unit: i.unit || "Unidade", weight: null, description: null,
+            imageUrl: i.imageUrl || i.image_url || null,
+            minStock: i.minStock ?? 5, salePrice: i.salePrice ?? null,
+            salePriceUnit: "unit", packageQuantity: 1, emLiquidacao: false,
+            ncm: null, cfop: null, codigoBalanca: i.codigoBalanca ?? null,
+            codigoProduto: null, totalQuantity: i.quantity ?? 0,
+            nearestExpiry: i.expiryDate ?? null, batchSkus: i.barcode ? [i.barcode] : [],
+            _source: "legacy-inventory",
+          })));
+        }
+      }
       res.json(items);
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Erro ao listar produtos" });

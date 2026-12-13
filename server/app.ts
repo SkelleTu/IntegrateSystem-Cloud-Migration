@@ -94,6 +94,11 @@ app.get("/api/health", (_req: Request, res: Response) => {
 app.get("/ready", (_req: Request, res: Response) => {
   res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
 });
+// Alias /api/ready: monitores que prefixam /api recebiam o SPA (404 HTML)
+// porque só /ready existia e o fallback estático respondia o resto.
+app.get("/api/ready", (_req: Request, res: Response) => {
+  res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
+});
 
 // Boot rápido (correção 12/12/2026): a porta abre antes da restauração do
 // banco; até o initApp terminar, a API responde 503 JSON (o cliente tenta de

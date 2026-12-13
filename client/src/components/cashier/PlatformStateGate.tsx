@@ -27,6 +27,12 @@ export function useRestoreScreen(state: PlatformState, ready: boolean,
 
   useEffect(() => {
     if (!ready || !restoredRef.current) return;
+    // Corrida da restauração: ao cair em /app pós-login, este efeito rodava
+    // no mesmo ciclo e gravava /app por cima da rota salva antes da
+    // navegação concluir — a tela nunca restaurava. Só grava rota nova
+    // depois que a restauração assentou (location === rota salva ou o
+    // usuário navegou de verdade para fora da home).
+    if ((location === "/app" || location === "/") && isRestorableRoute(state.screen.route) && state.screen.route !== location) return;
     if (isRestorableRoute(location) && state.screen.route !== location) {
       update("screen", (draft) => { draft.screen.route = location; return draft; });
     }

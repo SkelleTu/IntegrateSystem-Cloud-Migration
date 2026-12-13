@@ -26,7 +26,14 @@ import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvi
 
 
 function AuditTimeline({ dateRange }: { dateRange: { start: string; end: string } }) {
-  const [module,setModule]=useState(""); const [status,setStatus]=useState(""); const [action,setAction]=useState(""); const [q,setQ]=useState(""); const [hourStart,setHourStart]=useState(""); const [hourEnd,setHourEnd]=useState("");
+  // Filtros persistidos no platform_state (sobrevivem a logout/login);
+  // antes eram useState local e resetavam a cada sessão.
+  const platform = usePlatformStateContext();
+  const saved = platform.state.filters["/relatorios-auditoria"] ?? {};
+  const str = (v: unknown) => typeof v === "string" ? v : "";
+  const [module,setModuleState]=useState(str(saved.module)); const [status,setStatusState]=useState(str(saved.status)); const [action,setActionState]=useState(str(saved.action)); const [q,setQState]=useState(str(saved.q)); const [hourStart,setHourStartState]=useState(str(saved.hourStart)); const [hourEnd,setHourEndState]=useState(str(saved.hourEnd));
+  const bind = (key: string, setter: (v: string) => void) => (v: string) => { setter(v); platform.updateFilters("/relatorios-auditoria", { [key]: v }); };
+  const setModule=bind("module",setModuleState); const setStatus=bind("status",setStatusState); const setAction=bind("action",setActionState); const setQ=bind("q",setQState); const setHourStart=bind("hourStart",setHourStartState); const setHourEnd=bind("hourEnd",setHourEndState);
   const p=new URLSearchParams({start:dateRange.start,end:dateRange.end,limit:"500"}); if(module)p.set("module",module); if(status)p.set("status",status); if(action)p.set("action",action); if(q)p.set("q",q); if(hourStart)p.set("hourStart",hourStart); if(hourEnd)p.set("hourEnd",hourEnd);
   const {data=[],isLoading,error:auditError}=useQuery<any[]>({queryKey:["/api/audit/events",p.toString()],queryFn:async()=>{const r=await fetch("/api/audit/events?"+p.toString());if(!r.ok){const b=await r.json().catch(()=>({}));throw new Error(b.message||("Falha na auditoria ("+r.status+")"));}return r.json();},refetchInterval:15000});
   return <div className="space-y-5">
