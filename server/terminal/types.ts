@@ -147,12 +147,14 @@ export interface OperationRecord {
 export interface StrategySettings {
   userId: number;
   /**
-   * Capital de referência explícito. `null` significa "não configurado" —
-   * nunca assumir saldo da corretora silenciosamente (decisão do Victor:
-   * capital é informado pelo usuário; sem ele, o motor não dimensiona).
+   * Capital manual explícito (só vale com autoConfig=false). No modo
+   * automático (padrão, regra do Victor 13/12/2026) o capital efetivo é a
+   * banca atual da conta selecionada, capturada sozinha a cada leitura/
+   * execução; banca zerada/ausente = aguardando banca, sem inventar valor.
    */
   capital: number | null;
   riskPct: number;
+  autoConfig: boolean;
   enabled: boolean;
   updatedAt: string | null;
 }
@@ -161,6 +163,8 @@ export interface ProfitGoals {
   daily: number | null;
   weekly: number | null;
   monthly: number | null;
+  /** true = metas recomendadas derivadas da banca atual (padrão). */
+  autoGoals?: boolean;
 }
 
 /** Payload guardado (criptografado) para a Deriv. Nunca sai do servidor. */

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Info, Loader2, RefreshCw, Save, Target } from "lucide-react";
 import {
   buscarLucro, fmtHora, fmtNumero, fmtPct, rotuloErro, salvarMetas,
-  type Broker, type Goals, type PieSlice, type ProfitBar, type ProfitResponse,
+  type Broker, type PieSlice, type ProfitBar, type ProfitResponse,
 } from "./api";
 
 const PERIODOS = [
@@ -132,6 +132,7 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
   const [ate, setAte] = useState("");
   const [dados, setDados] = useState<ProfitResponse | null>(null);
   const [metasTexto, setMetasTexto] = useState({ daily: "", weekly: "", monthly: "" });
+  const [metasAutomaticas, setMetasAutomaticas] = useState(true);
   const [carregando, setCarregando] = useState(false);
   const [salvandoMetas, setSalvandoMetas] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
@@ -147,6 +148,7 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
         to: periodo === "custom" && ate ? new Date(ate).toISOString() : undefined,
       });
       setDados(r); setErro(null);
+      setMetasAutomaticas(r.goals?.autoGoals !== false);
       setMetasTexto({ daily: String(r.goals?.daily ?? ""), weekly: String(r.goals?.weekly ?? ""), monthly: String(r.goals?.monthly ?? "") });
     } catch (e) { setErro(rotuloErro(e)); } finally { setCarregando(false); }
   }, [periodo, corretora, conta, ativo, estrategia, resultado, de, ate]);
@@ -159,21 +161,26 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
   }, [carregar]);
 
   const salvar = async () => {
-    const metas: Goals = {
-      daily: Number(metasTexto.daily.replace(",", ".")) || 0,
-      weekly: Number(metasTexto.weekly.replace(",", ".")) || 0,
-      monthly: Number(metasTexto.monthly.replace(",", ".")) || 0,
-    };
     setSalvandoMetas(true); setErro(null);
     try {
-      await salvarMetas(metas);
-      setAviso("Metas salvas.");
+      if (metasAutomaticas) {
+        await salvarMetas({ daily: null, weekly: null, monthly: null, autoGoals: true });
+        setAviso("Metas automáticas pela banca ativadas (2% / 5% / 15% da banca atual).");
+      } else {
+        await salvarMetas({
+          daily: Number(metasTexto.daily.replace(",", ".")) || 0,
+          weekly: Number(metasTexto.weekly.replace(",", ".")) || 0,
+          monthly: Number(metasTexto.monthly.replace(",", ".")) || 0,
+          autoGoals: false,
+        });
+        setAviso("Metas manuais salvas — são elas que valem agora.");
+      }
       await carregar();
     } catch (e) { setErro(rotuloErro(e)); } finally { setSalvandoMetas(false); }
   };
 
   const realizado = dados?.summary.realized ?? null;
-  const metas: { chave: keyof Goals; rotulo: string }[] = [
+  const metas: { chave: "daily" | "weekly" | "monthly"; rotulo: string }[] = [
     { chave: "daily", rotulo: "Meta diária" }, { chave: "weekly", rotulo: "Meta semanal" }, { chave: "monthly", rotulo: "Meta mensal" },
   ];
 
@@ -282,6 +289,20 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
             <h3 className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-300">
               <Target className="h-4 w-4 text-cyan-300" /> Metas (comparadas ao realizado do período filtrado)
             </h3>
+            <label className="mb-3 flex cursor-pointer items-center justify-between gap-3 rounded-md border border-cyan-400/25 bg-cyan-400/5 px-3 py-2.5">
+              <span className="text-xs">
+                <strong className="text-white">Metas automáticas pela banca</strong><br />
+                <span className="text-zinc-400">
+                  {dados.goals?.bankrollStatus === "aguardando-banca"
+                    ? "Aguardando banca: conecte uma corretora com saldo e as metas se calculam sozinhas (2% / 5% / 15%)."
+                    : dados.goals?.source === "manual"
+                      ? "Valendo agora: metas manuais explícitas. Ligue para derivar da banca atual."
+                      : `Valendo agora: automáticas pela banca${dados.goals?.bankroll ? ` (${fmtNumero(dados.goals.bankroll.balance)} ${dados.goals.bankroll.currency})` : ""} — diária 2%, semanal 5%, mensal 15%.`}
+                </span>
+              </span>
+              <input type="checkbox" checked={metasAutomaticas} onChange={(e) => setMetasAutomaticas(e.target.checked)}
+                className="h-5 w-5 shrink-0 accent-cyan-400" aria-label="Metas automáticas pela banca" />
+            </label>
             <div className="grid gap-3 min-[720px]:grid-cols-3">
               {metas.map(({ chave, rotulo }) => {
                 const meta = dados.goals?.[chave] ?? 0;
@@ -292,14 +313,14 @@ export default function ProfitPanel({ defaultBroker }: { defaultBroker?: Broker 
                     <AnelMeta pct={pct} />
                     <div className="min-w-0 flex-1">
                       <label htmlFor={`meta-${chave}`} className={rotuloCls}>{rotulo}</label>
-                      <input id={`meta-${chave}`} inputMode="decimal" value={metasTexto[chave]}
-                        onChange={(e) => setMetasTexto((m) => ({ ...m, [chave]: e.target.value }))} className={inputCls} />
+                      <input id={`meta-${chave}`} inputMode="decimal" value={metasTexto[chave]} disabled={metasAutomaticas}
+                        onChange={(e) => setMetasTexto((m) => ({ ...m, [chave]: e.target.value }))} className={`${inputCls} disabled:opacity-40`} />
                       <div className="mt-2 h-2 overflow-hidden rounded bg-white/5" aria-hidden="true">
                         <div className={`h-full rounded ${pct >= 100 ? "bg-emerald-400" : "bg-[#00e5ff]"}`}
                           style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
                       </div>
                       <p className="mt-1.5 text-[11px] text-zinc-400">
-                        {meta <= 0 ? "Defina um valor para acompanhar."
+                        {meta <= 0 ? (dados.goals?.bankrollStatus === "aguardando-banca" ? "Aguardando banca para calcular." : "Defina um valor para acompanhar.")
                           : falta === 0 ? "Meta atingida no período. 🎯"
                           : `Faltam ${fmtNumero(falta)} para bater.`}
                       </p>

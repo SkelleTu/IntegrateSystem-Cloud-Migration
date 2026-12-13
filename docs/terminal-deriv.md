@@ -54,6 +54,34 @@ para o dia após 3 losses; máx. 5 operações/dia; sem martingale.
 por sinal por conta (claim idempotente). Ticket manual mantém cotação +
 confirmação. Guardas nunca são afrouxados para forçar trade.
 
+### Autoconfiguração pela banca (13/12/2026)
+
+Todas as configurações gerais da modalidade automatizada capturam sozinhas a
+banca atual da conta conectada/selecionada de cada usuário (isolada por
+`user_id`) e se configuram de modo recomendado, milimetricamente baseado
+nela (`server/terminal/autoConfig.ts`):
+
+- capital da estratégia = saldo atual da conta selecionada;
+- risco por operação = 1% (padrão seguro na faixa 1–2%; ajuste manual
+  explícito continua valendo, com clamp 1–2%);
+- stake: Deriv = valor em risco (multiplicador dimensionado para o stop
+  consumir a stake); Binance = valor em risco ÷ distância do stop,
+  limitada ao capital;
+- limite de perda diária = 3% da banca (guarda nova, além de parar após
+  3 losses e máx. 5 operações/dia);
+- metas recomendadas: diária 2%, semanal 5%, mensal 15% da banca.
+
+Recalcula a cada leitura da tela (15–30 s), na execução de cada sinal e,
+portanto, ao conectar, trocar demo/real e após operação fechada. Ajuste
+manual explícito (capital/metas) desliga o automático daquele item e a tela
+mostra qual valor está valendo e de onde veio; quem já tinha capital/metas
+manuais antes desta regra continua no manual (backfill na criação das
+colunas `auto_config`/`auto_goals`). Banca zerada ou sem corretora =
+**aguardando banca**: nenhum valor é inventado e o motor não dimensiona.
+Exemplo (banca USD 8.215,87): risco 1% = USD 82,16/operação, stake base
+USD 82,16, limite de perda diária USD 246,48, metas USD 164,32 /
+USD 410,79 / USD 1.232,38. Verificação: `npm run test:terminal-auto-config`.
+
 ## Criar a conta do sócio
 
 `POST /api/admin/register-trader` (owner/admin) com `{email, password}` —

@@ -45,6 +45,11 @@ import {
   binanceTicker,
 } from "./binance.js";
 import {
+  clampRiskPct,
+  recommendedFromBankroll,
+  stakeForSignal,
+} from "./autoConfig.js";
+import {
   analyzeTimeframes,
   binanceSymbol,
   candleTimeMs,
@@ -219,25 +224,31 @@ async function resolveDerivAccount(cred: DerivCredential): Promise<string | null
 interface StrategySettingsRow {
   capital: number | null;
   riskPct: number;
+  autoConfig: boolean;
   enabled: boolean;
 }
 
 async function loadSettings(userId: UserId): Promise<StrategySettingsRow | null> {
   try {
+    await ensureTerminalTables();
     const rows = await query<Row>(
-      "SELECT user_id, capital, risk_pct, enabled FROM terminal_strategy_settings WHERE user_id = $1 LIMIT 1",
+      "SELECT user_id, capital, risk_pct, auto_config, enabled FROM terminal_strategy_settings WHERE user_id = $1 LIMIT 1",
       [userId],
     );
-    if (!rows || rows.length === 0) return null;
+    // Sem linha salva: autoconfiguração pela banca ligada por padrão, mas a
+    // automação só executa depois de ativada explicitamente (enabled).
+    if (!rows || rows.length === 0) {
+      return { capital: null, riskPct: 1, autoConfig: true, enabled: false };
+    }
     const row = asRecord(rows[0]);
     const capital = pickNumber(row, ["capital"]);
     // risk_pct pode vir como percentual (1.5) ou fração (0.015). Normaliza e
     // aplica clamp duro de 1–2%: nunca arriscar fora da regra do sócio.
     const rawRisk = pickNumber(row, ["risk_pct", "riskPct"]) ?? 1;
-    const riskPct = Math.min(2, Math.max(1, rawRisk <= 0.02 ? rawRisk * 100 : rawRisk));
     return {
       capital: capital !== null && capital > 0 ? capital : null,
-      riskPct,
+      riskPct: clampRiskPct(rawRisk),
+      autoConfig: pickBool(row, ["auto_config", "autoConfig"]) ?? true,
       enabled: pickBool(row, ["enabled"]) ?? false,
     };
   } catch {
@@ -252,6 +263,13 @@ export interface StrategyState {
   pausedUntil: string | null;
   canTrade: boolean;
   reasons: string[];
+  /** Autoconfiguração pela banca (13/12/2026). */
+  autoConfig: boolean;
+  configSource: "automatico" | "manual";
+  bankroll: number | null;
+  bankrollStatus: "ok" | "aguardando-banca" | "manual";
+  pnlToday: number;
+  dailyLossLimit: number | null;
 }
 
 const SP_DAY_START =
@@ -262,6 +280,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
   const reasons: string[] = [];
   let opsToday = 0;
   let lossesToday = 0;
+  let pnlToday = 0;
   let pausedUntil: string | null = null;
   let guardsVerified = true;
 
@@ -273,6 +292,12 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
       pausedUntil: null,
       canTrade: false,
       reasons: ["banco do terminal indisponível — guardas não verificáveis, execução bloqueada"],
+      autoConfig: true,
+      configSource: "automatico",
+      bankroll: null,
+      bankrollStatus: "aguardando-banca",
+      pnlToday: 0,
+      dailyLossLimit: null,
     };
   }
 
@@ -283,6 +308,13 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
       [userId],
     );
     opsToday = pickNumber(asRecord(opsRows?.[0]), ["ops"]) ?? 0;
+
+    const pnlRows = await query<Row>(
+      `SELECT COALESCE(SUM(pnl), 0) AS pnl FROM terminal_positions
+        WHERE user_id = $1 AND status = 'closed' AND closed_at >= ${SP_DAY_START}`,
+      [userId],
+    );
+    pnlToday = pickNumber(asRecord(pnlRows?.[0]), ["pnl"]) ?? 0;
 
     const lossRows = await query<Row>(
       `SELECT COUNT(*)::int AS losses FROM terminal_positions
@@ -325,7 +357,28 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
 
   const settings = await loadSettings(userId);
   if (!settings) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
-  else if (!settings.enabled) reasons.push("estratégia desativada nas settings (enabled = false)");
+  else if (!settings.enabled) reasons.push("automação desativada — ative nas configurações da estratégia");
+
+  // Banca atual + limite de perda diária recomendado (3% da banca).
+  // No manual, a base é o capital explícito; no automático, o saldo ao vivo
+  // da conta selecionada (cache curto p/ não martelar a corretora).
+  let bankroll: number | null = null;
+  let dailyLossLimit: number | null = null;
+  if (settings) {
+    bankroll = settings.autoConfig
+      ? await cachedBankroll(userId)
+      : settings.capital;
+    const recommended = recommendedFromBankroll(bankroll, settings.riskPct);
+    dailyLossLimit = recommended.dailyLossLimit;
+    if (settings.autoConfig && recommended.status === "aguardando-banca") {
+      reasons.push("aguardando banca: conecte uma corretora com saldo na conta selecionada para a autoconfiguração dimensionar");
+    }
+    if (dailyLossLimit !== null && pnlToday <= -dailyLossLimit) {
+      reasons.push(
+        `limite de perda diária atingido (${fmt(pnlToday)} de ${fmt(-dailyLossLimit)} = 3% da banca) — para o dia, sem martingale`,
+      );
+    }
+  }
 
   if (!session.open) reasons.push("fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)");
   if (opsToday >= MAX_OPS_PER_DAY)
@@ -342,6 +395,16 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
     pausedUntil,
     canTrade: guardsVerified && reasons.length === 0,
     reasons,
+    autoConfig: settings?.autoConfig ?? true,
+    configSource: settings?.autoConfig === false ? "manual" : "automatico",
+    bankroll,
+    bankrollStatus: settings?.autoConfig === false
+      ? "manual"
+      : bankroll !== null && bankroll > 0
+        ? "ok"
+        : "aguardando-banca",
+    pnlToday: round2(pnlToday),
+    dailyLossLimit,
   };
 }
 
@@ -436,31 +499,38 @@ interface ExecutionOutcome {
   detail: string;
 }
 
-/** Saldo disponível quando settings.capital não foi definido. */
-async function fetchAvailableBalance(
+/**
+ * Banca atual ao vivo da conta selecionada do usuário (isolada por user_id):
+ * Deriv = saldo da conta selecionada; Binance = USDT livre. `prefer` segue a
+ * corretora de execução do ativo (SOL só Binance). Sem saldo legível/zerado
+ * retorna null — aguardando banca, nunca inventar valor.
+ */
+async function fetchBankroll(
   derivCred: DerivCredential | null,
   binanceCred: BinanceCredential | null,
-): Promise<number | null> {
-  if (derivCred) {
+  prefer: "deriv" | "binance" = "deriv",
+): Promise<{ balance: number; broker: "deriv" | "binance" } | null> {
+  const fromDeriv = async (): Promise<number | null> => {
+    if (!derivCred) return null;
     try {
       const accountId = await resolveDerivAccount(derivCred);
-      if (accountId) {
-        const fn = derivBalance as AnyFn;
-        const result =
-          fn.length >= 3
-            ? await fn(derivCred.pat, derivCred.appId, accountId)
-            : await fn(derivCred.pat, derivCred.appId);
-        const record = asRecord(result);
-        const balance =
-          pickNumber(record, ["balance", "amount"]) ??
-          pickNumber(asRecord(record.balance), ["balance", "amount"]);
-        if (balance !== null && balance > 0) return balance;
-      }
+      if (!accountId) return null;
+      const fn = derivBalance as AnyFn;
+      const result =
+        fn.length >= 3
+          ? await fn(derivCred.pat, derivCred.appId, accountId)
+          : await fn(derivCred.pat, derivCred.appId);
+      const record = asRecord(result);
+      const balance =
+        pickNumber(record, ["balance", "amount"]) ??
+        pickNumber(asRecord(record.balance), ["balance", "amount"]);
+      return balance !== null && balance > 0 ? balance : null;
     } catch {
-      // segue para a Binance
+      return null;
     }
-  }
-  if (binanceCred) {
+  };
+  const fromBinance = async (): Promise<number | null> => {
+    if (!binanceCred) return null;
     try {
       const result = await binanceAccount(binanceCred.apiKey, binanceCred.apiSecret, binanceCred.testnet);
       const record = asRecord(result);
@@ -469,12 +539,35 @@ async function fetchAvailableBalance(
       const free = usdt ? pickNumber(asRecord(usdt), ["free"]) : null;
       if (free !== null && free > 0) return free;
       const total = pickNumber(record, ["totalWalletBalance", "availableBalance"]);
-      if (total !== null && total > 0) return total;
+      return total !== null && total > 0 ? total : null;
     } catch {
-      // sem saldo legível
+      return null;
     }
+  };
+  const order: ("deriv" | "binance")[] =
+    prefer === "binance" ? ["binance", "deriv"] : ["deriv", "binance"];
+  for (const broker of order) {
+    const balance = broker === "deriv" ? await fromDeriv() : await fromBinance();
+    if (balance !== null) return { balance, broker };
   }
   return null;
+}
+
+// Cache curto da banca p/ o estado de risco (poll de 15s na tela) não
+// martelar a corretora; execução sempre lê ao vivo e recalcula na hora
+// (conexão, troca demo/real e operação fechada refletem no próximo ciclo).
+const bankrollCache = new Map<string, { at: number; balance: number | null }>();
+async function cachedBankroll(userId: UserId): Promise<number | null> {
+  const key = String(userId);
+  const hit = bankrollCache.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.balance;
+  const [derivCred, binanceCred] = await Promise.all([
+    loadDerivCredential(userId),
+    loadBinanceCredential(userId),
+  ]);
+  const found = await fetchBankroll(derivCred, binanceCred);
+  bankrollCache.set(key, { at: Date.now(), balance: found?.balance ?? null });
+  return found?.balance ?? null;
 }
 
 /**
@@ -652,26 +745,53 @@ async function executeSignal(
     return false;
   }
 
-  // Capital: settings.capital explícito; se null/zero, tenta saldo; sem
-  // nenhum dos dois, aborta com log claro (nunca inventar stake).
-  let capital = settings.capital;
-  if (capital === null) {
-    capital = await fetchAvailableBalance(derivCred, binanceCred);
-    if (capital !== null) {
-      await log(userId, asset, "info", `settings.capital não definido; usando saldo disponível ${fmt(capital)} como capital`);
-    }
+  // Autoconfiguração pela banca (13/12/2026): no automático, o capital é o
+  // saldo atual ao vivo da conta selecionada na corretora de execução,
+  // recalculado a cada sinal (conexão, troca demo/real, operação fechada).
+  // No manual explícito, vale o capital informado. Banca zerada/ausente =
+  // aguardando banca: aborta sem inventar valor.
+  const executionBroker: "deriv" | "binance" = derivCred ? "deriv" : "binance";
+  let capital: number | null;
+  let capitalSource: string;
+  if (settings.autoConfig) {
+    const found = await fetchBankroll(derivCred, binanceCred, executionBroker);
+    capital = found?.balance ?? null;
+    capitalSource = found
+      ? `banca atual da conta selecionada (${found.broker})`
+      : "aguardando banca";
+    if (capital !== null) bankrollCache.delete(String(userId));
+  } else {
+    capital = settings.capital;
+    capitalSource = "capital manual explícito";
   }
   if (capital === null || capital <= 0) {
     await log(userId, asset, "error",
-      "execução abortada: settings.capital não definido (null/zero) e saldo indisponível — defina o capital nas settings da estratégia");
+      settings.autoConfig
+        ? "execução abortada: aguardando banca — nenhuma corretora conectada com saldo na conta selecionada"
+        : "execução abortada: capital manual não definido (null/zero) nas settings da estratégia");
     return false;
   }
 
-  const stake = round2(capital * (settings.riskPct / 100));
+  const recommended = recommendedFromBankroll(capital, settings.riskPct);
+  const sizing = stakeForSignal({
+    capital,
+    riskPct: settings.riskPct,
+    entry: signal.entry,
+    stop: signal.stop,
+    broker: executionBroker,
+  });
+  if (!sizing) {
+    await log(userId, asset, "error",
+      `execução abortada: não foi possível dimensionar stake (capital ${fmt(capital)}, entrada ${fmt(signal.entry)}, stop ${fmt(signal.stop)})`);
+    return false;
+  }
+  const stake = sizing.stake;
   if (stake < 1) {
     await log(userId, asset, "error", `execução abortada: stake calculado ${stake} abaixo do mínimo operacional (capital ${fmt(capital)}, risco ${settings.riskPct}%)`);
     return false;
   }
+  await log(userId, asset, "info",
+    `autoconfiguração (${settings.autoConfig ? "automático" : "manual"}): capital ${fmt(capital)} (${capitalSource}), risco ${recommended.riskPct}% = ${fmt(sizing.riskAmount)}, stop ${(sizing.stopDistancePct * 100).toFixed(2)}%, stake ${stake} via ${executionBroker}, limite de perda diária ${fmt(recommended.dailyLossLimit ?? 0)}`);
 
   if (!terminalDbAvailable()) {
     await log(userId, asset, "error", "execução abortada: banco indisponível, claim idempotente impossível — não arriscar duplicar ordem");
