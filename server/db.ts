@@ -1543,6 +1543,7 @@ export async function auditDatabaseParity() {
       });
     }
     const mismatches: Array<Record<string, unknown>> = [];
+    const warnings: Array<Record<string, unknown>> = [];
     for (const definition of definitions) {
       const actualColumns = actual.get(definition.table);
       if (!actualColumns) {
@@ -1572,15 +1573,19 @@ export async function auditDatabaseParity() {
       if (missingColumns.length || typeMismatches.length) {
         mismatches.push({ table: definition.table, missingColumns, typeMismatches, nullabilityMismatches });
       } else if (nullabilityMismatches.length) {
-        mismatches.push({ table: definition.table, missingColumns, typeMismatches, nullabilityMismatches, warning: true });
+        // Warning fora de `mismatches`: o audit (etapa 11) exige
+        // mismatches vazio quando ok=true; warning em mismatches
+        // derrubava o workflow mesmo com ok=true (run #79).
+        warnings.push({ table: definition.table, nullabilityMismatches, warning: true });
       }
     }
     return {
-      ok: mismatches.every((m: any) => m.warning === true),
+      ok: mismatches.length === 0,
       primaryDatabase: "neon-postgresql",
       comparison: "drizzle-schema-table-column-type-and-nullability",
       tablesChecked: definitions.length,
       mismatches,
+      warnings,
     };
   }
 
