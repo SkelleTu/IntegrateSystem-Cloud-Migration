@@ -262,10 +262,23 @@ export default function TerminalDeriv() {
     return () => { vivo = false; };
   }, [broker, conectado]);
 
+  const falhasCandles = useRef(0);
+  const temCandles = useRef(false);
   const atualizarCandles = useCallback(async () => {
     if (!conectado || !simbolo) return;
-    try { setCandles((await buscarCandles(broker, simbolo, timeframe, 300)).candles ?? []); setErro(null); }
-    catch (e) { setErro(rotuloErro(e)); }
+    try {
+      const novos = (await buscarCandles(broker, simbolo, timeframe, 300)).candles ?? [];
+      temCandles.current = novos.length > 0;
+      setCandles(novos);
+      falhasCandles.current = 0;
+      setErro(null);
+    } catch (e) {
+      // Polling de fundo: falha transitória (ex.: handshake WS recusado
+      // durante um salvamento) não vira banner vermelho se já há gráfico;
+      // só avisa se persistir por 3 ciclos seguidos (~45s).
+      falhasCandles.current += 1;
+      if (!temCandles.current || falhasCandles.current >= 3) setErro(rotuloErro(e));
+    }
   }, [broker, simbolo, timeframe, conectado]);
 
   useEffect(() => {
@@ -274,14 +287,21 @@ export default function TerminalDeriv() {
     return () => window.clearInterval(id);
   }, [atualizarCandles]);
 
-  // Ticker a cada 2s; sem dado mostra "—" (nunca inventa preço).
+  // Ticker a cada 2s. Falha transitória mantém o último preço por até
+  // 15s (salvar configurações não derruba a cotação); depois disso, sem
+  // dado mostra "—" (nunca inventa preço).
   useEffect(() => {
     setTicker(null);
     if (!conectado || !simbolo) return;
     let vivo = true;
+    let ultimoOk = 0;
     const buscar = async () => {
-      try { const t = await buscarTicker(broker, simbolo); if (vivo) setTicker(t); }
-      catch { if (vivo) setTicker(null); }
+      try {
+        const t = await buscarTicker(broker, simbolo);
+        if (vivo) { setTicker(t); ultimoOk = Date.now(); }
+      } catch {
+        if (vivo && Date.now() - ultimoOk > 15000) setTicker(null);
+      }
     };
     void buscar();
     const id = window.setInterval(() => { void buscar(); }, 2000);

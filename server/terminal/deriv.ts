@@ -21,6 +21,7 @@
  */
 import WebSocket from "ws";
 import type { Candle, DerivAccount, SymbolInfo } from "./types.js";
+import { retryTransientWs } from "./wsRetry.js";
 
 const REST_BASE = "https://api.derivws.com";
 const WS_PUBLIC = "wss://api.derivws.com/trading/v1/options/ws/public";
@@ -254,12 +255,14 @@ class DerivWs {
   private pending = new Map<number, Pending>();
   private pingTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Avisado quando o socket fecha/erro (p/ invalidar a conexão compartilhada). */
+  onGone: (() => void) | null = null;
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
     ws.on("message", (data) => this.onMessage(data.toString()));
-    ws.on("close", () => this.failAll("Conexão com a Deriv foi encerrada."));
-    ws.on("error", () => this.failAll("Erro na conexão com a Deriv."));
+    ws.on("close", () => { this.onGone?.(); this.failAll("Conexão com a Deriv foi encerrada."); });
+    ws.on("error", () => { this.onGone?.(); this.failAll("Erro na conexão com a Deriv."); });
     // Keepalive: ping de protocolo a cada 25s enquanto a sessão viver.
     this.pingTimer = setInterval(() => {
       try {
@@ -387,6 +390,10 @@ class DerivWs {
     });
   }
 
+  get isOpen(): boolean {
+    return !this.closed && this.ws.readyState === WebSocket.OPEN;
+  }
+
   close(): void {
     this.closed = true;
     if (this.pingTimer) clearInterval(this.pingTimer);
@@ -398,13 +405,56 @@ class DerivWs {
   }
 }
 
-async function withPublicWs<T>(fn: (ws: DerivWs) => Promise<T>): Promise<T> {
-  const ws = await DerivWs.connect(WS_PUBLIC);
-  try {
-    return await fn(ws);
-  } finally {
-    ws.close();
+/**
+ * WS público COMPARTILHADO e persistente.
+ *
+ * Antes, cada ticker (2s), candle (15s) e análise abria e fechava uma
+ * conexão nova; junto do salvamento de configurações e dos demais
+ * pollings, a rajada de handshakes fazia um deles falhar de forma
+ * transitória ("Não foi possível conectar no WebSocket da Deriv") e a
+ * cotação caía. Agora uma única conexão pública é reutilizada com
+ * multiplexação por req_id; se ela cair, a próxima leitura reconecta
+ * com retry silencioso (ver wsRetry.ts) em vez de mostrar erro.
+ */
+let sharedPublicWs: Promise<DerivWs> | null = null;
+
+function getSharedPublicWs(): Promise<DerivWs> {
+  if (!sharedPublicWs) {
+    sharedPublicWs = DerivWs.connect(WS_PUBLIC).then((ws) => {
+      ws.onGone = () => {
+        if (sharedPublicWs) sharedPublicWs = null;
+      };
+      return ws;
+    });
+    // Falha de handshake não fica cacheada: próxima leitura tenta de novo.
+    sharedPublicWs.catch(() => {
+      sharedPublicWs = null;
+    });
   }
+  return sharedPublicWs;
+}
+
+function invalidateSharedPublicWs(): void {
+  const current = sharedPublicWs;
+  sharedPublicWs = null;
+  current?.then((ws) => ws.close()).catch(() => undefined);
+}
+
+async function withPublicWs<T>(fn: (ws: DerivWs) => Promise<T>): Promise<T> {
+  return retryTransientWs(
+    async () => {
+      const ws = await getSharedPublicWs();
+      if (!ws.isOpen) {
+        invalidateSharedPublicWs();
+        throw new DerivError(
+          "Não foi possível conectar no WebSocket da Deriv.",
+          "DERIV_WS_CONNECT",
+        );
+      }
+      return fn(ws);
+    },
+    { onRetry: () => invalidateSharedPublicWs() },
+  );
 }
 
 async function withAuthedWs<T>(
@@ -422,6 +472,20 @@ async function withAuthedWs<T>(
   } finally {
     ws.close();
   }
+}
+
+/**
+ * Leitura autenticada (proposal/saldo/portfolio) com retry silencioso:
+ * cada tentativa pede um OTP NOVO (uso único, nunca reutilizado), então
+ * handshake transitório não vira erro na tela. Buy/sell NÃO passam aqui.
+ */
+async function withAuthedWsReadonly<T>(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+  fn: (ws: DerivWs) => Promise<T>,
+): Promise<T> {
+  return retryTransientWs(() => withAuthedWs(pat, appId, accountId, fn));
 }
 
 // ---------------------------------------------------------------------------
@@ -692,7 +756,7 @@ export async function derivProposal(
   params: DerivProposalParams,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWs(pat, appId, accountId, (ws) =>
+  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
     proposalOn(ws, params),
   );
   return res.proposal ?? res;
@@ -772,7 +836,7 @@ export async function derivBalance(
   accountId: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWs(pat, appId, accountId, (ws) =>
+  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
     ws.request({ balance: 1 }, ["balance"]),
   );
   return res.balance ?? res;
@@ -786,7 +850,7 @@ export async function derivPortfolio(
   accountId: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWs(pat, appId, accountId, (ws) =>
+  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
     ws.request({ portfolio: 1 }, ["portfolio"]),
   );
   return res.portfolio ?? res;
