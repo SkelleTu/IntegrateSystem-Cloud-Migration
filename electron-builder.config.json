@@ -22,7 +22,28 @@
   "npmRebuild": false,
   "asar": false,
   "win": {
-    "target": "portable",
-    "icon": "ico.ico"
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      },
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "icon": "ico.ico",
+    "artifactName": "AuraSystem-Setup.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Aura System"
   }
 }
