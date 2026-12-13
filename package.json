@@ -18,7 +18,8 @@
     "db:generate:pg": "drizzle-kit generate --config=drizzle.pg.config.ts",
     "db:push:pg": "drizzle-kit push --config=drizzle.pg.config.ts",
     "test:neon-session-store": "tsx scripts/verify-neon-session-store.ts",
-    "cash-register:auto-close": "tsx scripts/auto-close-cash-registers.ts"
+    "cash-register:auto-close": "tsx scripts/auto-close-cash-registers.ts",
+    "test:terminal-auto-config": "tsx scripts/verify-terminal-auto-config.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

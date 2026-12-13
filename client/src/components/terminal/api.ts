@@ -35,7 +35,14 @@ export interface ProfitOperation {
   strategy?: string; direction?: string; stake?: number; profit?: number; result?: string;
   status?: string; openedAt?: string; closedAt?: string; createdAt?: string; time?: string | number;
 }
-export interface Goals { daily: number; weekly: number; monthly: number }
+export interface Goals {
+  daily: number | null; weekly: number | null; monthly: number | null;
+  autoGoals?: boolean; source?: "automatico" | "manual";
+  bankroll?: { balance: number; broker: string; currency: string } | null;
+  bankrollStatus?: "ok" | "aguardando-banca" | "manual";
+  goalPcts?: { daily: number; weekly: number; monthly: number };
+  manual?: { daily: number | null; weekly: number | null; monthly: number | null };
+}
 export interface ProfitResponse {
   summary: { realized: number; open: number; count: number };
   kpis: { winRate: number; returnPct: number; average: number; biggestWin: number; biggestLoss: number; profitFactor: number };
@@ -51,7 +58,19 @@ export interface ProfitFilters {
   strategy?: string; result?: string; from?: string; to?: string;
 }
 
-export interface StrategySettings { capital: number | null; riskPct: number; enabled: boolean; warning?: string }
+export interface StrategySettings {
+  capital: number | null; riskPct: number; enabled: boolean; warning?: string;
+  autoConfig?: boolean; source?: "automatico" | "manual";
+  manualCapital?: number | null;
+  bankroll?: { balance: number; broker: string; accountId: string | null; currency: string } | null;
+  bankrollStatus?: "ok" | "aguardando-banca" | "manual";
+  effective?: {
+    capital: number | null; riskPct: number; riskAmount: number | null;
+    stake: number | null; dailyLossLimit: number | null; dailyLossLimitPct: number;
+    goals: { daily: number | null; weekly: number | null; monthly: number | null };
+    goalPcts: { daily: number; weekly: number; monthly: number };
+  };
+}
 export interface StrategyLog { id: string | number; asset: string; level: string; message: string; createdAt: string }
 export interface VerdictCheck { label: string; ok: boolean; detail: string }
 export interface StrategyVerdict {
@@ -61,6 +80,10 @@ export interface StrategyVerdict {
 export interface StrategyState {
   sessionOpen: boolean; opsToday: number; lossesToday: number;
   pausedUntil: string | null; canTrade: boolean; reasons: string[];
+  autoConfig?: boolean; configSource?: "automatico" | "manual";
+  bankroll?: number | null;
+  bankrollStatus?: "ok" | "aguardando-banca" | "manual";
+  pnlToday?: number; dailyLossLimit?: number | null;
 }
 
 export class ApiError extends Error {
@@ -151,11 +174,12 @@ export const buscarLucro = (f: ProfitFilters) =>
     strategy: f.strategy, result: f.result, from: f.from, to: f.to,
   })}`);
 export const buscarMetas = () => get<Goals>("/api/terminal/goals");
-export const salvarMetas = (goals: Goals) => put<Goals>("/api/terminal/goals", goals);
+export const salvarMetas = (goals: { daily: number | null; weekly: number | null; monthly: number | null; autoGoals?: boolean }) =>
+  put<Goals>("/api/terminal/goals", goals);
 
 // --- Estratégia (Bit Action / Sola Action) ---
 export const buscarConfigEstrategia = () => get<StrategySettings>("/api/terminal/strategy/settings");
-export const salvarConfigEstrategia = (s: { capital: number | null; riskPct: number; enabled: boolean }) =>
+export const salvarConfigEstrategia = (s: { capital?: number | null; riskPct?: number; autoConfig?: boolean; enabled?: boolean }) =>
   put<StrategySettings>("/api/terminal/strategy/settings", s);
 export const analisarAtivo = (asset: StrategyAsset) =>
   post<{ ok: boolean }>("/api/terminal/strategy/analyze", { asset });

@@ -163,6 +163,29 @@ const DDL: string[] = [
   `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS bias text`,
   `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS summary text`,
   `ALTER TABLE terminal_strategy_analyses ADD COLUMN IF NOT EXISTS zones jsonb`,
+  // Autoconfiguração pela banca (13/12/2026): modo automático é o padrão.
+  // Quem já tinha capital/metas manuais explícitos continua no manual
+  // (backfill só na criação da coluna) — nada é sobrescrito em silêncio.
+  `DO $$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'terminal_strategy_settings'
+                      AND column_name = 'auto_config') THEN
+       ALTER TABLE terminal_strategy_settings
+         ADD COLUMN auto_config boolean NOT NULL DEFAULT true;
+       UPDATE terminal_strategy_settings SET auto_config = false
+        WHERE capital IS NOT NULL;
+     END IF;
+   END $$`,
+  `DO $$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'terminal_profit_goals'
+                      AND column_name = 'auto_goals') THEN
+       ALTER TABLE terminal_profit_goals
+         ADD COLUMN auto_goals boolean NOT NULL DEFAULT true;
+       UPDATE terminal_profit_goals SET auto_goals = false
+        WHERE daily IS NOT NULL OR weekly IS NOT NULL OR monthly IS NOT NULL;
+     END IF;
+   END $$`,
 ];
 
 let ensurePromise: Promise<void> | null = null;

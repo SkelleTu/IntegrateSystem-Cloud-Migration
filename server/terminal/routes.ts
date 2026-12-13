@@ -46,6 +46,7 @@ import {
   binanceTicker,
 } from "./binance.js";
 import { analyzeAsset, getStrategyState } from "./engine.js";
+import { clampRiskPct, recommendedFromBankroll } from "./autoConfig.js";
 import type {
   BinanceCredentialPayload,
   Broker,
@@ -358,6 +359,184 @@ function groupSymbols(
     byGroup.set(name, list);
   }
   return [...byGroup.entries()].map(([name, list]) => ({ name, symbols: list }));
+}
+
+
+// ---------------------------------------------------------------------------
+// Autoconfiguração pela banca (13/12/2026)
+// ---------------------------------------------------------------------------
+
+interface BankrollInfo {
+  balance: number;
+  broker: "deriv" | "binance";
+  accountId: string | null;
+  currency: string;
+}
+
+/**
+ * Banca atual do usuário: saldo ao vivo da conta Deriv selecionada (lista
+ * revalidada e payload atualizado) ou USDT livre da Binance. Isolado por
+ * user_id. Sem corretora/saldo => null (aguardando banca, nada inventado).
+ */
+async function currentBankroll(userId: number): Promise<BankrollInfo | null> {
+  const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
+  if (deriv) {
+    try {
+      const accounts = await derivListAccounts(deriv.payload.pat, deriv.payload.appId);
+      const selected =
+        accounts.find((a) => a.id === deriv.selectedAccountId) ?? accounts[0];
+      if (selected) {
+        await saveCredential(
+          userId,
+          "deriv",
+          { ...deriv.payload, accounts },
+          selected.id,
+        );
+        if (selected.balance > 0) {
+          return {
+            balance: selected.balance,
+            broker: "deriv",
+            accountId: selected.id,
+            currency: selected.currency,
+          };
+        }
+        return null; // conta selecionada zerada = aguardando banca
+      }
+    } catch {
+      // Cai para o saldo guardado na conexão, sem inventar.
+      const selected =
+        (deriv.payload.accounts ?? []).find(
+          (a) => a.id === deriv.selectedAccountId,
+        ) ?? (deriv.payload.accounts ?? [])[0];
+      if (selected && selected.balance > 0) {
+        return {
+          balance: selected.balance,
+          broker: "deriv",
+          accountId: selected.id,
+          currency: selected.currency,
+        };
+      }
+      return null;
+    }
+  }
+  const binance = await getCredential<BinanceCredentialPayload>(userId, "binance");
+  if (binance) {
+    try {
+      const account = await binanceAccount(
+        binance.payload.apiKey,
+        binance.payload.apiSecret,
+        binance.payload.testnet,
+      );
+      const usdt = account.balances.find((b) => b.asset === "USDT");
+      if (usdt && usdt.free > 0) {
+        return { balance: usdt.free, broker: "binance", accountId: "spot", currency: "USDT" };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+interface SettingsRow {
+  capital: string | null;
+  risk_pct: string | null;
+  auto_config: boolean | null;
+  enabled: boolean;
+  updated_at: string | null;
+}
+
+/** Resposta das settings com valores efetivos e a origem de cada um. */
+async function settingsResponse(userId: number, row: SettingsRow | undefined) {
+  const autoConfig = row ? row.auto_config !== false : true;
+  const manualCapital = row ? toNumber(row.capital) : null;
+  const riskPct = clampRiskPct(row ? toNumber(row.risk_pct) : null);
+  const bankroll = autoConfig ? await currentBankroll(userId) : null;
+  const recommended = recommendedFromBankroll(bankroll?.balance ?? null, riskPct);
+  const effectiveCapital = autoConfig ? recommended.capital : manualCapital;
+  return {
+    // Compatibilidade: capital/riskPct/enabled continuam no topo, agora
+    // refletindo o valor EFETIVO que o motor usa.
+    capital: effectiveCapital,
+    riskPct,
+    enabled: row ? row.enabled : false,
+    updatedAt: row?.updated_at ?? null,
+    autoConfig,
+    source: autoConfig ? "automatico" : "manual",
+    manualCapital,
+    bankroll: bankroll
+      ? {
+          balance: bankroll.balance,
+          broker: bankroll.broker,
+          accountId: bankroll.accountId,
+          currency: bankroll.currency,
+        }
+      : null,
+    bankrollStatus: autoConfig ? recommended.status : "manual",
+    effective: {
+      capital: effectiveCapital,
+      riskPct,
+      riskAmount:
+        effectiveCapital !== null
+          ? Math.round(effectiveCapital * riskPct) / 100
+          : null,
+      stake: autoConfig ? recommended.stake : null,
+      dailyLossLimit: autoConfig
+        ? recommended.dailyLossLimit
+        : manualCapital !== null
+          ? Math.round(manualCapital * 3) / 100
+          : null,
+      dailyLossLimitPct: recommended.dailyLossLimitPct,
+      goals: recommended.goals,
+      goalPcts: recommended.goalPcts,
+    },
+    ...(autoConfig && recommended.status === "aguardando-banca"
+      ? {
+          warning:
+            "Aguardando banca: conecte uma corretora com saldo na conta selecionada e as configurações se ajustam sozinhas pela banca atual.",
+        }
+      : !autoConfig && manualCapital == null
+        ? {
+            warning:
+              "Modo manual sem capital: informe o capital explícito ou volte para a autoconfiguração pela banca.",
+          }
+        : {}),
+  };
+}
+
+/** Metas efetivas: automáticas derivam da banca; manuais valem como salvas. */
+async function goalsResponse(userId: number) {
+  const rows = await query<{
+    daily: string | null;
+    weekly: string | null;
+    monthly: string | null;
+    auto_goals: boolean | null;
+  }>(
+    `SELECT daily, weekly, monthly, auto_goals FROM terminal_profit_goals WHERE user_id = $1`,
+    [userId],
+  );
+  const autoGoals = rows[0] ? rows[0].auto_goals !== false : true;
+  const manual = {
+    daily: rows[0] ? toNumber(rows[0].daily) : null,
+    weekly: rows[0] ? toNumber(rows[0].weekly) : null,
+    monthly: rows[0] ? toNumber(rows[0].monthly) : null,
+  };
+  if (!autoGoals) {
+    return { ...manual, autoGoals, source: "manual", bankroll: null, bankrollStatus: "manual" };
+  }
+  const bankroll = await currentBankroll(userId);
+  const recommended = recommendedFromBankroll(bankroll?.balance ?? null);
+  return {
+    ...recommended.goals,
+    autoGoals,
+    source: "automatico",
+    manual,
+    bankroll: bankroll
+      ? { balance: bankroll.balance, broker: bankroll.broker, currency: bankroll.currency }
+      : null,
+    bankrollStatus: recommended.status,
+    goalPcts: recommended.goalPcts,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,21 +1365,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         return [...groups.values()].sort((a, b) => b.value - a.value);
       };
 
-      const goalRows = await query<{
-        daily: string | null;
-        weekly: string | null;
-        monthly: string | null;
-      }>(
-        `SELECT daily, weekly, monthly FROM terminal_profit_goals WHERE user_id = $1`,
-        [userId],
-      );
-      const goals = goalRows[0]
-        ? {
-            daily: toNumber(goalRows[0].daily),
-            weekly: toNumber(goalRows[0].weekly),
-            monthly: toNumber(goalRows[0].monthly),
-          }
-        : { daily: null, weekly: null, monthly: null };
+      const goals = await goalsResponse(userId);
 
       res.json({
         period,
@@ -1269,23 +1434,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       requireDb();
       await ensureTerminalTables();
-      const rows = await query<{
-        daily: string | null;
-        weekly: string | null;
-        monthly: string | null;
-      }>(
-        `SELECT daily, weekly, monthly FROM terminal_profit_goals WHERE user_id = $1`,
-        [userId],
-      );
-      res.json(
-        rows[0]
-          ? {
-              daily: toNumber(rows[0].daily),
-              weekly: toNumber(rows[0].weekly),
-              monthly: toNumber(rows[0].monthly),
-            }
-          : { daily: null, weekly: null, monthly: null },
-      );
+      res.json(await goalsResponse(userId));
     }),
   );
 
@@ -1300,30 +1449,31 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         .nullable()
         .optional();
       const body = parseBody(
-        z.object({ daily: goal, weekly: goal, monthly: goal }),
+        z.object({
+          daily: goal,
+          weekly: goal,
+          monthly: goal,
+          autoGoals: z.boolean().optional(),
+        }),
         req.body,
       );
       await ensureTerminalTables();
-      const rows = await query<{
-        daily: string | null;
-        weekly: string | null;
-        monthly: string | null;
-      }>(
-        `INSERT INTO terminal_profit_goals (user_id, daily, weekly, monthly, updated_at)
-         VALUES ($1, $2, $3, $4, now())
+      // Salvar valores na mão = ajuste manual explícito (autoGoals=false),
+      // salvo se o cliente pedir o automático de volta. Nada é sobrescrito
+      // em silêncio: a resposta diz a origem que está valendo.
+      const autoGoals = body.autoGoals ?? false;
+      await query(
+        `INSERT INTO terminal_profit_goals (user_id, daily, weekly, monthly, auto_goals, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now())
          ON CONFLICT (user_id) DO UPDATE SET
            daily = EXCLUDED.daily,
            weekly = EXCLUDED.weekly,
            monthly = EXCLUDED.monthly,
-           updated_at = now()
-         RETURNING daily, weekly, monthly`,
-        [userId, body.daily ?? null, body.weekly ?? null, body.monthly ?? null],
+           auto_goals = EXCLUDED.auto_goals,
+           updated_at = now()`,
+        [userId, body.daily ?? null, body.weekly ?? null, body.monthly ?? null, autoGoals],
       );
-      res.json({
-        daily: toNumber(rows[0].daily),
-        weekly: toNumber(rows[0].weekly),
-        monthly: toNumber(rows[0].monthly),
-      });
+      res.json(await goalsResponse(userId));
     }),
   );
 
@@ -1334,30 +1484,14 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       requireDb();
       await ensureTerminalTables();
-      const rows = await query<{
-        capital: string | null;
-        risk_pct: string | null;
-        enabled: boolean;
-        updated_at: string;
-      }>(
-        `SELECT capital, risk_pct, enabled, updated_at
+      const rows = await query<SettingsRow>(
+        `SELECT capital, risk_pct, auto_config, enabled, updated_at
            FROM terminal_strategy_settings WHERE user_id = $1`,
         [userId],
       );
-      const capital = rows[0] ? toNumber(rows[0].capital) : null;
-      res.json({
-        capital,
-        riskPct: rows[0] ? (toNumber(rows[0].risk_pct) ?? 1) : 1,
-        enabled: rows[0] ? rows[0].enabled : true,
-        updatedAt: rows[0]?.updated_at ?? null,
-        // Capital é explícito: sem ele, avisamos em vez de assumir saldo.
-        ...(capital == null
-          ? {
-              warning:
-                "Capital não configurado: informe o capital de referência para o motor dimensionar posições.",
-            }
-          : {}),
-      });
+      // Leitura recalcula pela banca atual (conexão, troca demo/real e
+      // operação fechada refletem aqui sem ajuste manual).
+      res.json(await settingsResponse(userId, rows[0]));
     }),
   );
 
@@ -1378,47 +1512,33 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
             .positive("Risco por operação deve ser maior que zero.")
             .max(100, "Risco por operação não pode passar de 100%.")
             .optional(),
+          autoConfig: z.boolean().optional(),
           enabled: z.boolean().optional(),
         }),
         req.body,
       );
       await ensureTerminalTables();
-      const rows = await query<{
-        capital: string | null;
-        risk_pct: string | null;
-        enabled: boolean;
-        updated_at: string;
-      }>(
-        `INSERT INTO terminal_strategy_settings (user_id, capital, risk_pct, enabled, updated_at)
-         VALUES ($1, $2, COALESCE($3, 1), COALESCE($4, true), now())
+      const rows = await query<SettingsRow>(
+        `INSERT INTO terminal_strategy_settings (user_id, capital, risk_pct, auto_config, enabled, updated_at)
+         VALUES ($1, $2, COALESCE($3, 1), COALESCE($6, true), COALESCE($4, false), now())
          ON CONFLICT (user_id) DO UPDATE SET
            capital = CASE WHEN $5 THEN EXCLUDED.capital
                           ELSE terminal_strategy_settings.capital END,
            risk_pct = COALESCE($3, terminal_strategy_settings.risk_pct),
+           auto_config = COALESCE($6, terminal_strategy_settings.auto_config),
            enabled = COALESCE($4, terminal_strategy_settings.enabled),
            updated_at = now()
-         RETURNING capital, risk_pct, enabled, updated_at`,
+         RETURNING capital, risk_pct, auto_config, enabled, updated_at`,
         [
           userId,
           body.capital ?? null,
           body.riskPct ?? null,
           body.enabled ?? null,
           body.capital !== undefined,
+          body.autoConfig ?? null,
         ],
       );
-      const capital = toNumber(rows[0].capital);
-      res.json({
-        capital,
-        riskPct: toNumber(rows[0].risk_pct) ?? 1,
-        enabled: rows[0].enabled,
-        updatedAt: rows[0].updated_at,
-        ...(capital == null
-          ? {
-              warning:
-                "Capital não configurado: informe o capital de referência para o motor dimensionar posições.",
-            }
-          : {}),
-      });
+      res.json(await settingsResponse(userId, rows[0]));
     }),
   );
 

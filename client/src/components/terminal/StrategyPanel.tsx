@@ -35,6 +35,7 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   const [seguir, setSeguir] = useState(true);
   const [ocultosAte, setOcultosAte] = useState<string | number | null>(null);
   const [config, setConfig] = useState<StrategySettings | null>(null);
+  const [autoConfig, setAutoConfig] = useState(true);
   const [capitalTexto, setCapitalTexto] = useState("");
   const [riscoTexto, setRiscoTexto] = useState("");
   const [ativado, setAtivado] = useState(false);
@@ -60,18 +61,31 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
     try { setEstado(await buscarEstadoEstrategia()); } catch { /* estado é complementar */ }
   }, []);
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        const c = await buscarConfigEstrategia();
-        setConfig(c);
-        setCapitalTexto(c.capital === null ? "" : String(c.capital));
+  const carregarConfig = useCallback(async (preencherCampos = false) => {
+    try {
+      const c = await buscarConfigEstrategia();
+      setConfig(c);
+      setAutoConfig(c.autoConfig !== false);
+      if (preencherCampos) {
+        setCapitalTexto(c.manualCapital == null ? "" : String(c.manualCapital));
         setRiscoTexto(String(c.riskPct ?? ""));
-        setAtivado(Boolean(c.enabled)); setErro(null);
-      } catch (e) { setErro(rotuloErro(e)); }
-    })();
+        setAtivado(Boolean(c.enabled));
+      }
+      setErro(null);
+    } catch (e) { setErro(rotuloErro(e)); }
+  }, []);
+
+  useEffect(() => {
+    void carregarConfig(true);
     void carregarEstado();
-  }, [carregarEstado]);
+  }, [carregarConfig, carregarEstado]);
+
+  // Autoconfiguração: recalcula pela banca atual a cada 15s (conexão, troca
+  // demo/real e operação fechada refletem sem ajuste manual).
+  useEffect(() => {
+    const id = window.setInterval(() => { void carregarConfig(); }, 15000);
+    return () => window.clearInterval(id);
+  }, [carregarConfig]);
 
   useEffect(() => { void carregarVeredito(ativo); }, [ativo, carregarVeredito]);
 
@@ -108,12 +122,22 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   const salvar = async () => {
     const capital = capitalTexto.trim() === "" ? null : Number(capitalTexto.replace(",", "."));
     const risco = Number(riscoTexto.replace(",", "."));
-    if (capital !== null && (!Number.isFinite(capital) || capital <= 0)) { setErro("Informe um capital válido (maior que zero) ou deixe em branco."); return; }
-    if (!Number.isFinite(risco) || risco <= 0 || risco > 100) { setErro("Risco por operação deve ficar entre 0 e 100%."); return; }
+    if (!autoConfig && capital !== null && (!Number.isFinite(capital) || capital <= 0)) { setErro("Informe um capital válido (maior que zero) ou deixe em branco."); return; }
+    if (!Number.isFinite(risco) || risco < 1 || risco > 2) { setErro("Risco por operação deve ficar entre 1% e 2% (regra da estratégia)."); return; }
     setSalvando(true); setErro(null);
     try {
-      const c = await salvarConfigEstrategia({ capital, riskPct: risco, enabled: ativado });
-      setConfig(c); setAviso("Configurações da estratégia salvas.");
+      const c = await salvarConfigEstrategia({
+        autoConfig,
+        // No automático o capital manual não é tocado; no manual ele é o
+        // ajuste explícito que passa a valer (origem mostrada na tela).
+        ...(autoConfig ? {} : { capital }),
+        riskPct: risco,
+        enabled: ativado,
+      });
+      setConfig(c);
+      setAviso(autoConfig
+        ? "Autoconfiguração pela banca ativada: capital, stake, limites e metas se ajustam sozinhos."
+        : "Configurações manuais salvas — são elas que valem agora.");
     } catch (e) { setErro(rotuloErro(e)); } finally { setSalvando(false); }
   };
 
@@ -152,6 +176,10 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
               <div><dt className="text-zinc-500">Pode operar</dt><dd className={estado.canTrade ? "font-bold text-emerald-300" : "font-bold text-red-300"}>{estado.canTrade ? "SIM" : "NÃO"}</dd></div>
               <div><dt className="text-zinc-500">Operações hoje</dt><dd className="font-bold text-white">{estado.opsToday}</dd></div>
               <div><dt className="text-zinc-500">Losses hoje</dt><dd className="font-bold text-white">{estado.lossesToday}</dd></div>
+              <div><dt className="text-zinc-500">Banca atual</dt><dd className="font-bold text-white">{estado.bankrollStatus === "aguardando-banca" ? "aguardando banca" : fmtNumero(estado.bankroll)}</dd></div>
+              <div><dt className="text-zinc-500">PnL hoje</dt><dd className="font-bold text-white">{fmtNumero(estado.pnlToday)}</dd></div>
+              <div><dt className="text-zinc-500">Limite perda/dia</dt><dd className="font-bold text-white">{fmtNumero(estado.dailyLossLimit)}</dd></div>
+              <div><dt className="text-zinc-500">Origem config</dt><dd className="font-bold text-white">{estado.configSource === "manual" ? "manual" : "automática (banca)"}</dd></div>
             </dl>
             {estado.pausedUntil && <p className="mt-2 text-xs text-amber-200">Pausado até {fmtHora(estado.pausedUntil)} (regra de losses).</p>}
             {estado.reasons?.length > 0 && (
@@ -206,17 +234,51 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
       {/* Configurações */}
       <section aria-label="Configurações da estratégia" className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
         <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-zinc-300">Configurações</h3>
-        {(config?.capital === null || capitalTexto.trim() === "") && (
+
+        <label className="mb-2 flex cursor-pointer items-center justify-between gap-3 rounded-md border border-cyan-400/25 bg-cyan-400/5 px-3 py-2.5">
+          <span className="text-xs">
+            <strong className="text-white">Autoconfiguração pela banca</strong><br />
+            <span className="text-zinc-400">Capital, risco, stake, limite diário e metas se configuram sozinhos pela banca atual da conta selecionada.</span>
+          </span>
+          <input type="checkbox" checked={autoConfig} onChange={(e) => setAutoConfig(e.target.checked)}
+            className="h-5 w-5 shrink-0 accent-cyan-400" aria-label="Autoconfiguração pela banca" />
+        </label>
+
+        {config && (
+          <div className="mb-2 rounded-md border border-white/10 bg-black/40 p-2.5 text-xs leading-relaxed">
+            <p>
+              <strong className="text-white">Valendo agora ({config.source === "manual" ? "manual explícito" : "automático pela banca"}):</strong>{" "}
+              {config.bankrollStatus === "aguardando-banca"
+                ? "aguardando banca — conecte uma corretora com saldo na conta selecionada."
+                : <>capital <strong className="tabular-nums text-white">{fmtNumero(config.effective?.capital)}</strong>
+                  {config.bankroll ? <> (banca {config.bankroll.broker}{config.bankroll.accountId ? ` · ${config.bankroll.accountId}` : ""} · {config.bankroll.currency})</> : null}
+                  {" · "}risco <strong className="tabular-nums text-white">{fmtNumero(config.effective?.riskPct)}%</strong>
+                  {" = "}<strong className="tabular-nums text-white">{fmtNumero(config.effective?.riskAmount)}</strong>/operação
+                  {" · "}stake base <strong className="tabular-nums text-white">{fmtNumero(config.effective?.stake)}</strong>
+                  {" · "}limite de perda/dia <strong className="tabular-nums text-white">{fmtNumero(config.effective?.dailyLossLimit)}</strong>
+                  {" · "}metas <strong className="tabular-nums text-white">{fmtNumero(config.effective?.goals.daily)} / {fmtNumero(config.effective?.goals.weekly)} / {fmtNumero(config.effective?.goals.monthly)}</strong>
+                </>}
+            </p>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Recomendado: risco 1% (faixa 1–2%), limite de perda diária 3% da banca, metas 2% / 5% / 15% da banca.
+              Na Binance a stake é recalculada pelo stop do sinal; na Deriv o multiplicador consome a stake no stop.
+              Recalcula sozinho ao conectar, trocar demo/real e após operação fechada.
+            </p>
+          </div>
+        )}
+
+        {config?.warning && (
           <p className="mb-2 flex items-start gap-1.5 rounded-md border border-amber-400/25 bg-amber-400/10 p-2 text-xs text-amber-100">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>{config?.warning ?? "Capital não informado: a automação não dimensiona stake sem um capital explícito definido por você."}</span>
+            <span>{config.warning}</span>
           </p>
         )}
+
         <div className="grid grid-cols-2 gap-2">
           <div>
-            <label htmlFor="strat-capital" className={rotuloCls}>Capital (explícito)</label>
-            <input id="strat-capital" inputMode="decimal" placeholder="Ex.: 1000" value={capitalTexto}
-              onChange={(e) => setCapitalTexto(e.target.value)} className={inputCls} />
+            <label htmlFor="strat-capital" className={rotuloCls}>Capital manual {autoConfig ? "(desligado no automático)" : "(explícito)"}</label>
+            <input id="strat-capital" inputMode="decimal" placeholder="Ex.: 1000" value={capitalTexto} disabled={autoConfig}
+              onChange={(e) => setCapitalTexto(e.target.value)} className={`${inputCls} disabled:opacity-40`} />
           </div>
           <div>
             <label htmlFor="strat-risco" className={rotuloCls}>Risco por operação (%)</label>
@@ -224,11 +286,11 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
               onChange={(e) => setRiscoTexto(e.target.value)} className={inputCls} />
           </div>
         </div>
-        {capitalTexto.trim() !== "" && Number.isFinite(Number(capitalTexto.replace(",", "."))) && Number.isFinite(Number(riscoTexto.replace(",", "."))) && (
-          <p className="mt-1.5 text-[11px] text-zinc-500">
-            Risco máximo estimado por operação: {fmtNumero((Number(capitalTexto.replace(",", ".")) * Number(riscoTexto.replace(",", "."))) / 100)} (na moeda do capital informado).
-          </p>
-        )}
+        <p className="mt-1.5 text-[11px] text-zinc-500">
+          {autoConfig
+            ? "No automático, só o risco pode ser ajustado (1–2%); o resto deriva da banca. Desligue o automático para usar capital manual."
+            : "No manual, o capital informado é o que vale — a banca da conta não sobrescreve seu ajuste."}
+        </p>
         <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-md border border-white/10 bg-black/40 px-3 py-2.5">
           <span className="text-xs"><strong className="text-white">Ativar automação</strong><br /><span className="text-zinc-500">Executa sozinha quando o sinal valida (demo e real).</span></span>
           <input type="checkbox" checked={ativado} onChange={(e) => setAtivado(e.target.checked)}
