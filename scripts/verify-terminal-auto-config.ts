@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   clampRiskPct,
   recommendedFromBankroll,
+  selectDerivBankroll,
   stakeForSignal,
 } from "../server/terminal/autoConfig.ts";
 
@@ -45,5 +46,28 @@ assert.equal(capped?.stake, 100);
 // Sem capital/stop válido: não dimensiona
 assert.equal(stakeForSignal({ capital: null, riskPct: 1, entry: 100, stop: 99, broker: "deriv" }), null);
 assert.equal(stakeForSignal({ capital: 100, riskPct: 1, entry: 100, stop: 100, broker: "deriv" }), null);
+
+// Regressão 13/12/2026: Deriv demo conectada e selecionada com saldo,
+// real zerada — settings/metas e RISCO E SESSÃO (mesma fonte única via
+// selectDerivBankroll/currentBankroll) enxergam banca 8.215,87, limite
+// 246,48 e NÃO ficam em "aguardando banca".
+const contas = [
+  { id: "ROT91873242", balance: 0, currency: "USD" },
+  { id: "DOT93175186", balance: 8215.87, currency: "USD" },
+];
+const bancaRisco = selectDerivBankroll(contas, "DOT93175186");
+assert.equal(bancaRisco?.balance, 8215.87);
+assert.equal(bancaRisco?.accountId, "DOT93175186");
+const estadoRisco = recommendedFromBankroll(bancaRisco?.balance ?? null);
+assert.equal(estadoRisco.status, "ok");
+assert.equal(estadoRisco.dailyLossLimit, 246.48);
+// Conta selecionada zerada continua aguardando banca, mesmo com outra
+// conta com saldo; sem contas também.
+assert.equal(selectDerivBankroll(contas, "ROT91873242"), null);
+assert.equal(selectDerivBankroll([], "DOT93175186"), null);
+assert.equal(
+  recommendedFromBankroll(selectDerivBankroll(contas, "ROT91873242")?.balance ?? null).status,
+  "aguardando-banca",
+);
 
 console.log("verify-terminal-auto-config: OK", cfg);

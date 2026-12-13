@@ -47,6 +47,7 @@ import {
 } from "./binance.js";
 import { analyzeAsset, getStrategyState } from "./engine.js";
 import { clampRiskPct, recommendedFromBankroll } from "./autoConfig.js";
+import { currentBankroll, invalidateBankroll } from "./bankroll.js";
 import type {
   BinanceCredentialPayload,
   Broker,
@@ -366,78 +367,6 @@ function groupSymbols(
 // Autoconfiguração pela banca (13/12/2026)
 // ---------------------------------------------------------------------------
 
-interface BankrollInfo {
-  balance: number;
-  broker: "deriv" | "binance";
-  accountId: string | null;
-  currency: string;
-}
-
-/**
- * Banca atual do usuário: saldo ao vivo da conta Deriv selecionada (lista
- * revalidada e payload atualizado) ou USDT livre da Binance. Isolado por
- * user_id. Sem corretora/saldo => null (aguardando banca, nada inventado).
- */
-async function currentBankroll(userId: number): Promise<BankrollInfo | null> {
-  const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
-  if (deriv) {
-    try {
-      const accounts = await derivListAccounts(deriv.payload.pat, deriv.payload.appId);
-      const selected =
-        accounts.find((a) => a.id === deriv.selectedAccountId) ?? accounts[0];
-      if (selected) {
-        await saveCredential(
-          userId,
-          "deriv",
-          { ...deriv.payload, accounts },
-          selected.id,
-        );
-        if (selected.balance > 0) {
-          return {
-            balance: selected.balance,
-            broker: "deriv",
-            accountId: selected.id,
-            currency: selected.currency,
-          };
-        }
-        return null; // conta selecionada zerada = aguardando banca
-      }
-    } catch {
-      // Cai para o saldo guardado na conexão, sem inventar.
-      const selected =
-        (deriv.payload.accounts ?? []).find(
-          (a) => a.id === deriv.selectedAccountId,
-        ) ?? (deriv.payload.accounts ?? [])[0];
-      if (selected && selected.balance > 0) {
-        return {
-          balance: selected.balance,
-          broker: "deriv",
-          accountId: selected.id,
-          currency: selected.currency,
-        };
-      }
-      return null;
-    }
-  }
-  const binance = await getCredential<BinanceCredentialPayload>(userId, "binance");
-  if (binance) {
-    try {
-      const account = await binanceAccount(
-        binance.payload.apiKey,
-        binance.payload.apiSecret,
-        binance.payload.testnet,
-      );
-      const usdt = account.balances.find((b) => b.asset === "USDT");
-      if (usdt && usdt.free > 0) {
-        return { balance: usdt.free, broker: "binance", accountId: "spot", currency: "USDT" };
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 interface SettingsRow {
   capital: string | null;
   risk_pct: string | null;
@@ -635,6 +564,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         accounts.find((a) => a.type === "demo") ?? accounts[0];
       const payload: DerivCredentialPayload = { pat: body.pat, appId, accounts };
       await saveCredential(userId, "deriv", payload, selected.id);
+      invalidateBankroll(userId);
       res.json({ connected: true, accounts, selectedAccountId: selected.id });
     }),
   );
@@ -645,6 +575,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       requireDb();
       await deleteCredential(userId, "deriv");
+      invalidateBankroll(userId);
       res.json({ connected: false });
     }),
   );
@@ -673,6 +604,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         { ...cred.payload, accounts },
         body.accountId,
       );
+      invalidateBankroll(userId);
       res.json({ connected: true, accounts, selectedAccountId: body.accountId });
     }),
   );
@@ -714,6 +646,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         testnet: body.testnet,
       };
       await saveCredential(userId, "binance", payload, "spot");
+      invalidateBankroll(userId);
       res.json({
         connected: true,
         testnet: body.testnet,
@@ -729,6 +662,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       requireDb();
       await deleteCredential(userId, "binance");
+      invalidateBankroll(userId);
       res.json({ connected: false });
     }),
   );

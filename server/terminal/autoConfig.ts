@@ -137,3 +137,40 @@ export function stakeForSignal(input: {
   if (stake <= 0) return null;
   return { stake, riskAmount, stopDistancePct };
 }
+
+export interface BankrollInfo {
+  balance: number;
+  broker: "deriv" | "binance";
+  accountId: string | null;
+  currency: string;
+}
+
+export interface DerivAccountLike {
+  id: string;
+  balance: number;
+  currency: string;
+}
+
+/**
+ * Banca da conta Deriv SELECIONADA (fonte única settings/metas/risco):
+ * saldo > 0 da conta selecionada; conta selecionada zerada/ausente ou
+ * lista vazia => null (aguardando banca), mesmo que outra conta tenha
+ * saldo — nunca trocar a banca por outra conta sem o usuário selecionar.
+ * Sem selectedAccountId, vale a primeira conta (compatibilidade).
+ */
+export function selectDerivBankroll(
+  accounts: DerivAccountLike[],
+  selectedAccountId: string | null | undefined,
+): BankrollInfo | null {
+  const selected =
+    accounts.find((a) => a.id === selectedAccountId) ?? accounts[0];
+  if (!selected || !Number.isFinite(selected.balance) || selected.balance <= 0) {
+    return null;
+  }
+  return {
+    balance: selected.balance,
+    broker: "deriv",
+    accountId: selected.id,
+    currency: selected.currency,
+  };
+}
