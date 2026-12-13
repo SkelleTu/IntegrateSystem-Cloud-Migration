@@ -1231,7 +1231,7 @@ export class DatabaseStorage implements IStorage {
             const rows = localSqlite.exec(
               "SELECT method, COALESCE(SUM(amount_cents),0) FROM sale_reversals WHERE sale_id=? GROUP BY method",
               [id])[0]?.values || [];
-            return new Map(rows.map((r: any[]) => [String(r[0]), Number(r[1])]));
+            return new Map<string, number>(rows.map((r: any[]): [string, number] => [String(r[0]), Number(r[1])]));
           } catch { return new Map<string, number>(); }
         })();
         for (const payment of salePayments) {

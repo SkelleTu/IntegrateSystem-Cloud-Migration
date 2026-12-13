@@ -100,12 +100,19 @@ import { PaymentComposer } from "@/components/cashier/PaymentComposer";
 import { SaveStatusBadge } from "@/components/cashier/PlatformStateGate";
 import { cashierApi } from "@/features/cashier/cashier-api";
 import { subtotalCents, discountAmountCents, newDraftId } from "@/features/cashier/money";
-import type { CartLineSnapshot, PaymentDraft } from "@/features/cashier/types";
+import type { CartLineSnapshot, CustomerDraft, PaymentDraft } from "@/features/cashier/types";
 
 // Linha do carrinho em memória (antes da serialização p/ CartLineSnapshot).
 // Tipar o setCart com isto é o que dá inferência a `prev`/`i` nos callbacks
 // funcionais — com `updater: any` eles viravam implicit-any (TS7006, CI).
 type CartEntry = { item: MenuItem; quantity: number };
+// Pagamento em memória: PaymentDraft + `amount` (centavos) espelhado p/ a UI
+// legada. id/amountCents opcionais na entrada porque há append sem eles
+// (setPayments normaliza: id gerado, amountCents = amount). Tipar o wrapper
+// é o que dá inferência a prev/_/i/v — com `updater: any`, TS7006 no CI.
+type PaymentEntry = Omit<PaymentDraft, "id" | "amountCents"> & {
+  id?: string; amountCents?: number; amount: number;
+};
 
 export default function Cashier() {
   const { toast } = useToast();
@@ -139,7 +146,7 @@ export default function Cashier() {
     }) });
   };
   const payments = draft.payments.map((pay) => ({ ...pay, amount: pay.amountCents }));
-  const setPayments = (updater: any) => {
+  const setPayments = (updater: PaymentEntry[] | ((prev: PaymentEntry[]) => PaymentEntry[])) => {
     const next = typeof updater === "function" ? updater(payments) : updater;
     patchDraft({ payments: next.map((pay: any): PaymentDraft => {
       const { amount, ...rest } = pay;
@@ -147,7 +154,7 @@ export default function Cashier() {
     }) });
   };
   const customerInfo = draft.customer;
-  const setCustomerInfo = (updater: any) =>
+  const setCustomerInfo = (updater: CustomerDraft | ((prev: CustomerDraft) => CustomerDraft)) =>
     patchDraft({ customer: typeof updater === "function" ? updater(customerInfo) : updater });
   const showFiscalFields = draft.showFiscalFields;
   const setShowFiscalFields = (v: boolean) => patchDraft({ showFiscalFields: v });
@@ -1039,7 +1046,7 @@ function CashierContent({
   const [simulacaoReal, setSimulacaoReal] = useState(false);
   const settings = platform.state.settings.cashier;
   const viewMode = settings.viewMode;
-  const setViewMode = (updater: any) => {
+  const setViewMode = (updater: "cards" | "list" | ((prev: "cards" | "list") => "cards" | "list")) => {
     const next = typeof updater === "function" ? updater(viewMode) : updater;
     platform.update("settings", (d: any) => { d.settings.cashier = { ...d.settings.cashier, viewMode: next }; return d; });
   };

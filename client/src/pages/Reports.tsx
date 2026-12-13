@@ -54,7 +54,7 @@ export default function Reports() {
     start: typeof savedFilters.start === "string" ? savedFilters.start : thirtyDaysAgo,
     end: typeof savedFilters.end === "string" ? savedFilters.end : businessToday,
   });
-  const setDateRange = (updater: any) => {
+  const setDateRange = (updater: { start: string; end: string } | ((prev: { start: string; end: string }) => { start: string; end: string })) => {
     setDateRangeState((prev) => {
       const next = typeof updater === "function" ? updater(prev) : updater;
       platform.updateFilters("/relatorios", { start: next.start, end: next.end });
