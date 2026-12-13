@@ -20,7 +20,8 @@
     "test:neon-session-store": "tsx scripts/verify-neon-session-store.ts",
     "cash-register:auto-close": "tsx scripts/auto-close-cash-registers.ts",
     "test:terminal-auto-config": "tsx scripts/verify-terminal-auto-config.ts",
-    "test:terminal-ws-retry": "tsx scripts/verify-terminal-ws-retry.ts"
+    "test:terminal-ws-retry": "tsx scripts/verify-terminal-ws-retry.ts",
+    "test:terminal-sync": "tsx scripts/verify-terminal-sync.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

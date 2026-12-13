@@ -47,6 +47,7 @@ import {
   recommendedFromBankroll,
   stakeForSignal,
 } from "./autoConfig.js";
+import { isMirrorMode } from "./sync.js";
 import {
   cachedCurrentBankroll,
   currentBankroll,
@@ -273,6 +274,8 @@ export interface StrategyState {
   bankrollStatus: "ok" | "aguardando-banca" | "manual";
   pnlToday: number;
   dailyLossLimit: number | null;
+  /** Modo espelho: interno é a fonte; Aura pública não executa. */
+  mirrorMode: boolean;
 }
 
 const SP_DAY_START =
@@ -301,6 +304,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
       bankrollStatus: "aguardando-banca",
       pnlToday: 0,
       dailyLossLimit: null,
+      mirrorMode: false,
     };
   }
 
@@ -358,6 +362,11 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
     );
   }
 
+  const mirrorMode = await isMirrorMode(Number(userId));
+  if (mirrorMode) {
+    reasons.push("modo espelho ligado — quem executa é o ambiente interno (fonte única); Aura pública só espelha");
+  }
+
   const settings = await loadSettings(userId);
   if (!settings) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
   else if (!settings.enabled) reasons.push("automação desativada — ative nas configurações da estratégia");
@@ -409,6 +418,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
         : "aguardando-banca",
     pnlToday: round2(pnlToday),
     dailyLossLimit,
+    mirrorMode,
   };
 }
 
@@ -1323,12 +1333,19 @@ async function monitorOpenPositions(): Promise<void> {
   if (!rows || rows.length === 0) return;
 
   const session = isSessionOpen(new Date());
+  const mirrorCache = new Map<string, boolean>();
   const priceCache = new Map<AssetCode, number | null>();
   const m5Cache = new Map<AssetCode, Candle[]>();
   for (const rawRow of rows) {
     try {
       const pos = rowToPosition(asRecord(rawRow));
       if (!pos) continue;
+      // Modo espelho: posição é gerida pelo interno; Aura não fecha nem move stop.
+      const mirrorKey = String(pos.userId);
+      if (!mirrorCache.has(mirrorKey)) {
+        mirrorCache.set(mirrorKey, await isMirrorMode(Number(pos.userId)));
+      }
+      if (mirrorCache.get(mirrorKey)) continue;
       if (!priceCache.has(pos.asset)) {
         priceCache.set(pos.asset, await currentPrice(pos.asset));
       }
@@ -1368,6 +1385,8 @@ async function runAnalysisCycle(): Promise<void> {
     for (const rawRow of rows ?? []) {
       const userId = asRecord(rawRow).user_id as UserId;
       if (userId === undefined || userId === null) continue;
+      // Modo espelho: análise/execução são do interno; Aura só espelha.
+      if (await isMirrorMode(Number(userId))) continue;
       // Sem nenhuma credencial, não há o que executar: pula o usuário.
       const [derivCred, binanceCred] = await Promise.all([
         loadDerivCredential(userId),

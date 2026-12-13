@@ -46,6 +46,19 @@ import {
   binanceTicker,
 } from "./binance.js";
 import { analyzeAsset, getStrategyState } from "./engine.js";
+import {
+  SYNC_FIELDS,
+  applySyncFields,
+  authenticateSyncToken,
+  createSyncToken,
+  getMirrorState,
+  listSyncTokens,
+  revokeSyncToken,
+  setMirrorMode,
+  syncVersionStamp,
+  type SyncField,
+  type SyncFieldInput,
+} from "./sync.js";
 import { clampRiskPct, recommendedFromBankroll } from "./autoConfig.js";
 import { currentBankroll, invalidateBankroll } from "./bankroll.js";
 import type {
@@ -475,7 +488,20 @@ async function goalsResponse(userId: number) {
 export function createTerminalRouter(isAuthenticated: unknown): Router {
   const router = Router();
   // Todas as rotas do terminal exigem sessão — inclusive o SSE.
-  router.use(isAuthenticated as never);
+  // Única exceção: PUT/GET /sync/state, autenticadas pelo token de
+  // serviço (escopo terminal-sync) dentro do próprio handler.
+  const sessionAuth = isAuthenticated as (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => void;
+  router.use((req, res, next) => {
+    if (req.path === "/sync/state" && (req.method === "PUT" || req.method === "GET")) {
+      next();
+      return;
+    }
+    sessionAuth(req, res, next);
+  });
 
   // --- Status -------------------------------------------------------------
   router.get(
@@ -1595,6 +1621,110 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     }),
   );
 
+  // --- Sincronização espelho interno (Muse) -> Aura pública --------------
+  // Fonte única = ambiente interno; Aura é deploy público espelho.
+  // Escrita de estado só com token de serviço por usuário (escopo
+  // terminal-sync); gestão do token e leitura do espelho pela sessão web.
+  // Segredo de corretora nunca viaja (sync.ts rejeita chave de credencial).
+
+  router.post(
+    "/sync/token",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({ label: z.string().max(80).optional() }),
+        req.body,
+      );
+      const created = await createSyncToken(userId, body.label ?? "muse-internal");
+      // Token em claro só nesta resposta, uma única vez (Secure Vault).
+      res.status(201).json({ id: created.id, token: created.token, scope: "terminal-sync" });
+    }),
+  );
+
+  router.get(
+    "/sync/token",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json({ tokens: await listSyncTokens(userId) });
+    }),
+  );
+
+  router.delete(
+    "/sync/token/:id",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, "ID inválido.");
+      const revoked = await revokeSyncToken(userId, id);
+      if (!revoked) throw new HttpError(404, "Token não encontrado ou já revogado.");
+      res.json({ ok: true });
+    }),
+  );
+
+  const syncFieldSchema = z.object({
+    value: z.unknown(),
+    updatedAt: z.string().min(1),
+  });
+  const syncPutSchema = z.object({
+    origin: z.string().min(1).max(60).default("muse-internal"),
+    fields: z
+      .object(
+        Object.fromEntries(SYNC_FIELDS.map((f) => [f, syncFieldSchema.optional()])),
+      )
+      .strict(),
+  });
+
+  router.put(
+    "/sync/state",
+    wrap(async (req, res) => {
+      requireDb();
+      const userId = await authenticateSyncToken(req.headers.authorization);
+      if (userId === null) throw new HttpError(401, "Token de sincronização inválido.");
+      const body = parseBody(syncPutSchema, req.body);
+      const outcomes = await applySyncFields(
+        userId,
+        body.origin,
+        body.fields as Partial<Record<SyncField, SyncFieldInput>>,
+      );
+      res.json({ ok: true, outcomes });
+    }),
+  );
+
+  router.get(
+    "/sync/state",
+    wrap(async (req, res) => {
+      requireDb();
+      const userId = await authenticateSyncToken(req.headers.authorization);
+      if (userId === null) throw new HttpError(401, "Token de sincronização inválido.");
+      res.json(await getMirrorState(userId));
+    }),
+  );
+
+  // Leitura do espelho pela UI pública (sessão web) + liga/desliga o modo
+  // espelho. Default desligado: uso atual (sócio) intacto.
+  router.get(
+    "/sync/mirror",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await getMirrorState(userId));
+    }),
+  );
+
+  router.put(
+    "/sync/mirror-mode",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(z.object({ enabled: z.boolean() }), req.body);
+      await setMirrorMode(userId, body.enabled);
+      res.json({ ok: true, mirrorMode: body.enabled });
+    }),
+  );
+
   // --- Stream SSE (logs da estratégia em tempo real) -------------------------
   router.get("/stream", (req: Request, res: Response) => {
     let userId: number;
@@ -1621,6 +1751,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     send("connected", { ok: true });
 
     let lastId: number | null = null;
+    let lastSyncStamp: string | null = null;
     let polling = false;
     let closed = false;
 
@@ -1656,6 +1787,14 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
             lastId = Math.max(lastId, row.id);
             send("log", row);
           }
+        }
+        // Tempo real do espelho: mudança de sync vira evento "sync".
+        const stamp = await syncVersionStamp(userId);
+        if (lastSyncStamp === null) {
+          lastSyncStamp = stamp;
+        } else if (stamp !== lastSyncStamp) {
+          lastSyncStamp = stamp;
+          send("sync", { stamp });
         }
       } catch {
         // Falha transitória de polling não mata o stream; tenta no próximo ciclo.
