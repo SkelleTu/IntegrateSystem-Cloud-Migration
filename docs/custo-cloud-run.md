@@ -61,3 +61,40 @@ Confirmar config: `gcloud run services describe integratesystem-cloud-migration
    de 1 instância instance-based 24h (sem sobreposição de revisões).
 3. Instâncias: métrica `run.googleapis.com/container/instance_count` deve ficar em 1
    fora da janela curta de deploy; OOM some dos logs (`Memory limit exceeded`).
+
+## Meta dura R$ 50/mês, 12h/dia (Victor, 13/12 14:50) — projeção e decisão final
+
+Calibração pelo observado (preços BRL do SKU, não conversão USD): 1 instância
+1 vCPU/2 GiB instance-based 24h ≈ R$ 1,90–2,95/dia (dezembro bruto R$ 36,87 em
+~13 dias com sobreposições; hoje parcial R$ 7,79).
+
+| Cenário | Bruto/mês | Líquido/mês (após cota) | Cabe em R$ 50? |
+|---|---|---|---|
+| Antes (instance-based min=1 24h + polling + sobreposição) | R$ 88–230 (hoje R$ 7,79 parcial) | R$ 55–195 | NÃO |
+| Instance-based min=1 24h, sem polling/sobreposição | R$ 57–88 | R$ 24–55 | Borderline, sem folga |
+| Request-based min=1 (idle 24h + ativo 12h) | R$ 35–60 | R$ 10–35 | Talvez, sem folga |
+| **Request-based min=0, aberto 12h/dia (escolhido)** | **R$ 8–25** | **R$ 0–10** | **SIM, com folga** |
+
+Conta do escolhido: após o corte, ~10–20 mil requests/dia; tempo ativo faturável
+estimado 2–6h/dia (concorrência 80 compartilha a instância) a ~R$ 0,000029/s
+(CPU+memória ativos) = R$ 0,21–0,63/dia = R$ 6–19/mês + taxa de requests
+(~0,5M/mês, dentro dos 2M grátis) + cold starts. A cota gratuita (180k vCPU-s +
+360k GiB-s + 2M requests) cobre a maior parte: líquido esperado R$ 0–10/mês.
+Fora das 12h de uso: escala a zero, custo zero.
+
+Preservação com min=0/request-based:
+- Checkpoint: periódico 5 min enquanto ativo + checkpoint final no SIGTERM
+  (scale-to-zero/deploy) implementado em `server/index.ts` (teto 8s).
+- Caixa/persistência: estado restaura do checkpoint do Drive no boot (já era assim);
+  primeiro acesso após idle paga cold start (~10–45s) — aceitável pelo teto de custo.
+- Terminal: com a aba aberta, o polling (5–30s) mantém requests frequentes e o
+  monitor roda; com tudo fechado, terminal não opera (não há uso fora das 12h).
+- Memória/vCPU: manter 1 vCPU/2 GiB (OOM histórico com menos; memória é ~18% do
+  custo ativo, CPU domina — cortar memória não compensa o risco).
+
+Comando para o pai aplicar (não é workflow, é config do serviço):
+```bash
+gcloud run services update integratesystem-cloud-migration \
+  --region southamerica-east1 --cpu-throttling \
+  --min-instances=0 --max-instances=1 --cpu=1 --memory=2Gi --concurrency=80
+```

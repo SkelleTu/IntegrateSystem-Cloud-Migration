@@ -16,14 +16,34 @@ let activeHttpServer: Server | undefined;
 const shutdown = (signal: "SIGINT" | "SIGTERM") => {
   console.error(`[BOOT] Recebido ${signal} com uptime=${Math.floor(process.uptime())}s rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB`);
   runtimeEvent("signal", `Servidor recebeu ${signal}`, { phase: "shutdown" });
-  stopRuntimeMonitor(`Servidor encerrando por ${signal}`);
-  if (activeHttpServer?.listening) {
-    activeHttpServer.close(() => process.exit(0));
-    const forcedExit = setTimeout(() => process.exit(1), 10_000);
-    forcedExit.unref();
-  } else {
-    process.exit(0);
-  }
+  // Request-based/min=0 (custo): ao escalar a zero o Cloud Run manda SIGTERM;
+  // checkpoint final no Drive antes de sair preserva caixa/estado íntegro.
+  // Teto de 8s para caber na graça de shutdown; falha não bloqueia a saída
+  // (o checkpoint periódico de 5 min continua sendo a rede de segurança).
+  const finish = () => {
+    stopRuntimeMonitor(`Servidor encerrando por ${signal}`);
+    if (activeHttpServer?.listening) {
+      activeHttpServer.close(() => process.exit(0));
+      const forcedExit = setTimeout(() => process.exit(1), 10_000);
+      forcedExit.unref();
+    } else {
+      process.exit(0);
+    }
+  };
+  void (async () => {
+    try {
+      const { backupSqliteToGoogleDrive } = await import("./googleDriveBackup");
+      await Promise.race([
+        backupSqliteToGoogleDrive(),
+        new Promise((resolve) => setTimeout(resolve, 8_000)),
+      ]);
+      console.error("[BOOT] Checkpoint final de shutdown concluído (ou teto de 8s).");
+    } catch (error) {
+      console.error("[BOOT] Checkpoint final falhou; saindo mesmo assim:", error);
+    } finally {
+      finish();
+    }
+  })();
 };
 
 console.log("VERCEL_ENV:", process.env.VERCEL_ENV);
