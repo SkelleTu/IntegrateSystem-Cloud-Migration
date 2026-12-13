@@ -1,4 +1,4 @@
-import { db, dbRemote, dbLocal, multiWrite, localSqlite, getAllDatabases, tursoClient } from "./db.js";
+import { db, dbRemote, dbLocal, multiWrite, localSqlite, persistLocalSqlite, getAllDatabases, tursoClient } from "./db.js";
 import { neonDb, neonPool } from "./neon-db.js";
 import { scheduleAutoBackup } from "./backup.js";
 import {
@@ -122,6 +122,26 @@ async function getBusinessTypeForUser(database: any, userId: number | null | und
   return String(enterprise?.businessType || "outro");
 }
 
+/** Delta de gaveta das movimentações (sangria/suprimento/...) de um caixa. */
+function cashierMovementsDelta(registerId: number): number {
+  try {
+    const row = localSqlite.exec(
+      "SELECT COALESCE(SUM(drawer_sign * amount_cents),0) FROM cashier_movements WHERE cash_register_id=? AND status='active'",
+      [registerId])[0]?.values?.[0];
+    return Number(row?.[0] || 0);
+  } catch { return 0; } // tabela ainda não criada: comportamento legado
+}
+
+/** Config do caixa permite vender sem estoque? (lê direto p/ não criar ciclo) */
+function cashierAllowsSaleWithoutStock(enterpriseId: number | null | undefined): boolean {
+  try {
+    const row = localSqlite.exec(
+      "SELECT config FROM cashier_settings WHERE enterprise_id=? AND terminal_id IS NULL",
+      [Number(enterpriseId || 0)])[0]?.values?.[0];
+    return row ? JSON.parse(String(row[0]))?.allowSaleWithoutStock === true : false;
+  } catch { return false; }
+}
+
 export interface IStorage {
   // Enterprise
   getEnterprises(): Promise<Enterprise[]>;
@@ -176,7 +196,7 @@ export interface IStorage {
   cancelSale(id: number): Promise<Sale>;
 
   // Financial Transactions
-  getTransactions(filters: { startDate?: Date; endDate?: Date; businessType?: string }): Promise<Transaction[]>;
+  getTransactions(filters: { startDate?: Date; endDate?: Date }): Promise<Transaction[]>;
   createTransaction(transaction: any): Promise<Transaction>;
   deleteTransaction(id: number): Promise<void>;
   
@@ -750,12 +770,13 @@ export class DatabaseStorage implements IStorage {
         })
       );
       const totalCashSales = cashPayments.reduce((sum, amount) => sum + amount, 0);
-      const expectedAmount = (register.openingAmount || 0) + totalCashSales;
+      const expectedAmount = (register.openingAmount || 0) + totalCashSales + cashierMovementsDelta(id);
       const difference = closingAmount - expectedAmount;
 
       await database.update(cashRegisters)
-        .set({ 
-          closingAmount, 
+        .set({
+          closingAmount,
+          expectedAmount,
           difference,
           closedAt: new Date(),
           status: "closed"
@@ -786,11 +807,12 @@ export class DatabaseStorage implements IStorage {
         return salePayments.reduce((sum: number, payment: any) => sum + Number(payment.amount || 0), 0);
       }));
       const totalCashSales = cashPayments.reduce((sum, amount) => sum + amount, 0);
-      const expectedAmount = Number(register.openingAmount || 0) + totalCashSales;
+      const expectedAmount = Number(register.openingAmount || 0) + totalCashSales + cashierMovementsDelta(id);
       const difference = closingAmount - expectedAmount;
 
       await database.update(cashRegisters).set({
         closingAmount,
+        expectedAmount,
         difference,
         status: "closed",
         reviewedAt: new Date(),
@@ -813,6 +835,7 @@ export class DatabaseStorage implements IStorage {
   async createSale(sale: InsertSale, items: InsertSaleItem[], paymentsData: InsertPayment[], creditContext?: { customerId: number; enterpriseId: number }): Promise<Sale> {
     this.logAction(`Nova venda registrada. Total: R$ ${sale.totalAmount / 100}`);
     const sharedSaleId = await nextSharedId(sales);
+    const isSimulation = String((sale as any).status || "") === "simulation";
     return await dualWriteTransaction(async (database) => {
       if (!items.length || !paymentsData.length) throw new Error("Venda exige itens e pagamentos.");
       const paymentTotal = paymentsData.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
@@ -821,7 +844,7 @@ export class DatabaseStorage implements IStorage {
         const [register] = await database.select().from(cashRegisters).where(eq(cashRegisters.id, sale.cashRegisterId)).limit(1);
         if (!register || register.status !== "open" || register.closedAt) throw new Error("A venda exige um caixa aberto.");
       }
-      const creditPayments = paymentsData.filter((payment: any) => String(payment.method) === "credit_internal");
+      const creditPayments = isSimulation ? [] : paymentsData.filter((payment: any) => String(payment.method) === "credit_internal");
       let creditCustomer: any = null;
       let creditDueAt: number | null = null;
       if (creditPayments.length > 0) {
@@ -862,7 +885,8 @@ export class DatabaseStorage implements IStorage {
         if (batchId !== null) {
           const [batch] = await database.select().from(batches).where(eq(batches.id, batchId)).limit(1);
           if (!batch) throw new Error(`Lote ${batchId} não encontrado para a venda.`);
-          if (Number(batch.quantity) < Number(item.quantity)) throw new Error(`Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${item.quantity}`);
+          if (!isSimulation && Number(batch.quantity) < Number(item.quantity) &&
+              !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw new Error(`Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${item.quantity}`);
         }
       }
       const [insertedSale]: any[] = await database.insert(sales).values({ ...sale, id: sharedSaleId } as any).returning();
@@ -922,7 +946,7 @@ export class DatabaseStorage implements IStorage {
         paymentTotal: paymentsWithSaleId.reduce((sum, payment) => sum + Number(payment.amount || 0), 0),
       });
 
-      for (const item of items) {
+      for (const item of isSimulation ? [] : items) {
         // Itens vindos do catálogo Produto → Lote usam um ID virtual
         // (500000 + batch.id) no PDV. A tabela antiga `inventory` não
         // conhece esse ID, então a baixa precisa atingir o lote real.
@@ -940,7 +964,7 @@ export class DatabaseStorage implements IStorage {
             throw new Error(`Lote ${batchId} não encontrado para a venda #${insertedSale.id}`);
           }
 
-          if (batch.quantity < item.quantity) {
+          if (batch.quantity < item.quantity && !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) {
             throw new Error(
               `Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${item.quantity}`
             );
@@ -992,7 +1016,8 @@ export class DatabaseStorage implements IStorage {
         }
 
         if (inventoryItem) {
-          if (Number(inventoryItem.quantity) < Number(item.quantity)) throw new Error(`Estoque insuficiente para o item ${inventoryItem.id}: disponível ${inventoryItem.quantity}, solicitado ${item.quantity}`);
+          if (Number(inventoryItem.quantity) < Number(item.quantity) &&
+              !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw new Error(`Estoque insuficiente para o item ${inventoryItem.id}: disponível ${inventoryItem.quantity}, solicitado ${item.quantity}`);
           await database.update(inventory)
             .set({ 
               quantity: inventoryItem.quantity - item.quantity,
@@ -1024,7 +1049,7 @@ export class DatabaseStorage implements IStorage {
         pix: "PIX",
         credit_internal: "Crédito Interno",
       };
-      for (const payment of paymentsData) {
+      for (const payment of isSimulation ? [] : paymentsData) {
         const method = String(payment.method);
         const amount = Number(payment.amount || 0);
         if (amount <= 0) continue;
@@ -1035,8 +1060,14 @@ export class DatabaseStorage implements IStorage {
           category: method === "credit_internal" ? "contas_a_receber" : "vendas",
           description: `Venda PDV #${insertedSale.id} — ${label}`,
           amount,
+          enterpriseId: (sale as any).enterpriseId ?? null,
+          cashRegisterId: sale.cashRegisterId ?? null,
+          sourceType: "sale",
+          sourceId: insertedSale.id,
+          method,
+          affectsResult: 1,
           createdAt: new Date()
-        });
+        } as any);
       }
       runtimeEvent("sale-financial-transaction", `Receita financeira da venda #${insertedSale.id} gravada`, {
         phase: "finance", saleId: insertedSale.id, amount: insertedSale.totalAmount, category: "vendas",
@@ -1195,9 +1226,17 @@ export class DatabaseStorage implements IStorage {
         };
         // O cancelamento estorna cada componente separadamente, preservando
         // a composição original da venda no Financeiro.
+        const alreadyReversed = (() => {
+          try {
+            const rows = localSqlite.exec(
+              "SELECT method, COALESCE(SUM(amount_cents),0) FROM sale_reversals WHERE sale_id=? GROUP BY method",
+              [id])[0]?.values || [];
+            return new Map(rows.map((r: any[]) => [String(r[0]), Number(r[1])]));
+          } catch { return new Map<string, number>(); }
+        })();
         for (const payment of salePayments) {
           const method = String(payment.method);
-          const amount = Number(payment.amount || 0);
+          const amount = Number(payment.amount || 0) - (alreadyReversed.get(method) || 0);
           if (amount <= 0) continue;
           const label = paymentLabels[method] || method;
           await transaction.insert(transactions).values({
@@ -1206,8 +1245,14 @@ export class DatabaseStorage implements IStorage {
             category: method === "credit_internal" ? "contas_a_receber" : "vendas",
             description: `ESTORNO: Venda PDV #${id} — ${label}`,
             amount,
+            enterpriseId: (sale as any).enterpriseId ?? null,
+            cashRegisterId: sale.cashRegisterId ?? null,
+            sourceType: "sale_cancel",
+            sourceId: id,
+            method,
+            affectsResult: 1,
             createdAt: new Date()
-          });
+          } as any);
         }
         runtimeEvent("sale-cancelled", `Venda #${id} cancelada e estorno financeiro gravado`, {
           phase: "sale", saleId: id, amount: sale.totalAmount,
@@ -1217,7 +1262,7 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async getTransactions(filters: { startDate?: Date; endDate?: Date; businessType?: string }): Promise<Transaction[]> {
+  async getTransactions(filters: { startDate?: Date; endDate?: Date }): Promise<Transaction[]> {
     this.logAction("Consulta financeiro");
     let conditions = [];
     if (filters.startDate) {
@@ -1226,10 +1271,9 @@ export class DatabaseStorage implements IStorage {
     if (filters.endDate) {
       conditions.push(lte(transactions.createdAt, filters.endDate));
     }
-    if (filters.businessType) {
-      conditions.push(eq(transactions.businessType, filters.businessType));
-    }
-    
+    // Sem filtro businessType (P0 dados zerados): o rótulo gravado na venda
+    // nem sempre é "outro"; escopo por empresa entra com enterprise_id (P1).
+
     return await db.select()
       .from(transactions)
       .where(conditions.length > 0 ? and(...conditions) : undefined)
@@ -1796,8 +1840,22 @@ export class DatabaseStorage implements IStorage {
     if (neonDb) {
       const [created] = await neonDb.insert(products).values(clean as any).returning();
       if (!created) throw new Error("Neon não retornou o produto recém-criado.");
+      // P0: PDV/estoque leem o SQLite — produto só no Neon some da tela.
+      // Espelha local com o mesmo id e compensa no Neon se o espelho falhar.
+      try {
+        writeLocal(Number(created.id));
+        persistLocalSqlite();
+      } catch (localError) {
+        try {
+          await neonDb.delete(products).where(eq(products.id, Number(created.id)));
+        } catch (rollbackError) {
+          console.error("[DB CONSISTENCY] Falha ao reverter produto no Neon após falha local:", rollbackError);
+        }
+        throw new Error(`Falha ao espelhar produto ID ${created.id} no SQLite local.`, { cause: localError });
+      }
       scheduleAutoBackup();
-      return created as Product;
+      const [localProduct] = await db.select().from(products).where(eq(products.id, Number(created.id)));
+      return (localProduct || created) as Product;
     }
 
     let productId: number;

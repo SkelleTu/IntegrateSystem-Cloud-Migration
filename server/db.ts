@@ -915,7 +915,7 @@ export async function ensureAuditTriggers() {
           ELSE 'delete'
         END,
         CASE
-          WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register') THEN 'caixa'
+          WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state') THEN 'caixa'
           WHEN TG_TABLE_NAME IN ('products','batches','batch_logs','inventory','inventory_logs','inventory_restocks','stock_snapshots') THEN 'estoque'
           WHEN TG_TABLE_NAME IN ('transactions') THEN 'financeiro'
           WHEN TG_TABLE_NAME IN ('nfce','fiscal_settings') THEN 'fiscal'
@@ -941,7 +941,8 @@ export async function ensureAuditTriggers() {
       FOREACH t IN ARRAY ARRAY[
         'users','enterprises','cash_register','sales','sale_items','payments','transactions',
         'inventory','inventory_logs','inventory_restocks','products','batches','batch_logs',
-        'stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services'
+        'stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services',
+        'cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state'
       ] LOOP
         IF to_regclass(t) IS NOT NULL THEN
           EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I', t, t);
@@ -1410,7 +1411,7 @@ export async function verifyNeonInBackground(): Promise<void> {
           NULLIF(current_setting('aura.enterprise_id',true),'')::INTEGER,
           NULLIF(current_setting('aura.actor_user_id',true),'')::INTEGER,
           lower(TG_OP),
-          CASE WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register') THEN 'caixa'
+          CASE WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state') THEN 'caixa'
                WHEN TG_TABLE_NAME IN ('products','batches','batch_logs','inventory','inventory_logs','inventory_restocks','stock_snapshots') THEN 'estoque'
                WHEN TG_TABLE_NAME='transactions' THEN 'financeiro'
                WHEN TG_TABLE_NAME IN ('nfce','fiscal_settings') THEN 'fiscal'
@@ -1428,7 +1429,7 @@ export async function verifyNeonInBackground(): Promise<void> {
       DO $do$
       DECLARE t TEXT;
       BEGIN
-        FOREACH t IN ARRAY ARRAY['users','enterprises','cash_register','sales','sale_items','payments','transactions','inventory','inventory_logs','inventory_restocks','products','batches','batch_logs','stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services'] LOOP
+        FOREACH t IN ARRAY ARRAY['users','enterprises','cash_register','sales','sale_items','payments','transactions','inventory','inventory_logs','inventory_restocks','products','batches','batch_logs','stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state'] LOOP
           EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I',t,t);
           EXECUTE format('CREATE TRIGGER aura_audit_%I AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION aura_audit_row_change()',t,t);
         END LOOP;

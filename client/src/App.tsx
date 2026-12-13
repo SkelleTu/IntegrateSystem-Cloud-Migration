@@ -5,6 +5,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useUser } from "@/hooks/use-auth";
+import { PlatformStateProvider } from "@/components/cashier/PlatformStateProvider";
 import { Loader2 } from "lucide-react";
 
 import LandingPage from "@/pages/LandingPage";
@@ -328,7 +329,9 @@ export default function App() {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <TourProvider>
-          <AppContent />
+          <PlatformStateProvider>
+            <AppContent />
+          </PlatformStateProvider>
           <TourEngine />
         </TourProvider>
       </TooltipProvider>

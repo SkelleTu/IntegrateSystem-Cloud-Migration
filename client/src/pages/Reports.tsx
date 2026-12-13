@@ -22,12 +22,13 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useAuth } from "@/hooks/use-auth";
+import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvider";
 
 
 function AuditTimeline({ dateRange }: { dateRange: { start: string; end: string } }) {
   const [module,setModule]=useState(""); const [status,setStatus]=useState(""); const [action,setAction]=useState(""); const [q,setQ]=useState(""); const [hourStart,setHourStart]=useState(""); const [hourEnd,setHourEnd]=useState("");
   const p=new URLSearchParams({start:dateRange.start,end:dateRange.end,limit:"500"}); if(module)p.set("module",module); if(status)p.set("status",status); if(action)p.set("action",action); if(q)p.set("q",q); if(hourStart)p.set("hourStart",hourStart); if(hourEnd)p.set("hourEnd",hourEnd);
-  const {data=[],isLoading}=useQuery<any[]>({queryKey:["/api/audit/events",p.toString()],queryFn:async()=>{const r=await fetch("/api/audit/events?"+p.toString());if(!r.ok)throw new Error("Falha");return r.json();},refetchInterval:15000});
+  const {data=[],isLoading,error:auditError}=useQuery<any[]>({queryKey:["/api/audit/events",p.toString()],queryFn:async()=>{const r=await fetch("/api/audit/events?"+p.toString());if(!r.ok){const b=await r.json().catch(()=>({}));throw new Error(b.message||("Falha na auditoria ("+r.status+")"));}return r.json();},refetchInterval:15000});
   return <div className="space-y-5">
     <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
       <select value={module} onChange={e=>setModule(e.target.value)} className="bg-black border border-white/10 rounded-lg h-10 px-3 text-xs font-bold text-white"><option value="">Todos os setores</option><option value="caixa">Caixa</option><option value="estoque">Estoque</option><option value="financeiro">Financeiro</option><option value="fiscal">Fiscal</option><option value="administracao">Administração</option></select>
@@ -37,7 +38,7 @@ function AuditTimeline({ dateRange }: { dateRange: { start: string; end: string 
       <input type="time" value={hourEnd} onChange={e=>setHourEnd(e.target.value)} className="bg-black border border-white/10 rounded-lg h-10 px-3 text-xs font-bold text-white [color-scheme:dark]"/>
       <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Produto, protocolo, ID..." className="bg-black border border-white/10 rounded-lg h-10 px-3 text-xs font-bold text-white"/>
     </div>
-    {isLoading?<div className="py-10 text-center text-primary font-black uppercase text-xs">Carregando auditoria...</div>:data.length===0?<div className="py-10 text-center text-zinc-600 font-black uppercase text-xs">Nenhum evento encontrado</div>:<div className="space-y-2 max-h-[650px] overflow-y-auto pr-2">{data.map((e:any)=><div key={e.id} className="rounded-xl border border-white/5 bg-black/30 p-4"><div className="flex gap-4"><div className="w-9 h-9 rounded-full bg-white/5 flex items-center justify-center shrink-0"><History className="w-4 h-4 text-primary"/></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><span className="text-white font-black text-xs">{new Date(e.occurredAt).toLocaleDateString("pt-BR")}</span><span className="text-primary font-black text-xs">{new Date(e.occurredAt).toLocaleTimeString("pt-BR",{hour12:false})}</span><Badge className="bg-white/10 text-white border-white/10 text-[8px] uppercase">{e.module}</Badge><Badge className={e.status==="deleted"?"bg-red-500/15 text-red-300":"bg-emerald-500/10 text-emerald-300"}>{e.status==="deleted"?"DELETADO":e.action==="cancelled"||e.status==="cancelled"?"CANCELADO":e.action==="reversed"||e.status==="reversed"?"ESTORNADO":e.action==="create"||e.action==="insert"?"CRIADO":e.action==="update"?"ALTERADO":"REGISTRADO"}</Badge></div><p className="text-zinc-300 font-bold text-xs mt-2">{e.entityType} #{e.entityId||"—"}</p><p className="text-zinc-500 text-[10px] mt-1">{e.actorUserId?"Usuário #"+e.actorUserId:"Registro automático do sistema"}{e.details?" · "+String(e.details).slice(0,220):""}</p></div></div></div>)}</div>}
+    {auditError?<div className="py-10 text-center text-red-400 font-black uppercase text-xs">Falha ao consultar a auditoria: {String((auditError as Error)?.message||auditError)}</div>:isLoading?<div className="py-10 text-center text-primary font-black uppercase text-xs">Carregando auditoria...</div>:data.length===0?<div className="py-10 text-center text-zinc-600 font-black uppercase text-xs">Nenhum evento encontrado</div>:<div className="space-y-2 max-h-[650px] overflow-y-auto pr-2">{data.map((e:any)=><div key={e.id} className="rounded-xl border border-white/5 bg-black/30 p-4"><div className="flex gap-4"><div className="w-9 h-9 rounded-full bg-white/5 flex items-center justify-center shrink-0"><History className="w-4 h-4 text-primary"/></div><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><span className="text-white font-black text-xs">{new Date(e.occurredAt).toLocaleDateString("pt-BR")}</span><span className="text-primary font-black text-xs">{new Date(e.occurredAt).toLocaleTimeString("pt-BR",{hour12:false})}</span><Badge className="bg-white/10 text-white border-white/10 text-[8px] uppercase">{e.module}</Badge><Badge className={e.status==="deleted"?"bg-red-500/15 text-red-300":"bg-emerald-500/10 text-emerald-300"}>{e.status==="deleted"?"DELETADO":e.action==="cancelled"||e.status==="cancelled"?"CANCELADO":e.action==="reversed"||e.status==="reversed"?"ESTORNADO":e.action==="create"||e.action==="insert"?"CRIADO":e.action==="update"?"ALTERADO":"REGISTRADO"}</Badge></div><p className="text-zinc-300 font-bold text-xs mt-2">{e.entityType} #{e.entityId||"—"}</p><p className="text-zinc-500 text-[10px] mt-1">{e.actorUserId?"Usuário #"+e.actorUserId:"Registro automático do sistema"}{e.details?" · "+String(e.details).slice(0,220):""}</p></div></div></div>)}</div>}
   </div>
 }
 
@@ -45,29 +46,46 @@ export default function Reports() {
   const { toast } = useToast();
   const [, setLocation] = useLocation();
   const { user } = useAuth();
+  const platform = usePlatformStateContext();
   const businessToday = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  const [dateRange, setDateRange] = useState<{ start: string; end: string }>({ start: businessToday, end: businessToday });
+  const thirtyDaysAgo = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() - 29 * 86400000));
+  const savedFilters = platform.state.filters["/relatorios"] ?? {};
+  const [dateRange, setDateRangeState] = useState<{ start: string; end: string }>({
+    start: typeof savedFilters.start === "string" ? savedFilters.start : thirtyDaysAgo,
+    end: typeof savedFilters.end === "string" ? savedFilters.end : businessToday,
+  });
+  const setDateRange = (updater: any) => {
+    setDateRangeState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      platform.updateFilters("/relatorios", { start: next.start, end: next.end });
+      return next;
+    });
+  };
 
   const [saleToCancel, setSaleToCancel] = useState<number | null>(null);
   const isAuthorizedToCancel = user?.role === "owner" || user?.role === "admin" || user?.masterAccessAuthorized === true;
   const [expandedRegister, setExpandedRegister] = useState<number | null>(null);
 
-  const { data: sales, isLoading: isLoadingSales } = useQuery<Sale[]>({
+  const { data: sales, isLoading: isLoadingSales, error: salesError } = useQuery<Sale[]>({
     queryKey: ["/api/sales", dateRange.start, dateRange.end],
     queryFn: async () => {
       const start = dateRange.start ? `${dateRange.start}T00:00:00.000-03:00` : "";
       const end = dateRange.end ? `${dateRange.end}T23:59:59.999-03:00` : "";
       const res = await fetch(`/api/sales?start=${start}&end=${end}`);
-      if (!res.ok) return [];
+      if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver vendas." : `Falha ao buscar vendas (${res.status}).`);
       return res.json();
     }
   });
 
-  const { data: registers, isLoading: isLoadingRegisters } = useQuery<(CashRegister & { sales?: (Sale & { items: SaleItem[], payments: Payment[] })[] })[]>({
+  const { data: registers, isLoading: isLoadingRegisters, error: registersError } = useQuery<(CashRegister & { sales?: (Sale & { items: SaleItem[], payments: Payment[] })[] })[]>({
     queryKey: ["/api/cash-registers/history", dateRange.start, dateRange.end],
     queryFn: async () => {
-      const res = await fetch(`/api/cash-registers/history?start=${dateRange.start}&end=${dateRange.end}`);
-      if (!res.ok) return [];
+      // Fim do dia explícito: sem isto, `new Date(end)` é meia-noite UTC do
+      // início do dia final e os caixas de hoje somem da lista.
+      const start = `${dateRange.start}T00:00:00.000-03:00`;
+      const end = `${dateRange.end}T23:59:59.999-03:00`;
+      const res = await fetch(`/api/cash-registers/history?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&limit=50`);
+      if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver o histórico de caixas." : `Falha ao buscar caixas (${res.status}).`);
       return res.json();
     }
   });
@@ -146,6 +164,13 @@ export default function Reports() {
           </div>
         </div>
       </header>
+
+      {(salesError || registersError) && (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm font-bold text-red-300">
+          {[salesError, registersError].filter(Boolean).map((e: any) => String(e?.message || e)).join(" · ")}
+          {" "}Os valores abaixo podem estar incompletos — isto não é zero.
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
         <Card className="bg-zinc-900 border-white/10 shadow-2xl relative overflow-hidden group">

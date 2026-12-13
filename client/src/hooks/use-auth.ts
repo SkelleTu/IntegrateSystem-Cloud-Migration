@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@shared/routes";
 import type { LoginRequest } from "@shared/schema";
+import { flushPlatformState } from "@/hooks/use-platform-state";
 
 export function useAuth() {
   const { data: user, isLoading, error } = useUser();
@@ -100,12 +101,14 @@ export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async () => {
-      await fetch(api.auth.logout.path, { 
+      await flushPlatformState(); // salva o rascunho ANTES de matar a sessão
+      await fetch(api.auth.logout.path, {
         method: api.auth.logout.method,
-        credentials: "include" 
+        credentials: "include"
       });
     },
     onSuccess: () => {
+      queryClient.clear(); // outro usuário no mesmo aparelho não vê cache alheio
       queryClient.setQueryData([api.auth.me.path], null);
     },
   });

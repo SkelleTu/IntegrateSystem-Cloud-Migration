@@ -86,29 +86,71 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { requestMasterAuthorization } from "@/lib/masterAccess";
-import { Loader2, Plus, Minus, ShoppingCart, Banknote, CreditCard, QrCode, ArrowLeft, Landmark, Search, Package, Printer, Image as ImageIcon, Play, RotateCw, Maximize, Flame, LayoutGrid, List } from "lucide-react";
+import { Loader2, Plus, Minus, ShoppingCart, CreditCard, ArrowLeft, Landmark, Search, Package, Printer, Image as ImageIcon, Play, RotateCw, Maximize, Flame, LayoutGrid, List } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useLocation } from "wouter";
 import auraLogo from "@assets/AURA_1768346008566.png";
 import { Slider } from "@/components/ui/slider";
 import { Label } from "@/components/ui/label";
+import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvider";
+import { CashierOptionsMenu, type CashierOptionAction } from "@/components/cashier/CashierOptionsMenu";
+import { DrawerDialog, DiscountDialog, SuspendSaleDialog, SuspendedSalesDialog, ShiftReportDialog, CashierSettingsDialog } from "@/components/cashier/CashierDialogs";
+import { PaymentComposer } from "@/components/cashier/PaymentComposer";
+import { SaveStatusBadge } from "@/components/cashier/PlatformStateGate";
+import { cashierApi } from "@/features/cashier/cashier-api";
+import { subtotalCents, discountAmountCents, newDraftId } from "@/features/cashier/money";
+import type { CartLineSnapshot, PaymentDraft } from "@/features/cashier/types";
 
 export default function Cashier() {
   const { toast } = useToast();
   const [, setLocation] = useLocation();
-  const [cart, setCart] = useState<{ item: MenuItem; quantity: number }[]>([]);
+  // Rascunho persistido no servidor (platform-state): carrinho, desconto,
+  // pagamentos, cliente, busca e comanda sobrevivem a logout/refresh.
+  const platform = usePlatformStateContext();
+  const draft = platform.state.cashier;
+  const patchDraft = (patch: Partial<typeof draft>) =>
+    platform.update("cashier", (d) => { d.cashier = { ...d.cashier, ...patch }; return d; });
+  const cart = draft.cart.map((l) => ({
+    item: { ...l, id: l.itemId, price: l.unitPriceCents } as unknown as MenuItem,
+    quantity: l.quantity,
+  }));
+  const setCart = (updater: any) => {
+    const next = typeof updater === "function" ? updater(cart) : updater;
+    patchDraft({ cart: next.map((i: any): CartLineSnapshot => ({
+      itemId: i.item.id, name: i.item.name, unitPriceCents: i.item.price,
+      quantity: i.quantity,
+      unitType: (i.item.unitType === "kg" || i.item.unit === "kg") ? "kg" : "unit",
+      barcode: i.item.barcode ?? null, sku: i.item.sku ?? null,
+      imageUrl: i.item.imageUrl ?? null, rotation: i.item.rotation ?? 0,
+      imageScale: i.item.imageScale ?? 100, unit: i.item.unit ?? null,
+      codigoBalanca: i.item.codigoBalanca ?? null,
+      priceUnit: i.item.priceUnit ?? null, packagePrice: i.item.packagePrice ?? null,
+      emLiquidacao: !!i.item.emLiquidacao,
+    })) });
+  };
+  const payments = draft.payments.map((pay) => ({ ...pay, amount: pay.amountCents }));
+  const setPayments = (updater: any) => {
+    const next = typeof updater === "function" ? updater(payments) : updater;
+    patchDraft({ payments: next.map((pay: any): PaymentDraft => {
+      const { amount, ...rest } = pay;
+      return { ...rest, id: rest.id || newDraftId(), amountCents: pay.amountCents ?? amount };
+    }) });
+  };
+  const customerInfo = draft.customer;
+  const setCustomerInfo = (updater: any) =>
+    patchDraft({ customer: typeof updater === "function" ? updater(customerInfo) : updater });
+  const showFiscalFields = draft.showFiscalFields;
+  const setShowFiscalFields = (v: boolean) => patchDraft({ showFiscalFields: v });
+  const searchTicket = draft.searchTicket;
+  const setSearchTicket = (v: string) => patchDraft({ searchTicket: v });
   const [openingAmount, setOpeningAmount] = useState("");
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
-  const [payments, setPayments] = useState<{ method: "cash" | "card" | "pix" | "credit_internal"; amount: number }[]>([]);
   const [currentMethod, setCurrentMethod] = useState<"cash" | "card" | "pix" | "credit_internal" | null>(null);
   const [creditCustomerSearch, setCreditCustomerSearch] = useState("");
   const [selectedCreditCustomer, setSelectedCreditCustomer] = useState<any>(null);
   const [customerAmount, setCustomerAmount] = useState("");
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
-  const [searchTicket, setSearchTicket] = useState("");
-  const [customerInfo, setCustomerInfo] = useState({ name: "", taxId: "", email: "" });
-  const [showFiscalFields, setShowFiscalFields] = useState(false);
 
   const { user, isLoading: isLoadingAuth } = useAuth();
   
@@ -131,8 +173,8 @@ export default function Cashier() {
     queryKey: ["/api/cash-register/open"],
     queryFn: async () => {
       const res = await fetch("/api/cash-register/open");
-      if (res.status === 401) return null;
-      if (!res.ok) return null;
+      if (res.status === 401 || res.status === 404) return null;
+      if (!res.ok) throw new Error(`Falha ao consultar o caixa aberto (${res.status}).`);
       return res.json();
     },
     enabled: !!user,
@@ -168,7 +210,16 @@ export default function Cashier() {
           fetch("/api/products/cashier-items"),
         ]);
 
-        if (menuRes.status === 401 || inventoryRes.status === 401) return [];
+        if (menuRes.status === 401) return [];
+        const failed = [
+          !menuRes.ok && `cardápio (${menuRes.status})`,
+          !inventoryRes.ok && `estoque (${inventoryRes.status})`,
+          !productBatchRes.ok && `produtos/lotes (${productBatchRes.status})`,
+        ].filter(Boolean) as string[];
+        if (failed.length === 3) throw new Error(`Catálogo indisponível: ${failed.join(", ")}.`);
+        if (failed.length > 0) {
+          toast({ title: "Catálogo parcial", description: `Não foi possível carregar: ${failed.join(", ")}. Itens podem estar faltando — não é catálogo vazio.`, variant: "destructive" });
+        }
 
         const menuData = menuRes.ok ? await menuRes.json() : [];
         const inventoryData = inventoryRes.ok ? await inventoryRes.json() : [];
@@ -214,14 +265,15 @@ export default function Cashier() {
         return combined;
       } catch (err) {
         console.error("Error fetching menu items:", err);
-        return [];
+        throw err;
       }
     },
     enabled: !!user,
     staleTime: 300000,
   });
 
-  const [searchTerm, setSearchTerm] = useState("");
+  const searchTerm = draft.searchTerm;
+  const setSearchTerm = (v: string) => patchDraft({ searchTerm: v });
 
   const [weightModalOpen, setWeightModalOpen] = useState(false);
   const [weightInputValue, setWeightInputValue] = useState("");
@@ -358,11 +410,11 @@ export default function Cashier() {
     }
   }, [searchTerm, filteredMenuItems, menuItems, addToCart, toast]);
 
-  const { data: pendingReviews = [] } = useQuery<any[]>({
+  const { data: pendingReviews = [], error: pendingReviewsError } = useQuery<any[]>({
     queryKey: ["/api/cash-register/pending-review"],
     queryFn: async () => {
       const res = await fetch("/api/cash-register/pending-review");
-      if (!res.ok) return [];
+      if (!res.ok) throw new Error(`Falha ao consultar fechamentos pendentes (${res.status}).`);
       return res.json();
     },
     enabled: !!user,
@@ -435,16 +487,14 @@ export default function Cashier() {
         queryClient.invalidateQueries({ queryKey: ["/api/credit-internal/cashier/customers"] }),
       ]);
 
-      setCart([]);
+      patchDraft({ cart: [], payments: [], discount: null, activeSuspendedId: null,
+        customer: { name: "", taxId: "", email: "" }, showFiscalFields: false });
       setPaymentModalOpen(false);
       setConfirmModalOpen(false);
       setCustomerAmount("");
-      setPayments([]);
       setCurrentMethod(null);
-      setCustomerInfo({ name: "", taxId: "", email: "" });
       setSelectedCreditCustomer(null);
       setCreditCustomerSearch("");
-      setShowFiscalFields(false);
       
       toast({ 
         title: "Venda realizada com sucesso!",
@@ -536,13 +586,9 @@ export default function Cashier() {
     }
   });
 
-  const total = useMemo(() => {
-    return cart.reduce((sum, i) => {
-      const price = i.item.price;
-      const itemTotal = price * i.quantity;
-      return sum + Math.round(itemTotal);
-    }, 0);
-  }, [cart]);
+  const subtotal = subtotalCents(draft.cart);
+  const discountCents = discountAmountCents(subtotal, draft.discount);
+  const total = subtotal - discountCents;
 
   const [adjustModalOpen, setAdjustModalOpen] = useState(false);
   const [newOpeningAmount, setNewOpeningAmount] = useState("");
@@ -567,7 +613,7 @@ export default function Cashier() {
     },
   });
 
-  const isAdmin = (register?.userId === 1) || true;
+  const isAdmin = user?.role === "admin" || user?.role === "owner" || user?.masterAccessAuthorized === true;
 
   const adjustMutation = useMutation({
     mutationFn: async (amount: number) => {
@@ -641,15 +687,20 @@ export default function Cashier() {
     }
 
     saleMutation.mutate({
-      sale: { 
+      sale: {
         totalAmount: total,
+        subtotalAmount: subtotal,
+        discount: draft.discount ? { ...draft.discount, amountCents: discountCents } : null,
+        discountAmount: discountCents,
+        discountReason: draft.discount?.reason || null,
+        suspendedSaleId: draft.activeSuspendedId,
         customerName: customerInfo.name || null,
         customerTaxId: customerInfo.taxId || null,
         customerEmail: customerInfo.email || null,
         fiscalStatus: isSimulation ? "simulated" : "pending",
         status: isSimulation ? "simulation" : "completed",
         creditCustomerId: (!isSimulation && payments.some((p: any) => p.method === "credit_internal"))
-          ? selectedCreditCustomer?.id
+          ? (payments.find((p: any) => p.method === "credit_internal")?.creditCustomerId ?? selectedCreditCustomer?.id)
           : null
       },
       items: cart.map(i => {
@@ -665,7 +716,14 @@ export default function Cashier() {
           unitType: isKg ? "kg" : "unit",
         };
       }),
-      payments: isSimulation ? [{ method: "cash", amount: total }] : payments,
+      payments: isSimulation
+        ? [{ method: "cash", amount: total }]
+        : payments.map((p: any) => ({
+            method: p.method, amount: p.amountCents, cardKind: p.cardKind,
+            installments: p.installments, brand: p.brand, authCode: p.authCode,
+            tenderedCents: p.tenderedCents, pixTxid: p.pixTxid,
+            creditCustomerId: p.creditCustomerId,
+          })),
     });
   };
 
@@ -690,6 +748,18 @@ export default function Cashier() {
     );
   }
 
+  if (registerError || menuError) {
+    return (
+      <div className="min-h-screen bg-black flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <p className="text-red-300 font-black uppercase tracking-widest max-w-md">
+          {String(((registerError || menuError) as Error)?.message || "Falha ao iniciar o terminal.")}
+        </p>
+        <p className="text-zinc-500 text-xs font-bold uppercase">Isto não significa caixa fechado nem catálogo vazio.</p>
+        <Button onClick={() => window.location.reload()} variant="outline">Tentar novamente</Button>
+      </div>
+    );
+  }
+
   if (isLoadingRegister || isLoadingFiscal || isLoadingMenu) {
     return (
       <div className="min-h-screen bg-black flex flex-col items-center justify-center gap-4">
@@ -703,6 +773,13 @@ export default function Cashier() {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
         <div className="w-full max-w-lg space-y-4">
+          {pendingReviewsError && (
+            <Card className="bg-red-500/10 border-red-400/40 rounded-2xl">
+              <CardContent className="p-4 text-red-300 text-xs font-black uppercase">
+                {String((pendingReviewsError as Error)?.message || "Falha ao consultar fechamentos pendentes.")}
+              </CardContent>
+            </Card>
+          )}
           {pendingReviews.length > 0 && (
             <Card className="bg-amber-500/10 backdrop-blur-xl border-amber-400/40 shadow-2xl rounded-2xl overflow-hidden">
               <CardContent className="p-5 space-y-4">
@@ -861,6 +938,12 @@ export default function Cashier() {
       setCreditCustomerSearch={setCreditCustomerSearch}
       selectedCreditCustomer={selectedCreditCustomer}
       setSelectedCreditCustomer={setSelectedCreditCustomer}
+      platform={platform}
+      draft={draft}
+      patchDraft={patchDraft}
+      subtotal={subtotal}
+      discountCents={discountCents}
+      isAdmin={isAdmin}
     />
   );
 }
@@ -876,7 +959,8 @@ function CashierContent({
   updateProductAdjustmentMutation, selectedProductForAdjust, adjustProductModalOpen,
   weightModalOpen, setWeightModalOpen, weightInputValue, setWeightInputValue,
   activeItemForWeight, handleWeightSubmit,
-  creditCustomerSearch, setCreditCustomerSearch, selectedCreditCustomer, setSelectedCreditCustomer
+  creditCustomerSearch, setCreditCustomerSearch, selectedCreditCustomer, setSelectedCreditCustomer,
+  platform, draft, patchDraft, subtotal, discountCents, isAdmin
 }: any) {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
@@ -944,7 +1028,18 @@ function CashierContent({
   });
 
   const [simulacaoReal, setSimulacaoReal] = useState(false);
-  const [viewMode, setViewMode] = useState<"cards" | "list">("cards");
+  const settings = platform.state.settings.cashier;
+  const viewMode = settings.viewMode;
+  const setViewMode = (updater: any) => {
+    const next = typeof updater === "function" ? updater(viewMode) : updater;
+    platform.update("settings", (d: any) => { d.settings.cashier = { ...d.settings.cashier, viewMode: next }; return d; });
+  };
+  const [option, setOption] = useState<CashierOptionAction | null>(null);
+  const { data: suspended = [] } = useQuery({
+    queryKey: ["/api/cash-register/suspended-sales"],
+    queryFn: cashierApi.listSuspended,
+    enabled: !!register,
+  });
 
   useEffect(() => {
     if (fiscalSettingsData) {
@@ -1009,10 +1104,36 @@ function CashierContent({
     const finalAmount = Math.min(amount, remaining);
 
     if (currentMethod) {
-      setPayments((prev: any[]) => [...prev, { method: currentMethod, amount: finalAmount }]);
+      setPayments((prev: any[]) => [...prev, {
+        id: newDraftId(), method: currentMethod, amount: finalAmount, amountCents: finalAmount,
+        creditCustomerId: currentMethod === "credit_internal" ? selectedCreditCustomer?.id : undefined,
+        creditCustomerName: currentMethod === "credit_internal" ? selectedCreditCustomer?.full_name : undefined,
+      }]);
       setCustomerAmount("");
       setCurrentMethod(null);
       setPaymentModalOpen(false);
+    }
+  };
+
+  const saveCashierSettings = async (cashierSettings: any) => {
+    platform.update("settings", (d: any) => { d.settings.cashier = cashierSettings; return d; });
+    if (!isAdmin) return; // preferências do operador ficam no estado dele
+    try {
+      const currentRes = await fetch("/api/cashier/settings", { credentials: "include" });
+      if (!currentRes.ok) throw new Error(`config do servidor (${currentRes.status})`);
+      const current = await currentRes.json();
+      const config = { ...current.config,
+        discount: { ...current.config.discount, operatorMaxBps: Math.round(cashierSettings.maxDiscountPercent * 100) },
+        requireMovementReason: cashierSettings.requireDrawerReason,
+        peripherals: { ...current.config.peripherals,
+          drawer: { ...current.config.peripherals.drawer, kickOnCashSale: cashierSettings.openDrawerOnCashSale },
+          printer: { ...current.config.peripherals.printer, autoPrintReceipt: cashierSettings.printReceiptOnSale } } };
+      const res = await apiRequest("PUT", "/api/cashier/settings", { config });
+      if (!res.ok) throw new Error("servidor recusou a configuração");
+    } catch (e: any) {
+      toast({ title: "Configuração salva só neste usuário",
+        description: `Não foi possível sincronizar com a empresa: ${String(e?.message || e).slice(0, 160)}`,
+        variant: "destructive" });
     }
   };
 
@@ -1197,9 +1318,15 @@ function CashierContent({
             </div>
 
                     <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
-                      <div className="flex items-center gap-2 mb-4">
+                      <div className="flex items-center gap-2 mb-4 flex-wrap">
                         <ShoppingCart className="w-4 h-4 text-primary" />
                         <h3 className="text-white font-black uppercase italic text-xs tracking-tighter">Itens no <span className="text-primary">Carrinho</span></h3>
+                        <SaveStatusBadge status={platform.status} />
+                        <div className="ml-auto">
+                          <CashierOptionsMenu registerOpen={!!register} cartEmpty={cart.length === 0}
+                            suspendedCount={suspended.length} canManageDrawer={true}
+                            onAction={(a) => a === "close-register" ? setLocation("/caixa/fechar") : setOption(a)} />
+                        </div>
                       </div>
 
                       {cart.length === 0 ? (
@@ -1281,40 +1408,14 @@ function CashierContent({
                     </div>
 
             <div className="p-3 bg-zinc-900/95 backdrop-blur-xl border-t border-white/10 space-y-2 shrink-0 pb-[50px] lg:pb-[45px]">
-              {payments.length > 0 && (
-                <div className="space-y-1 pb-1 border-b border-white/5">
-                  <p className="text-[8px] font-black uppercase text-zinc-500 tracking-widest leading-none">Pagamentos</p>
-                  {payments.map((p: any, idx: number) => (
-                    <div key={idx} className="flex justify-between items-center bg-white/5 px-2 py-0.5 rounded text-[8px] border border-white/5">
-                      <span className="text-white/60 uppercase font-black italic">
-                        {p.method === "cash" ? "DINHEIRO" : p.method === "card" ? "CARTÃO" : p.method === "pix" ? "PIX" : p.method === "credit_internal" ? "CRÉDITO INTERNO" : p.method}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <span className="text-primary font-black">R$ {(p.amount / 100).toFixed(2)}</span>
-                        <Button variant="ghost" size="icon" className="h-3.5 w-3.5 text-red-500 hover:bg-red-500/10 p-0" onClick={() => removePayment(idx)}>
-                          <Minus className="w-2 h-2" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                  <div className="flex justify-between items-center px-1">
-                    <span className="text-white/40 uppercase font-black text-[8px] italic">Total distribuído</span>
-                    <span className="text-white font-black text-[10px]">R$ {(totalPaid / 100).toFixed(2)}</span>
-                  </div>
-                  {remainingTotal > 0 && (
-                    <div className="flex justify-between items-center px-1">
-                      <span className="text-red-500/60 uppercase font-black text-[8px] italic">Falta pagar</span>
-                      <span className="text-red-500 font-black text-[10px]">R$ {(remainingTotal / 100).toFixed(2)}</span>
-                    </div>
-                  )}
-                  {remainingTotal === 0 && payments.length > 1 && (
-                    <div className="flex justify-between items-center px-1">
-                      <span className="text-green-400/70 uppercase font-black text-[8px] italic">Pagamento misto</span>
-                      <span className="text-green-400 font-black text-[10px]">CONFIRMADO</span>
-                    </div>
-                  )}
-                </div>
-              )}
+              <PaymentComposer totalCents={total} payments={draft.payments} settings={settings}
+                onChange={(next) => patchDraft({ payments: next })}
+                onRequestCreditInternal={(amountCents) => {
+                  if (cart.length === 0) { toast({ title: "Carrinho Vazio", variant: "destructive" }); return; }
+                  setCurrentMethod("credit_internal");
+                  setCustomerAmount((amountCents / 100).toFixed(2));
+                  setPaymentModalOpen(true);
+                }} />
 
               <AnimatePresence>
                 {showFiscalFields && (
@@ -1341,6 +1442,12 @@ function CashierContent({
                 )}
               </AnimatePresence>
 
+              {discountCents > 0 && (
+                <div className="space-y-0.5 text-[10px] font-black uppercase">
+                  <div className="flex justify-between"><span className="text-zinc-500">Subtotal</span><span className="text-white">R$ {(subtotal / 100).toFixed(2)}</span></div>
+                  <div className="flex justify-between"><span className="text-zinc-500">Desconto{draft.discount?.reason ? ` (${draft.discount.reason})` : ""}</span><span className="text-amber-400">- R$ {(discountCents / 100).toFixed(2)}</span></div>
+                </div>
+              )}
               <div className="flex items-end justify-between">
                 <span className="text-white/40 font-black uppercase text-[8px] tracking-[0.2em] pb-0.5">Total Geral</span>
                 <span className="text-primary text-2xl font-black italic tracking-tighter drop-shadow-[0_0_10px_rgba(0,229,255,0.3)] leading-none">
@@ -1348,52 +1455,14 @@ function CashierContent({
                 </span>
               </div>
 
-              <div className="grid grid-cols-5 gap-1.5 pt-1">
-                <Button 
-                  variant="outline" 
-                  className={`flex flex-col items-center justify-center h-14 border-white/10 transition-all gap-1 group relative overflow-hidden ${showFiscalFields ? 'bg-primary/20 text-primary border-primary/50' : 'bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5'}`} 
-                  onClick={handleFiscalToggle}
-                >
-                  <Landmark className={`w-4 h-4 transition-transform group-hover:scale-110 ${showFiscalFields ? 'text-primary' : 'text-white/40'}`} />
-                  <span className="text-[8px] font-black uppercase tracking-wider">CPF</span>
-                </Button>
-                <Button 
-                  variant="outline" 
-                  className="flex flex-col items-center justify-center h-14 border-white/10 bg-zinc-900/50 text-white hover:border-green-500/50 hover:bg-green-500/5 transition-all gap-1 group" 
-                  disabled={remainingTotal <= 0} 
-                  onClick={() => handlePayment('cash')}
-                >
-                  <Banknote className="w-4 h-4 text-green-500/60 group-hover:text-green-500 transition-transform group-hover:scale-110" />
-                  <span className="text-[8px] font-black uppercase tracking-wider text-white/60 group-hover:text-white">DIN</span>
-                </Button>
-                <Button 
-                  variant="outline" 
-                  className="flex flex-col items-center justify-center h-14 border-white/10 bg-zinc-900/50 text-white hover:border-blue-500/50 hover:bg-blue-500/5 transition-all gap-1 group" 
-                  disabled={remainingTotal <= 0} 
-                  onClick={() => handlePayment('card')}
-                >
-                  <CreditCard className="w-4 h-4 text-blue-500/60 group-hover:text-blue-500 transition-transform group-hover:scale-110" />
-                  <span className="text-[8px] font-black uppercase tracking-wider text-white/60 group-hover:text-white">CART</span>
-                </Button>
-                <Button 
-                  variant="outline" 
-                  className="flex flex-col items-center justify-center h-14 border-white/10 bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5 transition-all gap-1 group" 
-                  disabled={remainingTotal <= 0} 
-                  onClick={() => handlePayment('pix')}
-                >
-                  <QrCode className="w-4 h-4 text-primary/60 group-hover:text-primary transition-transform group-hover:scale-110" />
-                  <span className="text-[8px] font-black uppercase tracking-wider text-white/60 group-hover:text-white">PIX</span>
-                </Button>
-                <Button 
-                  variant="outline" 
-                  className="flex flex-col items-center justify-center h-14 border-white/10 bg-zinc-900/50 text-white hover:border-purple-500/50 hover:bg-purple-500/5 transition-all gap-1 group" 
-                  disabled={remainingTotal <= 0} 
-                  onClick={() => handlePayment('credit_internal')}
-                >
-                  <CreditCard className="w-4 h-4 text-purple-400/70 group-hover:text-purple-400 transition-transform group-hover:scale-110" />
-                  <span className="text-[8px] font-black uppercase tracking-wider text-white/60 group-hover:text-white">CRÉDITO</span>
-                </Button>
-              </div>
+              <Button
+                variant="outline"
+                className={`w-full flex items-center justify-center h-10 border-white/10 transition-all gap-2 rounded-xl ${showFiscalFields ? 'bg-primary/20 text-primary border-primary/50' : 'bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5'}`}
+                onClick={handleFiscalToggle}
+              >
+                <Landmark className="w-4 h-4" />
+                <span className="text-[9px] font-black uppercase tracking-wider">Identificação NFC-e (CPF/CNPJ)</span>
+              </Button>
 
               <Button 
                 className="w-full h-12 bg-primary text-black font-black uppercase italic text-sm rounded-lg shadow-[0_0_20px_rgba(0,229,255,0.2)] hover:scale-[1.01] active:scale-95 transition-all" 
@@ -1406,6 +1475,29 @@ function CashierContent({
           </div>
         </div>
       </div>
+
+      <DrawerDialog kind={option === "open-drawer" ? "abertura_manual" : option === "sangria" ? "sangria" : option === "suprimento" ? "suprimento" : null}
+        open={["open-drawer", "sangria", "suprimento"].includes(option ?? "")}
+        onOpenChange={(o) => !o && setOption(null)} requireReason={settings.requireDrawerReason} />
+      <DiscountDialog open={option === "discount"} onOpenChange={(o) => !o && setOption(null)}
+        subtotalCents={subtotal} current={draft.discount} settings={settings} isAdmin={isAdmin}
+        onApply={(discount) => patchDraft({ discount })} />
+      <SuspendSaleDialog open={option === "suspend"} onOpenChange={(o) => !o && setOption(null)}
+        onSuspend={async (label) => {
+          await cashierApi.suspendSale(label, { ...draft, registerId: register?.id ?? null });
+          patchDraft({ cart: [], payments: [], discount: null, activeSuspendedId: null,
+            customer: { name: "", taxId: "", email: "" } });
+          queryClient.invalidateQueries({ queryKey: ["/api/cash-register/suspended-sales"] });
+        }} />
+      <SuspendedSalesDialog open={option === "resume"} onOpenChange={(o) => !o && setOption(null)}
+        resumeDisabledReason={cart.length > 0 ? "Suspenda ou esvazie a venda atual antes de retomar outra." : null}
+        onResume={(sale) => patchDraft({ ...sale.draft, activeSuspendedId: sale.id })} />
+      <ShiftReportDialog mode={option === "leitura-x" ? "x" : option === "reducao-z" ? "z" : option === "shift-report" ? "report" : null}
+        open={["leitura-x", "reducao-z", "shift-report"].includes(option ?? "")}
+        onOpenChange={(o) => !o && setOption(null)}
+        onClosed={() => queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] })} />
+      <CashierSettingsDialog open={option === "settings"} onOpenChange={(o) => !o && setOption(null)}
+        settings={settings} onSave={saveCashierSettings} />
 
       {/* Weight Input Modal */}
       <Dialog open={weightModalOpen} onOpenChange={setWeightModalOpen}>
