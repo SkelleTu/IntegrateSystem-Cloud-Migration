@@ -35,5 +35,6 @@
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
     "shortcutName": "Aura System"
-  }
+  },
+  "publish": null
 }
