@@ -83,3 +83,17 @@ Muse (cérebro/espelho)  ──conexão de SAÍDA──▶ gateway (MCP/OAuth, p
 - Meta R$ 50/mês com 12 h/dia: gateway request-based scale-to-zero + polling
   enxuto; caixa, terminal e persistência (checkpoint Drive, réplicas
   Neon/Supabase, estado íntegro ao relogar) preservados sem alteração.
+
+## Isolamento estrito da URL pública (Victor 13/12 15:00)
+
+Somente a página/plataforma Aura participa da integração de URL pública.
+Todo o resto continua separado: nenhum outro dado, arquivo, conta ou função
+do Muse fica acessível por essa URL — nem workspace, memória, chats, outras
+contas conectadas ou ferramentas. O gateway expõe apenas as rotas da própria
+Aura (auth/sync/fiscal/terminal/APIs dela, com login dela); a sincronização
+do Muse é conexão de saída dele para o gateway, sem abrir caminho inverso
+para o ambiente do Muse.
+
+Verificação de isolamento: acessar a URL pública sem login só mostra
+landing/login da Aura; nenhuma rota dela lista ou entrega arquivo/dado fora
+da plataforma; instaladores só falam com a origem da Aura.
