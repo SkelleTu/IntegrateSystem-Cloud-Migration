@@ -1047,6 +1047,43 @@ export async function setupDatabase() {
     "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'barber'",
     "ALTER TABLE users ADD COLUMN fingerprint_id TEXT",
     "ALTER TABLE users ADD COLUMN enterprise_id INTEGER",
+    // Caixa completo (PR #25): colunas novas de shared/schema.ts precisam da
+    // migração aqui — verify-db-schema.mjs só lê shared/schema.ts + server/db.ts
+    // (os ALTERs de server/cashier-schema.ts não contam p/ a paridade) e esta
+    // lista também alimenta as migrações remotas do Turso. Tipos/defaults
+    // idênticos aos SQLITE_ALTERS de server/cashier-schema.ts; duplicate
+    // column é tolerado acima e o remoto só aplica as que faltam.
+    "ALTER TABLE cash_register ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN terminal_id INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN expected_amount INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN counted_breakdown TEXT",
+    "ALTER TABLE cash_register ADD COLUMN z_sequence INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN notes TEXT",
+    "ALTER TABLE sales ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE sales ADD COLUMN terminal_id INTEGER",
+    "ALTER TABLE sales ADD COLUMN gross_amount INTEGER",
+    "ALTER TABLE sales ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sales ADD COLUMN discount_reason TEXT",
+    "ALTER TABLE sales ADD COLUMN discount_authorized_by INTEGER",
+    "ALTER TABLE sale_items ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE payments ADD COLUMN fee_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN net_amount INTEGER",
+    "ALTER TABLE payments ADD COLUMN brand TEXT",
+    "ALTER TABLE payments ADD COLUMN installments INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN authorization_code TEXT",
+    "ALTER TABLE payments ADD COLUMN nsu TEXT",
+    "ALTER TABLE payments ADD COLUMN tendered_amount INTEGER",
+    "ALTER TABLE payments ADD COLUMN change_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN card_kind TEXT",
+    "ALTER TABLE payments ADD COLUMN pix_txid TEXT",
+    "ALTER TABLE payments ADD COLUMN credit_customer_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN cash_register_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN source_type TEXT",
+    "ALTER TABLE transactions ADD COLUMN source_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN method TEXT",
+    "ALTER TABLE transactions ADD COLUMN affects_result INTEGER NOT NULL DEFAULT 1",
   ];
   for (const migration of localMigrations) {
     try {
