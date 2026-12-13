@@ -31,7 +31,6 @@ import {
   terminalDbAvailable,
 } from "./db.js";
 import {
-  derivBalance,
   derivBuy,
   derivListAccounts,
   derivProposal,
@@ -39,7 +38,6 @@ import {
   derivSell,
 } from "./deriv.js";
 import {
-  binanceAccount,
   binanceKlines,
   binanceOrder,
   binanceTicker,
@@ -49,6 +47,11 @@ import {
   recommendedFromBankroll,
   stakeForSignal,
 } from "./autoConfig.js";
+import {
+  cachedCurrentBankroll,
+  currentBankroll,
+  invalidateBankroll,
+} from "./bankroll.js";
 import {
   analyzeTimeframes,
   binanceSymbol,
@@ -365,8 +368,9 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
   let bankroll: number | null = null;
   let dailyLossLimit: number | null = null;
   if (settings) {
+    // Fonte única (bankroll.ts): mesma banca de settings/metas.
     bankroll = settings.autoConfig
-      ? await cachedBankroll(userId)
+      ? (await cachedCurrentBankroll(Number(userId)))?.balance ?? null
       : settings.capital;
     const recommended = recommendedFromBankroll(bankroll, settings.riskPct);
     dailyLossLimit = recommended.dailyLossLimit;
@@ -497,77 +501,6 @@ interface ExecutionOutcome {
   contractIds: string[];
   multiplier: number | null;
   detail: string;
-}
-
-/**
- * Banca atual ao vivo da conta selecionada do usuário (isolada por user_id):
- * Deriv = saldo da conta selecionada; Binance = USDT livre. `prefer` segue a
- * corretora de execução do ativo (SOL só Binance). Sem saldo legível/zerado
- * retorna null — aguardando banca, nunca inventar valor.
- */
-async function fetchBankroll(
-  derivCred: DerivCredential | null,
-  binanceCred: BinanceCredential | null,
-  prefer: "deriv" | "binance" = "deriv",
-): Promise<{ balance: number; broker: "deriv" | "binance" } | null> {
-  const fromDeriv = async (): Promise<number | null> => {
-    if (!derivCred) return null;
-    try {
-      const accountId = await resolveDerivAccount(derivCred);
-      if (!accountId) return null;
-      const fn = derivBalance as AnyFn;
-      const result =
-        fn.length >= 3
-          ? await fn(derivCred.pat, derivCred.appId, accountId)
-          : await fn(derivCred.pat, derivCred.appId);
-      const record = asRecord(result);
-      const balance =
-        pickNumber(record, ["balance", "amount"]) ??
-        pickNumber(asRecord(record.balance), ["balance", "amount"]);
-      return balance !== null && balance > 0 ? balance : null;
-    } catch {
-      return null;
-    }
-  };
-  const fromBinance = async (): Promise<number | null> => {
-    if (!binanceCred) return null;
-    try {
-      const result = await binanceAccount(binanceCred.apiKey, binanceCred.apiSecret, binanceCred.testnet);
-      const record = asRecord(result);
-      const balances = Array.isArray(record.balances) ? (record.balances as Row[]) : [];
-      const usdt = balances.find((b) => pickString(asRecord(b), ["asset"]) === "USDT");
-      const free = usdt ? pickNumber(asRecord(usdt), ["free"]) : null;
-      if (free !== null && free > 0) return free;
-      const total = pickNumber(record, ["totalWalletBalance", "availableBalance"]);
-      return total !== null && total > 0 ? total : null;
-    } catch {
-      return null;
-    }
-  };
-  const order: ("deriv" | "binance")[] =
-    prefer === "binance" ? ["binance", "deriv"] : ["deriv", "binance"];
-  for (const broker of order) {
-    const balance = broker === "deriv" ? await fromDeriv() : await fromBinance();
-    if (balance !== null) return { balance, broker };
-  }
-  return null;
-}
-
-// Cache curto da banca p/ o estado de risco (poll de 15s na tela) não
-// martelar a corretora; execução sempre lê ao vivo e recalcula na hora
-// (conexão, troca demo/real e operação fechada refletem no próximo ciclo).
-const bankrollCache = new Map<string, { at: number; balance: number | null }>();
-async function cachedBankroll(userId: UserId): Promise<number | null> {
-  const key = String(userId);
-  const hit = bankrollCache.get(key);
-  if (hit && Date.now() - hit.at < 60_000) return hit.balance;
-  const [derivCred, binanceCred] = await Promise.all([
-    loadDerivCredential(userId),
-    loadBinanceCredential(userId),
-  ]);
-  const found = await fetchBankroll(derivCred, binanceCred);
-  bankrollCache.set(key, { at: Date.now(), balance: found?.balance ?? null });
-  return found?.balance ?? null;
 }
 
 /**
@@ -754,12 +687,12 @@ async function executeSignal(
   let capital: number | null;
   let capitalSource: string;
   if (settings.autoConfig) {
-    const found = await fetchBankroll(derivCred, binanceCred, executionBroker);
+    const found = await currentBankroll(Number(userId), executionBroker);
     capital = found?.balance ?? null;
     capitalSource = found
       ? `banca atual da conta selecionada (${found.broker})`
       : "aguardando banca";
-    if (capital !== null) bankrollCache.delete(String(userId));
+    if (capital !== null) invalidateBankroll(Number(userId));
   } else {
     capital = settings.capital;
     capitalSource = "capital manual explícito";
