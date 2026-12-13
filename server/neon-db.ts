@@ -19,6 +19,10 @@ export const neonPool = connectionString
       max: Number(process.env.PG_POOL_MAX || 5),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
+      // Sem query_timeout, uma query Neon pendurada segurava o initApp
+      // (setupDatabase) indefinidamente e a API nunca ficava pronta.
+      query_timeout: 15_000,
+      statement_timeout: 15_000,
       keepAlive: true,
     })
   : null;

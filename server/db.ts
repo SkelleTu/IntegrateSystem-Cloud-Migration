@@ -65,7 +65,11 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
 
   const SQL = await initSqlJs();
   const failures: string[] = [];
-  for (const candidate of candidates) {
+  // No máximo 3 candidatos por tentativa: baixar + quick_check de dezenas de
+  // checkpoints sequencialmente estourava a janela de startup do Cloud Run
+  // (container sem escutar a porta / revisão morta pela probe).
+  for (const candidate of candidates.slice(0, 3)) {
+    console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
       const download = await fetch(
         "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",

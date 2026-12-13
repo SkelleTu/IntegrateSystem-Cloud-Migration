@@ -24,8 +24,17 @@ async function buildAll() {
     entryPoints: ["server/index.ts"],
     platform: "node",
     bundle: true,
+    // Code-splitting OBRIGATÓRIO (13/12/2026, produção 503): sem splitting o
+    // esbuild embute o import dinâmico de ./app no mesmo arquivo e o grafo com
+    // top-level await de server/db.ts (restauração do checkpoint do Drive)
+    // pode segurar a avaliação do entry antes do listen do bootstrap —
+    // container "não escutou PORT=8080" sem log da aplicação. Com splitting,
+    // dist/index.js sobe e escuta de imediato; app/db viram chunks lazy.
+    splitting: true,
     format: "esm",
-    outfile: "dist/index.js",
+    outdir: "dist",
+    entryNames: "[name]",
+    chunkNames: "chunks/[name]-[hash]",
     define: {
       "process.env.NODE_ENV": '"production"',
     },

@@ -82,10 +82,16 @@ const healthPayload = () => ({
   // DSN): o valor real é false — nunca inventar Sentry configurado.
   sentry: false,
 });
+// /health = liveness (sempre 200 com status starting|ok no corpo);
+// /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
+// apontada para /health não derruba mais a revisão durante a restauração.
 app.get("/health", (_req: Request, res: Response) => {
-  res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
+  res.status(200).type("application/json").json(healthPayload());
 });
 app.get("/api/health", (_req: Request, res: Response) => {
+  res.status(200).type("application/json").json(healthPayload());
+});
+app.get("/ready", (_req: Request, res: Response) => {
   res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
 });
 

@@ -67,10 +67,16 @@ function buildBootstrapApp(): Express {
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
     sentry: false,
   });
+  // /health é LIVENESS (200 assim que a porta abre) — a startup probe do
+  // Cloud Run não pode matar a revisão enquanto o checkpoint restaura.
+  // Prontidão real (API pronta) é /ready.
   bootstrap.get("/health", (_req, res) => {
-    res.status(503).type("application/json").json(startingPayload());
+    res.status(200).type("application/json").json(startingPayload());
   });
   bootstrap.get("/api/health", (_req, res) => {
+    res.status(200).type("application/json").json(startingPayload());
+  });
+  bootstrap.get("/ready", (_req, res) => {
     res.status(503).type("application/json").json(startingPayload());
   });
   bootstrap.get("/api/runtime/status", (_req, res) => {
