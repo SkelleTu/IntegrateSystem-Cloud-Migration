@@ -102,6 +102,11 @@ import { cashierApi } from "@/features/cashier/cashier-api";
 import { subtotalCents, discountAmountCents, newDraftId } from "@/features/cashier/money";
 import type { CartLineSnapshot, PaymentDraft } from "@/features/cashier/types";
 
+// Linha do carrinho em memória (antes da serialização p/ CartLineSnapshot).
+// Tipar o setCart com isto é o que dá inferência a `prev`/`i` nos callbacks
+// funcionais — com `updater: any` eles viravam implicit-any (TS7006, CI).
+type CartEntry = { item: MenuItem; quantity: number };
+
 export default function Cashier() {
   const { toast } = useToast();
   const [, setLocation] = useLocation();
@@ -115,19 +120,23 @@ export default function Cashier() {
     item: { ...l, id: l.itemId, price: l.unitPriceCents } as unknown as MenuItem,
     quantity: l.quantity,
   }));
-  const setCart = (updater: any) => {
+  const setCart = (updater: CartEntry[] | ((prev: CartEntry[]) => CartEntry[])) => {
     const next = typeof updater === "function" ? updater(cart) : updater;
-    patchDraft({ cart: next.map((i: any): CartLineSnapshot => ({
-      itemId: i.item.id, name: i.item.name, unitPriceCents: i.item.price,
-      quantity: i.quantity,
-      unitType: (i.item.unitType === "kg" || i.item.unit === "kg") ? "kg" : "unit",
-      barcode: i.item.barcode ?? null, sku: i.item.sku ?? null,
-      imageUrl: i.item.imageUrl ?? null, rotation: i.item.rotation ?? 0,
-      imageScale: i.item.imageScale ?? 100, unit: i.item.unit ?? null,
-      codigoBalanca: i.item.codigoBalanca ?? null,
-      priceUnit: i.item.priceUnit ?? null, packagePrice: i.item.packagePrice ?? null,
-      emLiquidacao: !!i.item.emLiquidacao,
-    })) });
+    patchDraft({ cart: next.map((i): CartLineSnapshot => {
+      // Catálogo combinado traz campos extras além de MenuItem (unit, sku, …).
+      const item = i.item as MenuItem & Record<string, any>;
+      return {
+        itemId: item.id, name: item.name, unitPriceCents: item.price,
+        quantity: i.quantity,
+        unitType: (item.unitType === "kg" || item.unit === "kg") ? "kg" : "unit",
+        barcode: item.barcode ?? null, sku: item.sku ?? null,
+        imageUrl: item.imageUrl ?? null, rotation: item.rotation ?? 0,
+        imageScale: item.imageScale ?? 100, unit: item.unit ?? null,
+        codigoBalanca: item.codigoBalanca ?? null,
+        priceUnit: item.priceUnit ?? null, packagePrice: item.packagePrice ?? null,
+        emLiquidacao: !!item.emLiquidacao,
+      };
+    }) });
   };
   const payments = draft.payments.map((pay) => ({ ...pay, amount: pay.amountCents }));
   const setPayments = (updater: any) => {
