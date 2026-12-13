@@ -18,6 +18,7 @@ const driveConfig = {
 };
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let nextBackupNotBefore = 0;
 let running = false;
 let lastSuccessfulBackupAt: number | null = null;
 let lastAttemptAt: number | null = null;
@@ -120,6 +121,16 @@ async function listDailyArchives(token: string) {
     .filter(f=>archiveDateKey(f.name) !== null)
     .sort((a,b)=>(archiveDateKey(b.name) || "").localeCompare(archiveDateKey(a.name) || "") || String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || "")));
 }
+async function createDriveFile(name: string, token: string): Promise<string> {
+  const r = await driveRequest("/files?fields=id", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, parents: [driveConfig.folderId], mimeType: "application/x-sqlite3" }),
+  }, token);
+  const b: any = await r.json();
+  if (!b.id) throw new Error("Google Drive não criou arquivo " + name);
+  return String(b.id);
+}
 async function saveDailyArchive(buffer: Buffer, token: string, key: string) {
   const name = archiveNameForDate(key);
   const files = await listDailyArchives(token);
@@ -133,12 +144,10 @@ async function saveDailyArchive(buffer: Buffer, token: string, key: string) {
     result=await r.json();
     for(const duplicate of matches.filter(f => f.id !== target.id)) await driveRequest("/files/"+encodeURIComponent(duplicate.id),{method:"DELETE"},token);
   } else {
-    const metadata=JSON.stringify({name,parents:[driveConfig.folderId],mimeType:"application/x-sqlite3"});
-    const boundary="aura_daily_"+Date.now().toString(36);
-    const prefix=Buffer.from("--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"+metadata+"\r\n--"+boundary+"\r\nContent-Type: application/x-sqlite3\r\n\r\n");
-    const suffix=Buffer.from("\r\n--"+boundary+"--\r\n");
-    const body=Buffer.concat([prefix,buffer,suffix]);
-    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,modifiedTime",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"multipart/related; boundary="+boundary,"Content-Length":String(body.byteLength)},body});
+    // Create metadata first, then media PATCH: avoids Buffer.concat copying
+    // the whole 300+ MiB checkpoint a second time (export OOM peak).
+    const createdId = await createDriveFile(name, token);
+    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+encodeURIComponent(createdId)+"?uploadType=media&fields=id,name,size,modifiedTime",{method:"PATCH",headers:{Authorization:"Bearer "+token,"Content-Type":"application/x-sqlite3","Content-Length":String(buffer.byteLength)},body: buffer as unknown as BodyInit});
     if(!r.ok) throw new Error("Google Drive archive HTTP "+r.status+": "+(await r.text()).slice(0,400));
     result=await r.json();
   }
@@ -220,35 +229,22 @@ async function uploadSqliteBackup(buffer: Buffer, token: string) {
     return await response.json() as { id: string; name: string; size?: string };
   }
 
-  const metadata = JSON.stringify({
-    name: BACKUP_FILENAME,
-    parents: [driveConfig.folderId],
-    mimeType: "application/x-sqlite3",
-  });
-  const boundary = "aura_" + Date.now().toString(36);
-  const prefix = Buffer.from(
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/x-sqlite3\r\n\r\n`,
-  );
-  const suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
-  const body = Buffer.concat([prefix, buffer, suffix]);
-
+  const createdId = await createDriveFile(BACKUP_FILENAME, token);
   const response = await fetch(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,modifiedTime",
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(createdId)}?uploadType=media&fields=id,name,size,modifiedTime`,
     {
-      method: "POST",
+      method: "PATCH",
       headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": `multipart/related; boundary=${boundary}`,
-        "Content-Length": String(body.byteLength),
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(buffer.byteLength),
       },
-      body,
+      body: buffer as unknown as BodyInit,
     },
   );
-
   if (!response.ok) {
     throw new Error(`Google Drive upload HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
   }
-
   return await response.json() as { id: string; name: string; size?: string };
 }
 
@@ -292,8 +288,15 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
       return null;
     }
 
+    const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
+    if (rssMiB > 1400) {
+      lastErrorMessage = `Export adiado: rss=${rssMiB}MiB acima do teto seguro de 1400MiB (limite 2Gi).`;
+      console.warn("[GOOGLE DRIVE BACKUP] " + lastErrorMessage);
+      return null;
+    }
+    try { localSqlite.exec("PRAGMA shrink_memory"); } catch {}
     const token = await accessToken();
-    console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB uptime=${Math.floor(process.uptime())}s`);
+    console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${rssMiB}MiB uptime=${Math.floor(process.uptime())}s`);
     const exportedBytes = localSqlite.export();
     const exported = Buffer.from(exportedBytes.buffer as ArrayBuffer, exportedBytes.byteOffset, exportedBytes.byteLength);
     if (exported.byteLength < 100) throw new Error("SQLite exportado está vazio ou inválido.");
@@ -305,13 +308,15 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
     await verifyUploadedSqlite(uploaded.id, exported, token, BACKUP_FILENAME);
 
     const today = dateKeySP();
-    const daily = await saveDailyArchive(exported, token, today);
-    if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
-    await verifyUploadedSqlite(daily.id, exported, token, "Arquivo diário " + daily.name);
-    await enforceDailyRetention(token);
-    lastDailyArchiveDate = today;
-    lastDailyArchiveAt = Date.now();
-    console.log("[GOOGLE DRIVE ARCHIVE] Arquivo diário " + daily.name + " atualizado.");
+    if (lastDailyArchiveDate !== today) {
+      const daily = await saveDailyArchive(exported, token, today);
+      if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
+      await verifyUploadedSqlite(daily.id, exported, token, "Arquivo diário " + daily.name);
+      await enforceDailyRetention(token);
+      lastDailyArchiveDate = today;
+      lastDailyArchiveAt = Date.now();
+      console.log("[GOOGLE DRIVE ARCHIVE] Arquivo diário " + daily.name + " atualizado.");
+    }
 
     const metadata = await driveRequest(
       `/files/${encodeURIComponent(uploaded.id)}?fields=id,name,size,modifiedTime,parents`,
@@ -360,12 +365,13 @@ export function startGoogleDriveBackupScheduler() {
     // imediato no boot (checkpoint velho porque o Drive estava
     // indisponível) é o pico de memória que derrubava o processo.
     // Primeira tentativa só após 120s de processo estável.
-    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 120s (nunca no boot).");
+    nextBackupNotBefore = Date.now() + 300_000;
+    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 300s (nunca no boot).");
     const firstTimer = setTimeout(() => {
       if (running || isMaintenanceLocked()) return;
       running = true;
       void backupSqliteToGoogleDrive().finally(() => { running = false; });
-    }, 120_000);
+    }, 300_000);
     firstTimer.unref?.();
   } else {
     console.log(
@@ -374,7 +380,7 @@ export function startGoogleDriveBackupScheduler() {
   }
 
   timer = setInterval(() => {
-    if (running || isMaintenanceLocked()) return;
+    if (running || isMaintenanceLocked() || Date.now() < nextBackupNotBefore) return;
 
     const now = Date.now();
     const retryDelay = driveWasUnavailable ? RETRY_UNAVAILABLE_MS : BACKUP_INTERVAL_MS;

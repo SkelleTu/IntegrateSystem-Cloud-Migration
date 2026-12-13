@@ -77,10 +77,10 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
     try {
       const download = await fetch(
         "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
-        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(30000) },
+        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(120000) },
       );
       if (!download.ok) throw new Error("download HTTP " + download.status);
-      const bytes = Buffer.from(await download.arrayBuffer());
+      let bytes: Buffer | null = Buffer.from(await download.arrayBuffer());
       if (bytes.byteLength < 100 || bytes.subarray(0, 16).toString("binary") !== "SQLite format 3\u0000") {
         throw new Error("assinatura SQLite inválida");
       }
@@ -91,6 +91,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       // was CPU-bound and, under request-based throttling, could keep the
       // instance in "starting" indefinitely). If Drive gives no MD5, keep
       // the old full quick_check as the fallback.
+      const downloadedSize = bytes.byteLength;
       const expectedSize = Number(candidate.size || 0);
       if (expectedSize > 0 && bytes.byteLength !== expectedSize) {
         throw new Error(`tamanho divergente: ${bytes.byteLength} != ${expectedSize}`);
@@ -101,6 +102,9 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       }
       const SQL = await sqlJsPromise;
       const restoredDatabase = new SQL.Database(bytes);
+      // sql.js copied the checkpoint into its WASM heap; release the JS-side
+      // 300+ MiB buffer now so GC can reclaim it before schema validation.
+      bytes = null;
       try {
         const tables = restoredDatabase.exec(
           "SELECT count(*) FROM sqlite_master WHERE type='table'",
@@ -110,9 +114,11 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
           throw new Error("schema SQLite inesperado: " + tableCount + " tabelas");
         }
         if (!expectedMd5) {
-          const integrity = restoredDatabase.exec("PRAGMA quick_check");
-          const check = String(integrity[0]?.values?.[0]?.[0] || "");
-          if (check !== "ok") throw new Error("quick_check: " + check);
+          // No full quick_check on cold start: scanning 300+ MiB under
+          // request-based CPU throttling timed out checkpoint validation
+          // and held /ready in "starting". Header + size + schema table
+          // count above are the boot gate; upload already MD5-verifies.
+          console.warn("[DB RESTORE] Checkpoint sem md5Checksum; validação por header/tamanho/schema:", candidate.name);
         }
       } catch (error) {
         restoredDatabase.close();
@@ -121,7 +127,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       const restoredAt = candidate.modifiedTime ? new Date(candidate.modifiedTime).getTime() : Date.now();
       lastRestoredDriveCheckpointAt = Number.isFinite(restoredAt) ? restoredAt : Date.now();
       lastRestoredDriveFileName = candidate.name;
-      console.log("[DB RESTORE] SQLite íntegro carregado do Google Drive:", candidate.name, bytes.byteLength, "bytes; modifiedTime:", candidate.modifiedTime || "indisponível");
+      console.log("[DB RESTORE] SQLite íntegro carregado do Google Drive:", candidate.name, downloadedSize, "bytes; modifiedTime:", candidate.modifiedTime || "indisponível");
       // Reuse the already-validated in-memory database. Re-importing the same
       // 50+ MiB file creates a second WASM allocation and can exceed the Cloud Run container's
       // 512 MiB memory limit during startup.
@@ -899,6 +905,14 @@ const TABLE_DEFINITIONS = [
 export async function ensureAuditTriggers() {
   if (!neonPool) return;
   await neonPool.query(`
+    CREATE TABLE IF NOT EXISTS public.platform_state (
+      enterprise_id BIGINT NOT NULL DEFAULT 0,
+      user_id BIGINT NOT NULL,
+      state_json JSONB NOT NULL,
+      revision BIGINT NOT NULL DEFAULT 1,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (enterprise_id, user_id)
+    );
     CREATE TABLE IF NOT EXISTS audit_events (
       id SERIAL PRIMARY KEY,
       enterprise_id INTEGER,
@@ -957,7 +971,7 @@ export async function ensureAuditTriggers() {
           ELSE TG_TABLE_NAME
         END,
         TG_TABLE_NAME,
-        CASE WHEN TG_OP='DELETE' THEN OLD.id::TEXT ELSE NEW.id::TEXT END,
+        CASE WHEN TG_OP='DELETE' THEN COALESCE(to_jsonb(OLD)->>'id', to_jsonb(OLD)->>'user_id') ELSE COALESCE(to_jsonb(NEW)->>'id', to_jsonb(NEW)->>'user_id') END,
         CASE WHEN TG_OP='DELETE' THEN 'deleted' ELSE COALESCE(NULLIF(lower(to_jsonb(NEW)->>'status'),''),'active') END,
         NOW(),
         CASE WHEN TG_OP IN ('UPDATE','DELETE') THEN to_jsonb(OLD)::TEXT END,
@@ -1030,6 +1044,7 @@ export async function ensureAuditTriggers() {
 
 }
 
+let localMigrations: string[] = [];
 export async function setupDatabase() {
   // ── SQLite local: cria tabelas via SQL direto ──────────────────────────────
   for (const stmt of TABLE_DEFINITIONS) {
@@ -1038,7 +1053,7 @@ export async function setupDatabase() {
   }
 
   // ── SQLite local: migrações incrementais (espelho das remotas) ───────────
-  const localMigrations = [
+  localMigrations = [
     "ALTER TABLE cash_register ADD COLUMN timezone TEXT DEFAULT 'America/Sao_Paulo'",
     "ALTER TABLE cash_register ADD COLUMN reviewed_at INTEGER",
     "ALTER TABLE cash_register ADD COLUMN reviewed_by_user_id INTEGER",
@@ -1140,6 +1155,51 @@ export async function setupDatabase() {
     localSqlite.prepare("UPDATE users SET password = '' WHERE password IS NULL").run();
   }
 
+  // Correção 12/12/2026: no caminho crítico do boot fica SÓ o essencial
+  // para as sessões compartilhadas (verificar conexão + tabela de sessões).
+  // Triggers de auditoria, paridade de schema, migração de sessões antigas e
+  // ALTERs foram para verifyNeonInBackground(), executado depois que a API
+  // já está pronta — antes, essa sequência de round-trips ao Neon segurava
+  // o appReady e mantinha /api em 503 "Servidor iniciando" por minutos.
+  if (neonPool) {
+    try {
+      // Neon connectivity is informational only; it must never become the read/write authority.
+      neonOperational = false;
+      // One qualified DDL round trip on the cold-start path (the old
+      // verify SELECT + CREATE SCHEMA + CREATE TABLE sequence added two
+      // extra Neon round trips before appReady on every scale-from-zero).
+      await Promise.race([
+        neonPool.query(`
+        CREATE SCHEMA IF NOT EXISTS public;
+        CREATE TABLE IF NOT EXISTS public.aura_sessions (
+          sid TEXT PRIMARY KEY,
+          sess TEXT NOT NULL,
+          expire BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS aura_sessions_expire_idx ON public.aura_sessions(expire);
+      `),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Neon session DDL timeout 10s")), 10_000)),
+      ]);
+      neonSessionStoreReady = true;
+      console.log("[SESSION] Shared Neon session store verified; independent device sessions enabled.");
+    } catch (error: any) {
+      neonOperational = false;
+      neonSessionStoreReady = false;
+      console.error(`[DB FAILOVER] Neon indisponível durante bootstrap. SQLite local assumirá o serviço: ${error?.message || String(error)}`);
+      dbRemote = null;
+      setActiveDatabase(dbLocal);
+    }
+  }
+
+  // Ensure local sql.js changes made with prepare().run() are persisted.
+  persistLocalSqlite();
+}
+
+
+// Turso schema/mirror checks are external round trips: they must not hold
+// appReady (/ready "starting") on cold start. Local SQLite restored from
+// Drive is authoritative; app.ts runs this right after readiness flips.
+export async function setupExternalMirrors(): Promise<void> {
   // ── Turso: bootstrap em lote e migrações incrementais apenas quando faltam ──
   if (isRemoteEnabled && dbRemote && tursoClient) {
     // Executa o DDL inicial em lote, mas não confia apenas no retorno do driver:
@@ -1379,41 +1439,6 @@ export async function setupDatabase() {
     }
   }
 
-  // Correção 12/12/2026: no caminho crítico do boot fica SÓ o essencial
-  // para as sessões compartilhadas (verificar conexão + tabela de sessões).
-  // Triggers de auditoria, paridade de schema, migração de sessões antigas e
-  // ALTERs foram para verifyNeonInBackground(), executado depois que a API
-  // já está pronta — antes, essa sequência de round-trips ao Neon segurava
-  // o appReady e mantinha /api em 503 "Servidor iniciando" por minutos.
-  if (neonPool) {
-    try {
-      // Neon connectivity is informational only; it must never become the read/write authority.
-      neonOperational = false;
-      // One qualified DDL round trip on the cold-start path (the old
-      // verify SELECT + CREATE SCHEMA + CREATE TABLE sequence added two
-      // extra Neon round trips before appReady on every scale-from-zero).
-      await neonPool.query(`
-        CREATE SCHEMA IF NOT EXISTS public;
-        CREATE TABLE IF NOT EXISTS public.aura_sessions (
-          sid TEXT PRIMARY KEY,
-          sess TEXT NOT NULL,
-          expire BIGINT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS aura_sessions_expire_idx ON public.aura_sessions(expire);
-      `);
-      neonSessionStoreReady = true;
-      console.log("[SESSION] Shared Neon session store verified; independent device sessions enabled.");
-    } catch (error: any) {
-      neonOperational = false;
-      neonSessionStoreReady = false;
-      console.error(`[DB FAILOVER] Neon indisponível durante bootstrap. SQLite local assumirá o serviço: ${error?.message || String(error)}`);
-      dbRemote = null;
-      setActiveDatabase(dbLocal);
-    }
-  }
-
-  // Ensure local sql.js changes made with prepare().run() are persisted.
-  persistLocalSqlite();
 }
 
 // Verificação completa do Neon fora do caminho crítico do boot (12/12/2026).
@@ -1480,6 +1505,14 @@ export async function verifyNeonInBackground(): Promise<void> {
 
     await ensureAuditTriggers();
     await neonPool.query(`
+      CREATE TABLE IF NOT EXISTS public.platform_state (
+        enterprise_id BIGINT NOT NULL DEFAULT 0,
+        user_id BIGINT NOT NULL,
+        state_json JSONB NOT NULL,
+        revision BIGINT NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (enterprise_id, user_id)
+      );
       CREATE TABLE IF NOT EXISTS audit_events (
         id SERIAL PRIMARY KEY, enterprise_id INTEGER, actor_user_id INTEGER, action TEXT NOT NULL,
         module TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, status TEXT NOT NULL DEFAULT 'active',
@@ -1498,7 +1531,7 @@ export async function verifyNeonInBackground(): Promise<void> {
                WHEN TG_TABLE_NAME IN ('nfce','fiscal_settings') THEN 'fiscal'
                WHEN TG_TABLE_NAME IN ('users','user_sessions') THEN 'administracao'
                ELSE TG_TABLE_NAME END,
-          TG_TABLE_NAME, CASE WHEN TG_OP='DELETE' THEN OLD.id::TEXT ELSE NEW.id::TEXT END,
+          TG_TABLE_NAME, CASE WHEN TG_OP='DELETE' THEN COALESCE(to_jsonb(OLD)->>'id', to_jsonb(OLD)->>'user_id') ELSE COALESCE(to_jsonb(NEW)->>'id', to_jsonb(NEW)->>'user_id') END,
           CASE WHEN TG_OP='DELETE' THEN 'deleted' ELSE 'active' END, NOW(),
           CASE WHEN TG_OP IN ('UPDATE','DELETE') THEN to_jsonb(OLD)::TEXT END,
           CASE WHEN TG_OP IN ('INSERT','UPDATE') THEN to_jsonb(NEW)::TEXT END,
@@ -1511,8 +1544,10 @@ export async function verifyNeonInBackground(): Promise<void> {
       DECLARE t TEXT;
       BEGIN
         FOREACH t IN ARRAY ARRAY['users','enterprises','cash_register','sales','sale_items','payments','transactions','inventory','inventory_logs','inventory_restocks','products','batches','batch_logs','stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state'] LOOP
-          EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I',t,t);
-          EXECUTE format('CREATE TRIGGER aura_audit_%I AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION aura_audit_row_change()',t,t);
+          IF to_regclass(t) IS NOT NULL THEN
+            EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I',t,t);
+            EXECUTE format('CREATE TRIGGER aura_audit_%I AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION aura_audit_row_change()',t,t);
+          END IF;
         END LOOP;
       END;
       $do$;
