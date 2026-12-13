@@ -261,7 +261,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       progress: 10,
     });
 
-    const { setupDatabase, verifyNeonInBackground } = await import("./db");
+    const { setupDatabase, setupExternalMirrors, verifyNeonInBackground } = await import("./db");
     await setupDatabase();
     console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
@@ -408,6 +408,13 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // OAuth do MCP é registrado depois das sessões/Passport para que uma sessão
     // mestre já autenticada possa autorizar o ChatGPT sem pedir usuário e senha novamente.
     registerMcpOAuth(app);
+
+    // Readiness flips as soon as DB-local + routes are registered; static,
+    // universal-status and external mirrors below must not hold /ready.
+    appReady = true;
+    void setupExternalMirrors().catch((error: any) => {
+      console.error("[DB DEGRADED] Espelhos externos (Turso) falharam; SQLite local segue autoritativo:", error?.message || String(error));
+    });
 
     // A checagem MCP roda depois que o HTTP server estiver efetivamente escutando.
 
