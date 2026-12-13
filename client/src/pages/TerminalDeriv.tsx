@@ -283,7 +283,7 @@ export default function TerminalDeriv() {
 
   useEffect(() => {
     void atualizarCandles();
-    const id = window.setInterval(() => { void atualizarCandles(); }, 15000);
+    const id = window.setInterval(() => { if (!document.hidden) void atualizarCandles(); }, 30000);
     return () => window.clearInterval(id);
   }, [atualizarCandles]);
 
@@ -304,7 +304,7 @@ export default function TerminalDeriv() {
       }
     };
     void buscar();
-    const id = window.setInterval(() => { void buscar(); }, 2000);
+    const id = window.setInterval(() => { if (!document.hidden) void buscar(); }, 5000);
     return () => { vivo = false; window.clearInterval(id); };
   }, [broker, simbolo, conectado]);
 
@@ -315,7 +315,7 @@ export default function TerminalDeriv() {
   }, [broker, conectado]);
   useEffect(() => {
     void atualizarPosicoes();
-    const id = window.setInterval(() => { void atualizarPosicoes(); }, 5000);
+    const id = window.setInterval(() => { if (!document.hidden) void atualizarPosicoes(); }, 10000);
     return () => window.clearInterval(id);
   }, [atualizarPosicoes]);
 

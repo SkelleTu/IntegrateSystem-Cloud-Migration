@@ -50,31 +50,28 @@ function elementDescriptor(element: Element | null): RuntimeData {
   );
 }
 
-function postEvent(event: string, message: string, data: RuntimeData = {}) {
-  sequence += 1;
+// Custo Cloud Run (13/12/2026): telemetria em lote. Antes era 1 POST por
+// evento (heartbeat 1s + start/fim de cada fetch = ~132 mil requests/dia).
+// Agora os eventos acumulam e saem num único POST a cada 30s (ou 50 eventos);
+// erros saem em até 5s. Aba oculta não gera heartbeat nem flush periódico.
+const FLUSH_MS = 30_000;
+const ERROR_FLUSH_MS = 5_000;
+const MAX_BATCH = 50;
+const MAX_QUEUE = 200;
+type QueuedEvent = { event: string; message: string; data: RuntimeData };
+const queue: QueuedEvent[] = [];
+let flushTimer: number | undefined;
 
-  const payload = {
-    event,
-    message,
-    data: {
-      source: "renderer",
-      sequence,
-      elapsedMs: Date.now() - startedAt,
-      route: window.location.pathname,
-      url: safeUrl(window.location.href),
-      ...data,
-    },
-  };
-
+function flushQueue(useBeacon = false) {
+  if (flushTimer) { window.clearTimeout(flushTimer); flushTimer = undefined; }
+  if (!queue.length) return;
+  const events = queue.splice(0, queue.length);
   try {
-    const body = JSON.stringify(payload);
-
-    if (navigator.sendBeacon && event === "renderer-beforeunload") {
-      const blob = new Blob([body], { type: "application/json" });
-      navigator.sendBeacon(ENDPOINT, blob);
+    const body = JSON.stringify({ events });
+    if (useBeacon && navigator.sendBeacon) {
+      navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "application/json" }));
       return;
     }
-
     void telemetryFetch(ENDPOINT, {
       method: "POST",
       credentials: "same-origin",
@@ -85,6 +82,31 @@ function postEvent(event: string, message: string, data: RuntimeData = {}) {
   } catch {
     // Observability must never interfere with the product.
   }
+}
+
+function scheduleFlush(ms: number) {
+  if (flushTimer) return;
+  flushTimer = window.setTimeout(() => flushQueue(), ms);
+}
+
+function postEvent(event: string, message: string, data: RuntimeData = {}) {
+  sequence += 1;
+  if (queue.length >= MAX_QUEUE) queue.shift();
+  queue.push({
+    event,
+    message,
+    data: {
+      source: "renderer",
+      sequence,
+      elapsedMs: Date.now() - startedAt,
+      route: window.location.pathname,
+      url: safeUrl(window.location.href),
+      ...data,
+    },
+  });
+  const isError = /error|failed|rejection/.test(event);
+  if (queue.length >= MAX_BATCH) flushQueue();
+  else scheduleFlush(isError ? ERROR_FLUSH_MS : FLUSH_MS);
 }
 
 function routeChanged(source: string) {
@@ -144,7 +166,7 @@ function requestFinished(
 }
 
 function installConsoleTracking() {
-  const methods = ["log", "info", "warn", "error", "debug"] as const;
+  const methods = ["warn", "error"] as const;
 
   for (const level of methods) {
     const original = console[level].bind(console);
@@ -214,28 +236,26 @@ function installFetchTracking() {
 
     pendingRequests += 1;
 
-    postEvent("network-request-start", `${method} ${safeUrl(rawUrl)}`, {
-      method,
-      url: safeUrl(rawUrl),
-      pendingRequests,
-    });
-
     try {
       const response = await originalFetch(input, init);
 
-      requestFinished(
-        response.ok
-          ? "network-request-success"
-          : "network-request-http-error",
-        `${method} ${safeUrl(rawUrl)} ${response.status}`,
-        {
-          method,
-          url: safeUrl(rawUrl),
-          status: response.status,
-          ok: response.ok,
-          durationMs: Math.round(performance.now() - started),
-        },
-      );
+      // Só erro HTTP vira telemetria; sucesso é o caminho normal e não
+      // precisa custar request nem escrita no servidor.
+      if (!response.ok) {
+        requestFinished(
+          "network-request-http-error",
+          `${method} ${safeUrl(rawUrl)} ${response.status}`,
+          {
+            method,
+            url: safeUrl(rawUrl),
+            status: response.status,
+            ok: false,
+            durationMs: Math.round(performance.now() - started),
+          },
+        );
+      } else {
+        pendingRequests = Math.max(0, pendingRequests - 1);
+      }
 
       return response;
     } catch (error) {
@@ -294,11 +314,6 @@ function installXHRTracking() {
     };
 
     pendingRequests += 1;
-    postEvent("xhr-request-start", `${info.method} ${info.url}`, {
-      method: info.method,
-      url: info.url,
-      pendingRequests,
-    });
 
     const finish = (event: string, message: string, data: RuntimeData = {}) => {
       requestFinished(event, message, {
@@ -311,13 +326,15 @@ function installXHRTracking() {
 
     this.addEventListener(
       "load",
-      () => finish(
-        this.status >= 200 && this.status < 400
-          ? "xhr-request-success"
-          : "xhr-request-http-error",
-        `${info.method} ${info.url} ${this.status}`,
-        { status: this.status, ok: this.status >= 200 && this.status < 400 },
-      ),
+      () => {
+        if (this.status >= 200 && this.status < 400) {
+          pendingRequests = Math.max(0, pendingRequests - 1);
+          return;
+        }
+        finish("xhr-request-http-error", `${info.method} ${info.url} ${this.status}`, {
+          status: this.status, ok: false,
+        });
+      },
       { once: true },
     );
 
@@ -352,57 +369,12 @@ function installXHRTracking() {
 }
 
 function installDomTracking() {
-  document.addEventListener(
-    "click",
-    (event) => {
-      const target =
-        event.target instanceof Element
-          ? event.target.closest(
-              "button,a,[role='button'],input,select,textarea,[data-testid]",
-            )
-          : null;
-
-      if (!target) return;
-
-      postEvent("ui-click", "Interação de clique detectada", {
-        element: elementDescriptor(target),
-      });
-    },
-    true,
-  );
-
-  document.addEventListener(
-    "change",
-    (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (!target) return;
-
-      postEvent("ui-change", "Alteração de campo detectada", {
-        element: elementDescriptor(target),
-      });
-    },
-    true,
-  );
-
+  // Clique/mudança/foco não viram telemetria (volume sem valor operacional).
   document.addEventListener(
     "submit",
     (event) => {
       const target = event.target instanceof Element ? event.target : null;
-
       postEvent("ui-submit", "Envio de formulário detectado", {
-        element: elementDescriptor(target),
-      });
-    },
-    true,
-  );
-
-  document.addEventListener(
-    "focusin",
-    (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (!target) return;
-
-      postEvent("ui-focus", "Foco de elemento detectado", {
         element: elementDescriptor(target),
       });
     },
@@ -417,14 +389,6 @@ function installEnvironmentTracking() {
 
   window.addEventListener("offline", () => {
     postEvent("browser-offline", "Renderer ficou offline");
-  });
-
-  window.addEventListener("focus", () => {
-    postEvent("window-focus", "Janela recebeu foco");
-  });
-
-  window.addEventListener("blur", () => {
-    postEvent("window-blur", "Janela perdeu foco");
   });
 
   document.addEventListener("visibilitychange", () => {
@@ -487,14 +451,16 @@ function installErrorTracking() {
 }
 
 function startHeartbeat() {
+  // 60s e só com a aba visível (antes: 1s sempre = 86.400 POSTs/dia/aba).
   heartbeatTimer = window.setInterval(() => {
+    if (document.hidden) return;
     postEvent("renderer-heartbeat", "Renderer ativo", {
       uptimeMs: Date.now() - startedAt,
       pendingRequests,
       visibilityState: document.visibilityState,
       online: navigator.onLine,
     });
-  }, 1000);
+  }, 60_000);
 }
 
 export function reportAuraRuntimeEvent(
@@ -540,5 +506,6 @@ export function installAuraRuntimeMonitor() {
       phase: "shutdown",
       progress: 100,
     });
+    flushQueue(true);
   });
 }

@@ -36,7 +36,7 @@ const sessionId =
   `${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 17)}-${Math.random().toString(16).slice(2, 10)}`;
 const heartbeatMs = Math.max(
   100,
-  Number.parseInt(process.env.AURA_RUNTIME_HEARTBEAT_MS || "250", 10) || 250,
+  Number.parseInt(process.env.AURA_RUNTIME_HEARTBEAT_MS || "30000", 10) || 30000,
 );
 
 let sequence = 0;
@@ -181,8 +181,13 @@ export function runtimeEvent(
     data: enrichedData,
   };
 
-  fs.appendFileSync(eventsFile, JSON.stringify(record) + os.EOL, "utf8");
-  queueRuntimeEventPersistence(record);
+  // Eventos ruidosos/de rotina não gravam em arquivo nem banco (custo/OOM):
+  // heartbeat, sucesso de rede e navegação ficam só no estado em memória.
+  const noisy = /heartbeat|request-success|route-change|window-focus|window-blur|visibility-change|ui-click|ui-focus|ui-change/.test(event);
+  if (!noisy) {
+    fs.appendFileSync(eventsFile, JSON.stringify(record) + os.EOL, "utf8");
+    queueRuntimeEventPersistence(record);
+  }
   writeStatus({
     lastEvent: event,
     lastEventAt: record.timestamp,

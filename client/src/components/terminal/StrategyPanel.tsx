@@ -83,7 +83,7 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   // Autoconfiguração: recalcula pela banca atual a cada 15s (conexão, troca
   // demo/real e operação fechada refletem sem ajuste manual).
   useEffect(() => {
-    const id = window.setInterval(() => { void carregarConfig(); }, 15000);
+    const id = window.setInterval(() => { if (!document.hidden) void carregarConfig(); }, 30000);
     return () => window.clearInterval(id);
   }, [carregarConfig]);
 
@@ -92,12 +92,12 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   // Logs: 2s durante a rodada, 10s fora dela. Estado de risco acompanha no mesmo ritmo lento.
   useEffect(() => {
     void carregarLogs();
-    const id = window.setInterval(() => { void carregarLogs(); }, analisando ? 2000 : 10000);
+    const id = window.setInterval(() => { if (!document.hidden) void carregarLogs(); }, analisando ? 5000 : 30000);
     return () => window.clearInterval(id);
   }, [carregarLogs, analisando]);
 
   useEffect(() => {
-    const id = window.setInterval(() => { void carregarEstado(); }, 15000);
+    const id = window.setInterval(() => { if (!document.hidden) void carregarEstado(); }, 30000);
     return () => window.clearInterval(id);
   }, [carregarEstado]);
 
