@@ -11,6 +11,8 @@ on:
     branches: [main]
     paths:
       - "attached_assets/windows_app/AuraPrinter/**"
+      - "electron/**"
+      - "electron-builder.config.json"
       - ".github/workflows/windows-printer-build.yml"
   workflow_dispatch:
 
@@ -82,3 +84,18 @@ jobs:
           path: dist/*.exe
           if-no-files-found: error
           retention-days: 14
+      - name: Publish Windows installer release (aura-system-windows-latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "aura-system-windows-latest"
+          if (-not (Test-Path "dist/AuraSystem-Setup.exe")) { throw "AuraSystem-Setup.exe nao foi gerado" }
+          $notes = "Aura System para Windows (instalador NSIS x64).`n`nBaixe AuraSystem-Setup.exe e instale; o app abre a Aura de producao e sincroniza com a mesma conta da web/Android.`n`nBuild do commit $env:GITHUB_SHA em $(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC."
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "Aura System (Windows) - instalador" --notes $notes --target $env:GITHUB_SHA
+          } else {
+            gh release edit $tag --title "Aura System (Windows) - instalador" --notes $notes
+          }
+          gh release upload $tag "dist/AuraSystem-Setup.exe" --clobber
