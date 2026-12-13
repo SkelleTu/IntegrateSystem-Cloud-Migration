@@ -18,4 +18,7 @@ COPY scripts/start.mjs ./scripts/start.mjs
 EXPOSE 8080
 # Cloud Run mounts the environment secret (Secret Manager) as a volume;
 # scripts/start.mjs picks /etc/secrets/aura.env (fallback: render.env).
-CMD ["node", "scripts/start.mjs"]
+# ENTRYPOINT (nao CMD): args do servico nao substituem o boot; se o
+# servico tiver command override, o deploy precisa fixa-lo (ver
+# docs/cloud-run-boot-diagnostico.md).
+ENTRYPOINT ["node", "scripts/start.mjs"]
