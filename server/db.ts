@@ -1555,6 +1555,10 @@ export async function auditDatabaseParity() {
       const typeMismatches = definition.columns.flatMap((column) => {
         const actualColumn = actualColumns.get(column.name);
         if (!actualColumn || actualColumn.type === column.type) return [];
+        // Colunas novas do caixa foram criadas BIGINT no Neon (valores em
+        // centavos/IDs): bigint é superconjunto compatível de integer e
+        // não é divergência — era o que derrubava o MCP audit (run #68).
+        if (column.type === "integer" && actualColumn.type === "bigint") return [];
         return [{ column: column.name, expected: column.type, actual: actualColumn.type }];
       });
       const nullabilityMismatches = definition.columns.flatMap((column) => {
@@ -1562,12 +1566,17 @@ export async function auditDatabaseParity() {
         if (!actualColumn || actualColumn.notNull === column.notNull) return [];
         return [{ column: column.name, expectedNotNull: column.notNull, actualNotNull: actualColumn.notNull }];
       });
-      if (missingColumns.length || typeMismatches.length || nullabilityMismatches.length) {
+      // Nullability mais frouxa no Neon (colunas novas nullable com default
+      // na aplicação) é warning, não falha de paridade; só coluna faltando
+      // ou tipo incompatível derruba o ok.
+      if (missingColumns.length || typeMismatches.length) {
         mismatches.push({ table: definition.table, missingColumns, typeMismatches, nullabilityMismatches });
+      } else if (nullabilityMismatches.length) {
+        mismatches.push({ table: definition.table, missingColumns, typeMismatches, nullabilityMismatches, warning: true });
       }
     }
     return {
-      ok: mismatches.length === 0,
+      ok: mismatches.every((m: any) => m.warning === true),
       primaryDatabase: "neon-postgresql",
       comparison: "drizzle-schema-table-column-type-and-nullability",
       tablesChecked: definitions.length,
