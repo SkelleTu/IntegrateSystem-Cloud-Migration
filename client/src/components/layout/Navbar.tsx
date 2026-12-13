@@ -17,6 +17,8 @@ import {
   Fingerprint,
   Users,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Network,
   CreditCard,
   BrainCircuit,
@@ -41,7 +43,13 @@ export function Navbar() {
   const { data: user } = useUser();
   const logout = useLogout();
   const navScrollRef = useRef<HTMLDivElement | null>(null);
-  const dragState = useRef({ active: false, startX: 0, startScrollLeft: 0, moved: false });
+  const dragState = useRef({ active: false, pointerId: -1, startX: 0, startScrollLeft: 0, moved: false });
+  const suppressNextClick = useRef(false);
+  const [isDraggingNav, setIsDraggingNav] = useState(false);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+  const [funcionariosOpen, setFuncionariosOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const performanceStorageKey = `aura:performance-mode:${String(user?.id ?? user?.username ?? "anonymous").trim().toLowerCase()}`;
   const [performanceMode, setPerformanceMode] = useState(false);
@@ -71,6 +79,44 @@ export function Navbar() {
     const active = el.querySelector('[data-active="true"]') as HTMLElement | null;
     if (active) active.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [location]);
+
+  const updateNavArrows = () => {
+    const el = navScrollRef.current;
+    if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    setCanScrollLeft(el.scrollLeft > 1);
+    setCanScrollRight(max > 1 && el.scrollLeft < max - 1);
+  };
+
+  useEffect(() => {
+    const el = navScrollRef.current;
+    if (!el) return;
+    updateNavArrows();
+    el.addEventListener("scroll", updateNavArrows, { passive: true });
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateNavArrows) : null;
+    observer?.observe(el);
+    if (el.firstElementChild) observer?.observe(el.firstElementChild);
+    window.addEventListener("resize", updateNavArrows);
+    // React wheel handlers may be passive; native non-passive lets us stop
+    // the page scrolling while converting wheel/shift+wheel to horizontal.
+    const onWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientWidth : 1;
+      const delta = (event.shiftKey
+        ? (event.deltaY || event.deltaX)
+        : Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit;
+      if (!delta) return;
+      event.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("scroll", updateNavArrows);
+      el.removeEventListener("wheel", onWheel);
+      observer?.disconnect();
+      window.removeEventListener("resize", updateNavArrows);
+    };
+  }, [location, user]);
 
   const togglePerformanceMode = () => {
     const next = !performanceMode;
@@ -137,59 +183,75 @@ export function Navbar() {
 
   const startNavDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     const el = navScrollRef.current;
-    if (!el) return;
-
-    // Interactive controls must receive an ordinary pointer sequence.
-    // Capturing their pointer on the scroll container can turn a simple click
-    // into a drag and suppress the button's click event.
-    const target = event.target as HTMLElement;
-    if (target.closest("button, a, [role='button'], [role='menuitem'], input")) {
-      dragState.current = { active: false, startX: 0, startScrollLeft: 0, moved: false };
-      return;
-    }
-
+    // Mouse only (touch keeps native pan-x); primary button only.
+    if (!el || event.pointerType !== "mouse" || event.button !== 0) return;
+    suppressNextClick.current = false;
     dragState.current = {
       active: true,
+      pointerId: event.pointerId,
       startX: event.clientX,
       startScrollLeft: el.scrollLeft,
       moved: false,
     };
-    el.setPointerCapture(event.pointerId);
+    // Do not capture yet: a plain click on an item must navigate normally.
   };
 
   const moveNavDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     const el = navScrollRef.current;
-    if (!el || !dragState.current.active) return;
-    const delta = event.clientX - dragState.current.startX;
-    if (Math.abs(delta) > 4) dragState.current.moved = true;
-    el.scrollLeft = dragState.current.startScrollLeft - delta;
+    const drag = dragState.current;
+    if (!el || !drag.active || drag.pointerId !== event.pointerId) return;
+    const delta = event.clientX - drag.startX;
+    if (!drag.moved && Math.abs(delta) <= 5) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      suppressNextClick.current = true;
+      setIsDraggingNav(true);
+      setFuncionariosOpen(false);
+      setMobileMenuOpen(false);
+      window.getSelection()?.removeAllRanges();
+      try { el.setPointerCapture(event.pointerId); } catch { /* already released */ }
+    }
+    event.preventDefault();
+    el.scrollLeft = drag.startScrollLeft - delta;
   };
 
   const endNavDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     const el = navScrollRef.current;
-    dragState.current.active = false;
-    if (el?.hasPointerCapture(event.pointerId)) {
-      el.releasePointerCapture(event.pointerId);
+    if (dragState.current.pointerId !== event.pointerId) return;
+    const wasMoved = dragState.current.moved;
+    dragState.current = { active: false, pointerId: -1, startX: 0, startScrollLeft: 0, moved: false };
+    setIsDraggingNav(false);
+    if (el?.hasPointerCapture(event.pointerId)) el.releasePointerCapture(event.pointerId);
+    if (wasMoved) {
+      // The click fired right after pointerup is consumed by
+      // handleNavClickCapture; clear later in case no click arrives.
+      window.setTimeout(() => { suppressNextClick.current = false; }, 350);
     }
+    updateNavArrows();
+  };
+
+  const handleNavClickCapture = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!suppressNextClick.current) return;
+    suppressNextClick.current = false;
+    event.preventDefault();
+    event.stopPropagation();
   };
 
   const handleNavItemClick = (event: React.MouseEvent, url: string) => {
-    if (dragState.current.moved) {
+    // Click capture already consumed drag clicks; this is a safety net.
+    if (suppressNextClick.current) {
+      suppressNextClick.current = false;
       event.preventDefault();
       event.stopPropagation();
-      dragState.current.moved = false;
       return;
     }
     handleNavigation(url);
   };
 
-  const handleNavWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+  const scrollNavByPage = (direction: -1 | 1) => {
     const el = navScrollRef.current;
-    if (!el || el.scrollWidth <= el.clientWidth) return;
-    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-      event.preventDefault();
-      el.scrollLeft += event.deltaY;
-    }
+    if (!el) return;
+    el.scrollBy({ left: direction * Math.max(160, el.clientWidth * 0.7), behavior: "smooth" });
   };
 
   return (
@@ -200,7 +262,7 @@ export function Navbar() {
       </div>
 
       <nav
-        className="ml-auto h-12 min-w-0 flex-1 max-w-[calc(100%-76px)] flex items-center rounded-2xl shadow-2xl overflow-hidden"
+        className="relative ml-auto h-12 min-w-0 flex-1 max-w-[calc(100%-76px)] flex items-center rounded-2xl shadow-2xl overflow-hidden select-none [-webkit-user-select:none]"
         style={{
           background: "linear-gradient(135deg, rgba(0,0,0,0.75) 0%, rgba(0,20,30,0.75) 100%)",
           backdropFilter: "blur(20px)",
@@ -208,15 +270,17 @@ export function Navbar() {
           boxShadow: "0 0 0 1px rgba(0,229,255,0.05), 0 8px 32px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05)",
         }}
       >
+        <div className="relative h-full min-w-0 flex-1">
         <div
           ref={navScrollRef}
-          className="w-full h-full min-w-0 overflow-x-auto overflow-y-hidden scrollbar-hide select-none touch-pan-x cursor-grab active:cursor-grabbing"
+          className={`w-full h-full min-w-0 overflow-x-auto overflow-y-hidden scrollbar-hide select-none [-webkit-user-select:none] touch-pan-x ${isDraggingNav ? "cursor-grabbing [&_*]:!cursor-grabbing" : "cursor-grab"}`}
           style={{ scrollbarWidth: "none" }}
           onPointerDown={startNavDrag}
           onPointerMove={moveNavDrag}
           onPointerUp={endNavDrag}
           onPointerCancel={endNavDrag}
-          onWheel={handleNavWheel}
+          onClickCapture={handleNavClickCapture}
+          onDragStart={(event) => event.preventDefault()}
         >
           <div className="h-full w-max min-w-full flex items-center gap-0.5 px-3 md:px-4">
             <div className="hidden lg:flex items-center gap-0.5 justify-start pl-1">
@@ -279,7 +343,7 @@ export function Navbar() {
                 );
               })}
 
-              <DropdownMenu>
+              <DropdownMenu open={funcionariosOpen} onOpenChange={setFuncionariosOpen}>
                 <DropdownMenuTrigger asChild>
                   <button
                     className="relative group flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-200 shrink-0 outline-none whitespace-nowrap"
@@ -379,7 +443,7 @@ export function Navbar() {
                 const active = isActive("/admin/master");
                 return (
                   <button
-                    onClick={() => handleNavigation("/admin/master")}
+                    onClick={(event) => handleNavItemClick(event, "/admin/master")}
                     className="relative group flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all duration-200 shrink-0 whitespace-nowrap"
                     data-active={active || undefined}
                     style={{
@@ -416,7 +480,7 @@ export function Navbar() {
             </div>
 
             <div className="lg:hidden flex items-center gap-2 shrink-0">
-              <DropdownMenu>
+              <DropdownMenu open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon" className="text-white hover:bg-white/10 h-8 w-8">
                     <Menu className="w-4 h-4" />
@@ -445,6 +509,20 @@ export function Navbar() {
               </DropdownMenu>
             </div>
           </div>
+        </div>
+
+        {canScrollLeft && (
+          <button type="button" aria-label="Rolar menu para a esquerda" onClick={() => scrollNavByPage(-1)}
+            className="absolute left-1 top-1/2 z-20 flex h-8 w-7 -translate-y-1/2 items-center justify-center rounded-lg border border-cyan-400/25 bg-black/80 text-cyan-300 shadow-lg backdrop-blur-md transition hover:bg-cyan-400/15">
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+        )}
+        {canScrollRight && (
+          <button type="button" aria-label="Rolar menu para a direita" onClick={() => scrollNavByPage(1)}
+            className="absolute right-1 top-1/2 z-20 flex h-8 w-7 -translate-y-1/2 items-center justify-center rounded-lg border border-cyan-400/25 bg-black/80 text-cyan-300 shadow-lg backdrop-blur-md transition hover:bg-cyan-400/15">
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        )}
         </div>
 
         <Button
