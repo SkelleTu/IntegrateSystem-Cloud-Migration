@@ -35,6 +35,7 @@ import { registerMarketingAIRoutes } from "./marketing-ai.js";
 import { registerTerminalRoutes } from "./terminal/index.js";
 import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
 import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
+import { registerCashierRoutes, validateSaleAgainstConfig } from "./cashier-sqlite";
 
 const uploadStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: any) => {
@@ -163,7 +164,9 @@ function moduleForApiPath(pathname: string): string | null {
   if (p.startsWith("/api/labels")) return "labels";
   if (p.startsWith("/api/credit-internal/cashier")) return "cashier";
   if (p.startsWith("/api/credit-internal")) return "master";
-  if (p.startsWith("/api/transactions") || p.startsWith("/api/finance")) return "finance";
+  if (p === "/api/platform-state") return null; // estado do próprio usuário; auth na rota
+  if (p.startsWith("/api/cashier") || p.startsWith("/api/payments/pix")) return "cashier";
+  if (p.startsWith("/api/transactions") || p.startsWith("/api/finance") || p.startsWith("/api/financial")) return "finance";
   if (p.startsWith("/api/reports") || p.startsWith("/api/analytics")) return "reports";
   if (p.startsWith("/api/inventory") || p.startsWith("/api/products") || p.startsWith("/api/batches")) return "inventory";
   if (p.startsWith("/api/cash-register") || p.startsWith("/api/cash-registers") || p.startsWith("/api/sales") || p.startsWith("/api/services") || p.startsWith("/api/tickets") || p.startsWith("/api/queue") || p.startsWith("/api/menu-items") || p.startsWith("/api/categories")) return "cashier";
@@ -175,6 +178,7 @@ function moduleForApiPath(pathname: string): string | null {
 }
 function actionForApiRequest(method: string, pathname: string): string {
   const p = String(pathname || "").toLowerCase();
+  if (method === "DELETE" && p.includes("/suspended-sales/")) return "edit";
   if (/\/(cancel|cancelar)(\/|$)/.test(p)) return "administer";
   if (/(approve|review|authorize|emitir|emit-fiscal|suspend|reactivate|restore)/.test(p)) return "approve";
   if (method === "GET" || method === "HEAD") return "view";
@@ -620,6 +624,7 @@ export async function registerRoutes(
   // Register the SQLite feature routes after session and permission middleware.
   registerAccountBranchesSqliteRoutes(app);
   registerMarketingSqliteRoutes(app);
+  registerCashierRoutes(app);
 
   passport.use(
     new LocalStrategy(async (username, password, done) => {
@@ -729,7 +734,7 @@ export async function registerRoutes(
 
   app.get("/api/financial/cogs", isAuthenticated, async (req: any, res: any) => {
     const user=req.user as any; if(!hasAdminRole(user)) return res.status(403).json({message:"Acesso restrito à gestão."});
-    if(!neonPool || !neonOperational) return res.json({revenue:0,cogs:0,grossProfit:0,trackedItems:0});
+    if(!neonPool || !neonOperational) return res.status(503).json({code:"NEON_UNAVAILABLE",message:"Réplica Neon indisponível: lucro bruto não calculado (não é zero)."});
     const start=String(req.query.start||""); const end=String(req.query.end||"");
     const params:any[]=[]; const where:string[]=["s.status='completed'"];
     if(start){params.push(start+"T00:00:00-03:00");where.push("s.created_at >= $"+params.length+"::timestamptz");}
@@ -740,7 +745,7 @@ export async function registerRoutes(
   app.get("/api/audit/events", isAuthenticated, async (req: any, res: any) => {
     const user = req.user as any;
     if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito à gestão." });
-    if (!neonPool || !neonOperational) return res.json([]);
+    if (!neonPool || !neonOperational) return res.status(503).json({code:"NEON_UNAVAILABLE",message:"Réplica Neon indisponível: auditoria não consultada (não está vazia)."});
     await ensureAuditTriggers();
     const params: any[] = []; const where: string[] = [];
     const add = (part: string, value: any) => { params.push(value); where.push(part.replace("$N", "$" + params.length)); };
@@ -3422,8 +3427,11 @@ export async function registerRoutes(
         validatedTimeZone = "America/Sao_Paulo";
       }
 
+      const { enterpriseId: _ignoredEnterpriseId, ...openBody } = req.body || {};
       const data = insertCashRegisterSchema.parse({
-        ...req.body,
+        ...openBody,
+        enterpriseId: Number(user.enterpriseId || 0) || null,
+        terminalId: req.body?.terminalId ? Number(req.body.terminalId) : null,
         userId: user.id,
         status: "open",
         openedAt: new Date(),
@@ -3551,13 +3559,14 @@ export async function registerRoutes(
       }
     }
     const itemsTotal = items.reduce((sum: number, item: any) => sum + Number(item.totalPrice), 0);
-    if (!Number.isSafeInteger(itemsTotal) || itemsTotal !== totalAmount) {
-      return res.status(400).json({ message: "A soma dos itens deve corresponder ao total da venda." });
+    const discountAmount = Number(sale.discountAmount ?? sale.discount?.amountCents ?? (itemsTotal - totalAmount));
+    if (!Number.isSafeInteger(itemsTotal) || !Number.isSafeInteger(discountAmount) ||
+        discountAmount < 0 || itemsTotal - discountAmount !== totalAmount) {
+      return res.status(400).json({ message: "Bruto dos itens menos desconto deve corresponder ao total da venda." });
     }
-    const validPaymentMethods = new Set(["cash", "card", "pix", "credit_internal"]);
     for (const [index, payment] of payments.entries()) {
       const amount = Number(payment?.amount);
-      if (!validPaymentMethods.has(String(payment?.method)) || !Number.isSafeInteger(amount) || amount <= 0) {
+      if (!String(payment?.method || "") || !Number.isSafeInteger(amount) || amount <= 0) {
         return res.status(400).json({ message: `Pagamento ${index + 1} inválido: método ou valor não permitido.` });
       }
     }
@@ -3567,22 +3576,49 @@ export async function registerRoutes(
     }
 
     const creditPayment = payments.find((p: any) => String(p?.method) === "credit_internal");
-    const creditCustomerId = creditPayment ? Number(sale?.creditCustomerId) : null;
+    const creditCustomerId = creditPayment
+      ? Number(sale?.creditCustomerId ?? creditPayment.creditCustomerId)
+      : null;
     if (creditPayment && (creditCustomerId === null || !Number.isSafeInteger(creditCustomerId) || creditCustomerId <= 0)) {
       return res.status(400).json({ message: "Selecione um cliente válido para o Crédito Interno." });
     }
     if (creditPayment && payments.filter((p:any)=>String(p?.method)==="credit_internal").length > 1) {
       return res.status(400).json({ message: "A venda pode ter somente um pagamento em Crédito Interno." });
     }
-    const parsedSale = insertSaleSchema.parse({ 
-      ...sale, 
-      cashRegisterId: register.id, 
+    // Validação contra a configuração do caixa (desconto/CPF/métodos/taxas/
+    // estoque). Simulação não passa: não baixa estoque nem lança financeiro
+    // (storage.createSale isola status=simulation), só confere os totais acima.
+    let cashierValidation: ReturnType<typeof validateSaleAgainstConfig> | null = null;
+    if (String(sale.status || "completed") !== "simulation") {
+      try {
+        cashierValidation = validateSaleAgainstConfig({
+          enterpriseId: Number(user.enterpriseId || 0),
+          terminalId: sale.terminalId ? Number(sale.terminalId) : (register as any).terminalId ?? null,
+          user,
+          sale: { ...sale, discountAmount, discountReason: sale.discountReason ?? sale.discount?.reason ?? null },
+          items, payments,
+        });
+      } catch (err: any) {
+        return res.status(err.status || 400).json({ message: err.message, code: err.code });
+      }
+    }
+    const { discount: _discountDraft, subtotalAmount: _subtotalAmount, suspendedSaleId: _suspendedSaleId, ...saleFields } = sale;
+    const parsedSale = insertSaleSchema.parse({
+      ...saleFields,
+      cashRegisterId: register.id,
       userId: user.id,
+      enterpriseId: Number(user.enterpriseId || 0) || null,
+      terminalId: sale.terminalId ? Number(sale.terminalId) : (register as any).terminalId ?? null,
+      grossAmount: cashierValidation?.grossCents ?? itemsTotal,
+      discountAmount: cashierValidation?.discountCents ?? discountAmount,
+      discountReason: sale.discountReason ?? sale.discount?.reason ?? null,
+      discountAuthorizedBy: discountAmount > 0 ? user.id : null,
       fiscalStatus: sale.customerTaxId ? "pending" : "none",
       createdAt: new Date()
     });
     const parsedItems = items.map((item: any) => insertSaleItemSchema.parse(item));
-    const parsedPayments = payments.map((p: any) => insertPaymentSchema.parse(p));
+    const parsedPayments = (cashierValidation?.payments ?? payments).map((p: any) =>
+      insertPaymentSchema.parse({ ...p, enterpriseId: Number(user.enterpriseId || 0) || null }));
 
     const newSale = await storage.createSale(
       parsedSale,
@@ -3591,6 +3627,13 @@ export async function registerRoutes(
       creditPayment ? { customerId: creditCustomerId!, enterpriseId: Number(user.enterpriseId || 0) } : undefined
     );
 
+    if (sale.suspendedSaleId) {
+      try {
+        localSqlite.run(
+          "UPDATE suspended_sales SET status='completed', completed_sale_id=?, updated_at=? WHERE id=? AND enterprise_id=?",
+          [newSale.id, Date.now(), Number(sale.suspendedSaleId), Number(user.enterpriseId || 0)]);
+      } catch (err) { console.error("[SALE] Falha ao concluir venda suspensa:", err); }
+    }
     if (ticketId) {
       // Mark ticket as completed when sale is finalized
       await db.update(tickets).set({ status: "completed" }).where(eq(tickets.id, ticketId));
@@ -3624,10 +3667,22 @@ export async function registerRoutes(
     try {
       const { start, end } = req.query;
       const filters: any = {};
-      if (start) filters.startDate = new Date(start as string);
-      if (end) filters.endDate = new Date(end as string);
+      const parseDate = (value: unknown) => {
+        if (!value || value === "undefined" || value === "") return undefined;
+        const date = new Date(value as string);
+        return isNaN(date.getTime()) ? null : date;
+      };
+      const startDate = parseDate(start);
+      const endDate = parseDate(end);
+      if (startDate === null || endDate === null) {
+        return res.status(400).json({ message: "Período inválido para o histórico de caixas." });
+      }
+      if (startDate) filters.startDate = startDate;
+      if (endDate) filters.endDate = endDate;
+      const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 200);
+      const offset = Math.max(Number(req.query.offset || 0), 0);
 
-      const registers = await storage.getCashRegisters(filters);
+      const registers = (await storage.getCashRegisters(filters)).slice(offset, offset + limit);
       
       // For each register, fetch its sales with items
       const enrichedRegisters = await Promise.all(registers.map(async (reg) => {
@@ -3706,8 +3761,7 @@ export async function registerRoutes(
 
   app.get("/api/transactions", isAuthenticated, async (req, res) => {
     try {
-      const { start, end, businessType } = req.query;
-      console.log('API Request - GET /api/transactions:', { start, end, businessType });
+      const { start, end } = req.query; // businessType ignorado: escopo é a empresa da sessão, não o rótulo do cliente
       
       let startDate: Date | undefined;
       let endDate: Date | undefined;
@@ -3724,11 +3778,7 @@ export async function registerRoutes(
         if (isValidDate(date)) endDate = date;
       }
 
-      const filters = {
-        startDate,
-        endDate,
-        businessType: businessType as string,
-      };
+      const filters = { startDate, endDate };
       const list = await storage.getTransactions(filters);
       console.log('Storage returned transactions count:', list.length);
       res.json(list);
@@ -3740,7 +3790,12 @@ export async function registerRoutes(
 
   app.post("/api/transactions", isAuthenticated, async (req, res) => {
     try {
-      const input = insertTransactionSchema.parse(req.body);
+      const user = req.user as any;
+      const input = insertTransactionSchema.parse({
+        ...req.body,
+        enterpriseId: Number(user?.enterpriseId || 0) || null,
+        affectsResult: req.body?.affectsResult ?? 1,
+      });
       const transaction = await storage.createTransaction(input);
       res.status(201).json(transaction);
     } catch (err) {

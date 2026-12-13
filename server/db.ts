@@ -915,7 +915,7 @@ export async function ensureAuditTriggers() {
           ELSE 'delete'
         END,
         CASE
-          WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register') THEN 'caixa'
+          WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state') THEN 'caixa'
           WHEN TG_TABLE_NAME IN ('products','batches','batch_logs','inventory','inventory_logs','inventory_restocks','stock_snapshots') THEN 'estoque'
           WHEN TG_TABLE_NAME IN ('transactions') THEN 'financeiro'
           WHEN TG_TABLE_NAME IN ('nfce','fiscal_settings') THEN 'fiscal'
@@ -941,7 +941,8 @@ export async function ensureAuditTriggers() {
       FOREACH t IN ARRAY ARRAY[
         'users','enterprises','cash_register','sales','sale_items','payments','transactions',
         'inventory','inventory_logs','inventory_restocks','products','batches','batch_logs',
-        'stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services'
+        'stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services',
+        'cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state'
       ] LOOP
         IF to_regclass(t) IS NOT NULL THEN
           EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I', t, t);
@@ -1046,6 +1047,43 @@ export async function setupDatabase() {
     "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'barber'",
     "ALTER TABLE users ADD COLUMN fingerprint_id TEXT",
     "ALTER TABLE users ADD COLUMN enterprise_id INTEGER",
+    // Caixa completo (PR #25): colunas novas de shared/schema.ts precisam da
+    // migração aqui — verify-db-schema.mjs só lê shared/schema.ts + server/db.ts
+    // (os ALTERs de server/cashier-schema.ts não contam p/ a paridade) e esta
+    // lista também alimenta as migrações remotas do Turso. Tipos/defaults
+    // idênticos aos SQLITE_ALTERS de server/cashier-schema.ts; duplicate
+    // column é tolerado acima e o remoto só aplica as que faltam.
+    "ALTER TABLE cash_register ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN terminal_id INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN expected_amount INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN counted_breakdown TEXT",
+    "ALTER TABLE cash_register ADD COLUMN z_sequence INTEGER",
+    "ALTER TABLE cash_register ADD COLUMN notes TEXT",
+    "ALTER TABLE sales ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE sales ADD COLUMN terminal_id INTEGER",
+    "ALTER TABLE sales ADD COLUMN gross_amount INTEGER",
+    "ALTER TABLE sales ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sales ADD COLUMN discount_reason TEXT",
+    "ALTER TABLE sales ADD COLUMN discount_authorized_by INTEGER",
+    "ALTER TABLE sale_items ADD COLUMN discount_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE payments ADD COLUMN fee_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN net_amount INTEGER",
+    "ALTER TABLE payments ADD COLUMN brand TEXT",
+    "ALTER TABLE payments ADD COLUMN installments INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN authorization_code TEXT",
+    "ALTER TABLE payments ADD COLUMN nsu TEXT",
+    "ALTER TABLE payments ADD COLUMN tendered_amount INTEGER",
+    "ALTER TABLE payments ADD COLUMN change_amount INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN card_kind TEXT",
+    "ALTER TABLE payments ADD COLUMN pix_txid TEXT",
+    "ALTER TABLE payments ADD COLUMN credit_customer_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN cash_register_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN source_type TEXT",
+    "ALTER TABLE transactions ADD COLUMN source_id INTEGER",
+    "ALTER TABLE transactions ADD COLUMN method TEXT",
+    "ALTER TABLE transactions ADD COLUMN affects_result INTEGER NOT NULL DEFAULT 1",
   ];
   for (const migration of localMigrations) {
     try {
@@ -1410,7 +1448,7 @@ export async function verifyNeonInBackground(): Promise<void> {
           NULLIF(current_setting('aura.enterprise_id',true),'')::INTEGER,
           NULLIF(current_setting('aura.actor_user_id',true),'')::INTEGER,
           lower(TG_OP),
-          CASE WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register') THEN 'caixa'
+          CASE WHEN TG_TABLE_NAME IN ('sales','sale_items','payments','cash_register','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state') THEN 'caixa'
                WHEN TG_TABLE_NAME IN ('products','batches','batch_logs','inventory','inventory_logs','inventory_restocks','stock_snapshots') THEN 'estoque'
                WHEN TG_TABLE_NAME='transactions' THEN 'financeiro'
                WHEN TG_TABLE_NAME IN ('nfce','fiscal_settings') THEN 'fiscal'
@@ -1428,7 +1466,7 @@ export async function verifyNeonInBackground(): Promise<void> {
       DO $do$
       DECLARE t TEXT;
       BEGIN
-        FOREACH t IN ARRAY ARRAY['users','enterprises','cash_register','sales','sale_items','payments','transactions','inventory','inventory_logs','inventory_restocks','products','batches','batch_logs','stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services'] LOOP
+        FOREACH t IN ARRAY ARRAY['users','enterprises','cash_register','sales','sale_items','payments','transactions','inventory','inventory_logs','inventory_restocks','products','batches','batch_logs','stock_snapshots','fiscal_settings','nfce','time_clock','tickets','menu_items','categories','services','cashier_movements','cashier_summaries','suspended_sales','sale_reversals','cashier_terminals','cashier_settings','platform_state'] LOOP
           EXECUTE format('DROP TRIGGER IF EXISTS aura_audit_%I ON %I',t,t);
           EXECUTE format('CREATE TRIGGER aura_audit_%I AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION aura_audit_row_change()',t,t);
         END LOOP;

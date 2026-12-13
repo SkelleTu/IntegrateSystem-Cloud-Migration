@@ -1,6 +1,6 @@
 // PostgreSQL schema for the Neon primary database.
 // Kept separate from shared/schema.ts so the local SQLite adapter remains available.
-import { pgTable, text, integer, serial, boolean, timestamp, numeric, bigint, index } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, serial, boolean, timestamp, numeric, bigint, index, jsonb } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -105,6 +105,12 @@ export const cashRegisters = pgTable("cash_register", {
   difference: integer("difference"), // in cents
   status: text("status").notNull(), // "open", "closed", "closed_pending_review"
   timezone: text("timezone").notNull().default("America/Sao_Paulo"),
+  enterpriseId: integer("enterprise_id"),
+  terminalId: integer("terminal_id"),
+  expectedAmount: integer("expected_amount"),
+  countedBreakdown: jsonb("counted_breakdown"),
+  zSequence: integer("z_sequence"),
+  notes: text("notes"),
   reviewedAt: timestamp("reviewed_at", { mode: "date" }),
   reviewedByUserId: integer("reviewed_by_user_id"),
 });
@@ -126,7 +132,13 @@ export const sales = pgTable("sales", {
   fiscalXml: text("fiscal_xml"), 
   fiscalError: text("fiscal_error"), 
   fiscalType: text("fiscal_type").default("NFCe"), 
-  status: text("status").notNull().default("completed"), 
+  status: text("status").notNull().default("completed"),
+  enterpriseId: integer("enterprise_id"),
+  terminalId: integer("terminal_id"),
+  grossAmount: integer("gross_amount"),
+  discountAmount: integer("discount_amount").notNull().default(0),
+  discountReason: text("discount_reason"),
+  discountAuthorizedBy: integer("discount_authorized_by"),
   createdAt: timestamp("created_at", { mode: "date" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -139,7 +151,8 @@ export const saleItems = pgTable("sale_items", {
   unitPrice: integer("unit_price").notNull(), // in cents
   totalPrice: integer("total_price").notNull(), // in cents
   costTotal: integer("cost_total"), // historical total acquisition cost for this sold item, in cents
-  unitType: text("unit_type").default("unit").notNull(), 
+  unitType: text("unit_type").default("unit").notNull(),
+  discountAmount: integer("discount_amount").notNull().default(0),
 });
 
 export const payments = pgTable("payments", {
@@ -147,6 +160,18 @@ export const payments = pgTable("payments", {
   saleId: integer("sale_id").notNull(),
   method: text("method").notNull(), // "cash", "card", "pix"
   amount: integer("amount").notNull(), // in cents
+  enterpriseId: integer("enterprise_id"),
+  feeAmount: integer("fee_amount").notNull().default(0),
+  netAmount: integer("net_amount"),
+  brand: text("brand"),
+  installments: integer("installments").notNull().default(1),
+  authorizationCode: text("authorization_code"),
+  nsu: text("nsu"),
+  tenderedAmount: integer("tendered_amount"),
+  changeAmount: integer("change_amount").notNull().default(0),
+  cardKind: text("card_kind"),
+  pixTxid: text("pix_txid"),
+  creditCustomerId: integer("credit_customer_id"),
   createdAt: timestamp("created_at", { mode: "date" }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -157,6 +182,12 @@ export const transactions = pgTable("transactions", {
   category: text("category").notNull(), 
   description: text("description").notNull(),
   amount: integer("amount").notNull(), // in cents
+  enterpriseId: integer("enterprise_id"),
+  cashRegisterId: integer("cash_register_id"),
+  sourceType: text("source_type"),
+  sourceId: integer("source_id"),
+  method: text("method"),
+  affectsResult: integer("affects_result").notNull().default(1),
   createdAt: timestamp("created_at", { mode: "date" }).notNull().$defaultFn(() => new Date()),
 });
 

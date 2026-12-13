@@ -1,7 +1,7 @@
-import { useState, useMemo } from "react";
+import { useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { queryClient } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
@@ -18,50 +18,50 @@ import {
   ChevronRight
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
-import type { CashRegister, Sale } from "@shared/schema";
+import type { CashRegister } from "@shared/schema";
+import { cashierApi } from "@/features/cashier/cashier-api";
+import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvider";
 
 export default function CashierClose() {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const [closingAmount, setClosingAmount] = useState("");
   
-  const { data: register, isLoading: isLoadingRegister } = useQuery<CashRegister>({
+  const platform = usePlatformStateContext();
+  const toleranceCents = platform.state.settings.cashier.closeToleranceCents;
+  const { data: register, isLoading: isLoadingRegister, error: registerError } = useQuery<CashRegister | null>({
     queryKey: ["/api/cash-register/open"],
-  });
-
-  const { data: registers = [] } = useQuery<(CashRegister & { sales?: (Sale & { payments?: { method: string; amount: number }[] })[] })[]>({
-    queryKey: ["/api/cash-registers/history"],
     queryFn: async () => {
-      const res = await fetch("/api/cash-registers/history");
-      if (!res.ok) return [];
+      const res = await fetch("/api/cash-register/open");
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`Falha ao consultar o caixa aberto (${res.status}).`);
       return res.json();
     },
+  });
+
+  // Resumo único do servidor (Leitura X): abertura + dinheiro + suprimentos
+  // − sangrias. Não baixa mais o histórico inteiro p/ filtrar no cliente.
+  const { data: shiftReport, error: reportError } = useQuery({
+    queryKey: ["/api/cash-register/shift-report", register?.id],
+    queryFn: cashierApi.shiftReportX,
     enabled: !!register,
   });
 
-  // O caixa físico recebe apenas pagamentos em dinheiro. Cartão e Pix
-  // permanecem na venda, mas não entram no valor esperado da gaveta.
-  const totalCashSales = useMemo(() => {
-    const registerSales = registers.find((item) => item.id === register?.id)?.sales ?? [];
-    return registerSales
-      .filter((sale) => sale.status === "completed")
-      .reduce((sum, sale) => sum + (sale.payments ?? [])
-        .filter((payment) => payment.method === "cash")
-        .reduce((paymentSum, payment) => paymentSum + Number(payment.amount || 0), 0), 0);
-  }, [registers, register?.id]);
-  
-  const expectedTotal = (register?.openingAmount || 0) + totalCashSales;
+  const totalCashSales = shiftReport?.byMethod.cash ?? 0;
+  const expectedTotal = shiftReport?.expectedDrawerCents ?? (register?.openingAmount || 0);
 
   const closeMutation = useMutation({
-    mutationFn: async (amount: number) => {
-      const res = await apiRequest("POST", "/api/cash-register/close", { closingAmount: amount });
-      return res.json();
-    },
+    mutationFn: async (amount: number) => cashierApi.shiftReportZ(Math.round(amount * 100)),
     onSuccess: () => {
       queryClient.setQueryData(["/api/cash-register/open"], null);
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
-      toast({ title: "Caixa encerrado com sucesso!" });
+      toast({ title: "Caixa encerrado com sucesso (Redução Z)!" });
       setLocation("/caixa");
+    },
+    onError: (error: any) => {
+      toast({ title: "Falha ao fechar o caixa",
+        description: String(error?.message || error).replace(/^\d+:\s*/, "").slice(0, 240),
+        variant: "destructive" });
     },
   });
 
@@ -79,6 +79,19 @@ export default function CashierClose() {
     );
   }
 
+  if (registerError || reportError) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center bg-black gap-4 p-6 text-center">
+        <AlertCircle className="w-16 h-16 text-red-500" />
+        <p className="text-red-300 font-bold uppercase tracking-widest max-w-md">
+          {String(((registerError || reportError) as Error)?.message || "Falha ao consultar o caixa.")}
+        </p>
+        <p className="text-zinc-500 text-xs font-bold uppercase">O esperado não foi calculado — não feche com valor zerado.</p>
+        <Button onClick={() => setLocation("/caixa")} variant="outline">Voltar ao PDV</Button>
+      </div>
+    );
+  }
+
   if (!register) {
     return (
       <div className="flex h-screen flex-col items-center justify-center bg-black gap-4">
@@ -91,7 +104,7 @@ export default function CashierClose() {
 
   const actualAmount = Math.round(Number(closingAmount.replace(",", ".")) * 100) || 0;
   const diff = actualAmount - expectedTotal;
-  const isDiffAcceptable = Math.abs(diff) <= 300; // R$ 3,00 tolerance
+  const isDiffAcceptable = Math.abs(diff) <= toleranceCents;
 
   return (
     <div className="min-h-screen bg-black text-white p-4 md:p-8 flex flex-col items-center max-w-7xl mx-auto">
@@ -203,7 +216,7 @@ export default function CashierClose() {
             <div className="flex items-center justify-center gap-6 pt-4">
               <div className="flex items-center gap-2">
                 <div className={`h-2 w-2 rounded-full ${isDiffAcceptable ? 'bg-primary' : 'bg-red-500'} animate-pulse`} />
-                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-500">Tolerância: R$ 3,00</span>
+                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-500">Tolerância: R$ {(toleranceCents / 100).toFixed(2)}</span>
               </div>
               <div className="h-4 w-[1px] bg-white/10" />
               <p className="text-[10px] font-black uppercase tracking-widest text-zinc-500">

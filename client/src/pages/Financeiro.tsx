@@ -18,14 +18,27 @@ import { useAuth } from "@/hooks/use-auth";
 import { Badge } from "@/components/ui/badge";
 import { LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvider";
 
 export default function Financeiro() {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const { user } = useAuth();
-  const [businessType, setBusinessType] = useState<string>("outro");
+  const platform = usePlatformStateContext();
   const businessToday = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  const [dateRange, setDateRange] = useState({ start: businessToday, end: businessToday });
+  const thirtyDaysAgo = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() - 29 * 86400000));
+  const savedFilters = platform.state.filters["/financeiro"] ?? {};
+  const [dateRange, setDateRangeState] = useState({
+    start: typeof savedFilters.start === "string" ? savedFilters.start : thirtyDaysAgo,
+    end: typeof savedFilters.end === "string" ? savedFilters.end : businessToday,
+  });
+  const setDateRange = (updater: { start: string; end: string } | ((prev: { start: string; end: string }) => { start: string; end: string })) => {
+    setDateRangeState((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      platform.updateFilters("/financeiro", { start: next.start, end: next.end });
+      return next;
+    });
+  };
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const dateRangeValid = dateRange.start <= dateRange.end;
 
@@ -41,26 +54,26 @@ export default function Financeiro() {
     );
   }
 
-  const { data: sales, isLoading: isLoadingSales } = useQuery<any[]>({
+  const { data: sales, isLoading: isLoadingSales, error: salesError } = useQuery<any[]>({
     queryKey: ["/api/sales", dateRange.start, dateRange.end],
     queryFn: async () => {
       const start = new Date(dateRange.start + 'T00:00:00-03:00');
       const end = new Date(dateRange.end + 'T23:59:59.999-03:00');
       const res = await fetch(`/api/sales?start=${start.toISOString()}&end=${end.toISOString()}`);
+      if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver vendas." : `Falha ao buscar vendas (${res.status}).`);
       return res.json();
     },
     enabled: dateRangeValid,
     refetchInterval: 30000,
   });
 
-  const { data: transactions, isLoading: isLoadingTransactions } = useQuery<Transaction[]>({
-    queryKey: ["/api/transactions", dateRange.start, dateRange.end, businessType],
+  const { data: transactions, isLoading: isLoadingTransactions, error: transactionsError } = useQuery<Transaction[]>({
+    queryKey: ["/api/transactions", dateRange.start, dateRange.end],
     queryFn: async () => {
       const start = new Date(dateRange.start + 'T00:00:00-03:00');
       const end = new Date(dateRange.end + 'T23:59:59.999-03:00');
-      const url = `/api/transactions?start=${start.toISOString()}&end=${end.toISOString()}&businessType=${businessType}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error("Erro ao buscar transações");
+      const res = await fetch(`/api/transactions?start=${start.toISOString()}&end=${end.toISOString()}`);
+      if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver o financeiro." : `Erro ao buscar transações (${res.status}).`);
       return res.json();
     },
     enabled: dateRangeValid,
@@ -70,7 +83,7 @@ export default function Financeiro() {
   const form = useForm({
     resolver: zodResolver(insertTransactionSchema),
     defaultValues: {
-      businessType,
+      businessType: "outro", // rótulo legado; escopo real é a empresa da sessão
       type: "expense",
       category: "outros",
       description: "",
@@ -133,9 +146,9 @@ export default function Financeiro() {
   };
 
 
-  const { data: cogsData } = useQuery<any>({
+  const { data: cogsData, error: cogsError } = useQuery<any>({
     queryKey: ["/api/financial/cogs", dateRange.start, dateRange.end],
-    queryFn: async () => { const res=await fetch(`/api/financial/cogs?start=${dateRange.start}&end=${dateRange.end}`); if(!res.ok) throw new Error("Erro ao calcular lucro bruto"); return res.json(); },
+    queryFn: async () => { const res=await fetch(`/api/financial/cogs?start=${dateRange.start}&end=${dateRange.end}`); if(!res.ok) { const body=await res.json().catch(()=>({})); throw new Error(body.message || "Erro ao calcular lucro bruto"); } return res.json(); },
     enabled: dateRangeValid,
     refetchInterval: 30000,
   });
@@ -178,15 +191,16 @@ export default function Financeiro() {
       const n = Number(value);
       return Number.isFinite(n) ? n : 0;
     };
-    const extraIncome = (transactions || []).filter(t => t.type === "income" && t.category !== "vendas" && t.businessType === businessType).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
-    const expenses = (transactions || []).filter(t => t.type === "expense" && t.businessType === businessType).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
+    const affects = (t: any) => Number(t.affectsResult ?? 1) === 1;
+    const extraIncome = (transactions || []).filter(t => t.type === "income" && t.category !== "vendas" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
+    const expenses = (transactions || []).filter(t => t.type === "expense" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
     const inventoryValue = inventory.reduce((sum, item) => sum + (toFiniteNumber(item.costPrice) * toFiniteNumber(item.quantity)), 0);
     const salesGross = completedSales.reduce((sum, s) => sum + toFiniteNumber(s.totalAmount), 0);
     const grossProfit = toFiniteNumber(cogsData?.grossProfit);
     const totalNet = grossProfit + extraIncome - expenses;
     const finalNetBalance = totalNet;
     return { gross: salesGross + extraIncome, net: totalNet, grossProfit, expenses, extraIncome, count: completedSales.length, inventoryValue, finalNetBalance };
-  }, [sales, transactions, inventory, businessType, cogsData]);
+  }, [sales, transactions, inventory, cogsData]);
 
   const onSubmit = (data: any) => {
     transactionMutation.mutate(data);
@@ -282,25 +296,6 @@ export default function Financeiro() {
                 <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
                   <FormField
                     control={form.control}
-                    name="businessType"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel className="text-[10px] uppercase font-black tracking-widest text-zinc-500">Unidade</FormLabel>
-                        <Select onValueChange={field.onChange} defaultValue={field.value}>
-                          <FormControl>
-                            <SelectTrigger className="bg-black border-white/10 h-12 rounded-xl">
-                              <SelectValue />
-                            </SelectTrigger>
-                          </FormControl>
-                          <SelectContent className="bg-zinc-900 border-white/10 text-white font-black italic">
-                            <SelectItem value="outro">Padaria</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={form.control}
                     name="type"
                     render={({ field }) => (
                       <FormItem>
@@ -379,17 +374,22 @@ export default function Financeiro() {
             <input type="date" min={dateRange.start} value={dateRange.end} onChange={(e) => setDateRange(prev => ({ ...prev, end: e.target.value }))} className="bg-transparent text-white text-[11px] font-bold border-0 focus:ring-0 [color-scheme:dark] px-3" />
           </div>
           
-          <Select value={businessType} onValueChange={(v: any) => setBusinessType(v)}>
-            <SelectTrigger className="w-[180px] bg-black border-white/10 text-white font-black uppercase italic text-[11px] h-11 rounded-xl">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="bg-zinc-900 border-white/10 text-white font-black italic">
-              <SelectItem value="outro">Unidade Padaria</SelectItem>
-            </SelectContent>
-          </Select>
+          <div className="flex gap-2">
+            <Button variant="outline" className="h-11 rounded-xl border-white/10 text-[11px] font-black uppercase italic"
+              onClick={() => setDateRange({ start: businessToday, end: businessToday })}>Hoje</Button>
+            <Button variant="outline" className="h-11 rounded-xl border-white/10 text-[11px] font-black uppercase italic"
+              onClick={() => setDateRange({ start: thirtyDaysAgo, end: businessToday })}>30 dias</Button>
+          </div>
         </header>
 
         <div className="flex-1 overflow-hidden p-6">
+          {(salesError || transactionsError || cogsError) && (
+            <div className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm font-bold text-red-300">
+              {[salesError, transactionsError, cogsError].filter(Boolean)
+                .map((e: any) => String(e?.message || e)).join(" · ")}
+              {" "}Os valores abaixo podem estar incompletos — isto não é zero.
+            </div>
+          )}
           {!dateRangeValid && (
             <div className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm font-bold text-red-300">
               Intervalo inválido: a data inicial não pode ser posterior à data final.
