@@ -300,6 +300,13 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
     const exportedBytes = localSqlite.export();
     const exported = Buffer.from(exportedBytes.buffer as ArrayBuffer, exportedBytes.byteOffset, exportedBytes.byteLength);
     if (exported.byteLength < 100) throw new Error("SQLite exportado está vazio ou inválido.");
+    // Nunca subir banco vazio por cima do checkpoint com dados (14/12/2026:
+    // instância vazia fez backup, virou o mais novo e zerou as telas).
+    let bizRows = 0;
+    for (const t of ["sales","products","transactions","financial_transactions","inventory","batches","inventory_batches","customers"]) {
+      try { const r = localSqlite.exec(`SELECT count(*) FROM "${t}"`); bizRows += Number(r[0]?.values?.[0]?.[0] || 0); } catch {}
+    }
+    if (bizRows === 0) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
 
     const uploaded = await uploadSqliteBackup(exported, token);
     if (!uploaded?.id || Number(uploaded.size || exported.byteLength) <= 0) {
