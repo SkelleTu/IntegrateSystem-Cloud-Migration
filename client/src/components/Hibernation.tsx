@@ -82,12 +82,12 @@ function useRealActivity(onIdleCheck: () => void) {
 export function HibernationOverlay() {
   const [hibernating, setHibernating] = useState(false);
   const [error, setError] = useState("");
-  const check = () => {
+  const check = (attempt = 99) => {
     fetch("/api/hibernation").then((r) => r.json())
-      .then((d) => setHibernating(Boolean(d.hibernating))).catch(() => {});
+      .then((d) => { const h = Boolean(d.hibernating); setHibernating(h); if (!h && attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); });
   };
   useEffect(check, []);
-  useRealActivity(check);
+  useRealActivity(() => check(0)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s
   if (!hibernating) return null;
   // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
   // quem barra não-mestre é o servidor (403), exibido aqui.
