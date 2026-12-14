@@ -329,7 +329,7 @@ function AppContent() {
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
+    <><HibernationOverlay /><QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <TourProvider>
           <PlatformStateProvider>
@@ -338,6 +338,6 @@ export default function App() {
           <TourEngine />
         </TourProvider>
       </TooltipProvider>
-    </QueryClientProvider>
+    </QueryClientProvider></>
   );
 }
