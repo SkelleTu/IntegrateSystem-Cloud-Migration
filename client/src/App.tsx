@@ -178,7 +178,7 @@ function Router() {
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 
   return (
-    <><HibernationOverlay /><div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
+    <><div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
       <div className="flex flex-col flex-1 overflow-hidden relative">
         <main className={`aura-module-theme flex-1 relative ${isImmersivePage ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"} ${["/financeiro", "/inventory", "/admin/monitoring", "/renda-variavel"].includes(location) ? "pt-20" : ""}`}>
           <Suspense fallback={<RouteLoading />}>
@@ -308,7 +308,7 @@ function AppContent() {
 
   return (
     <div className={`relative min-h-[100dvh] w-full bg-transparent ${isImmersivePage ? "overflow-hidden pb-0" : isAuthPage ? "overflow-x-hidden pb-0" : "overflow-x-hidden pb-8"}`}>
-      <BackgroundIcons /><HibernationOverlay />
+      <BackgroundIcons />
       <div className="flex flex-col w-full bg-transparent relative z-10 min-h-screen">
         <main className={`flex-1 relative bg-transparent flex flex-col ${!isLandingPage && !isImmersivePage && !isAuthPage ? "mb-12 sm:mb-0" : ""}`}>
           <LandingNavigation />
@@ -329,15 +329,18 @@ function AppContent() {
 
 export default function App() {
   return (
-    <><HibernationOverlay /><QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <TourProvider>
+          {/* Overlay fora do PlatformStateProvider/Router: hibernando, o restore
+              de estado fica em RECONECTANDO e o ACORDAR precisa aparecer mesmo assim. */}
+          <HibernationOverlay />
           <PlatformStateProvider>
             <AppContent />
           </PlatformStateProvider>
           <TourEngine />
         </TourProvider>
       </TooltipProvider>
-    </QueryClientProvider></>
+    </QueryClientProvider>
   );
 }
