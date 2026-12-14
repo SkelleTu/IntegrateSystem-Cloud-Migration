@@ -82,6 +82,8 @@ const healthPayload = () => ({
   // Não existe integração Sentry neste projeto (sem dependência @sentry/* nem
   // DSN): o valor real é false — nunca inventar Sentry configurado.
   sentry: false,
+  revision: process.env.K_REVISION || null,
+  buildMarker: "diag-telas-20261214",
 });
 // /health = liveness (sempre 200 com status starting|ok no corpo);
 // /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
@@ -105,6 +107,38 @@ app.get("/api/ready", (_req: Request, res: Response) => {
 // banco; até o initApp terminar, a API responde 503 JSON (o cliente tenta de
 // novo) e os arquivos estáticos/SPA já são servidos — sem página branca de
 // dezenas de segundos no reload nem landing esperando o banco.
+
+// Diagnostico telas zeradas (14/12/2026): contagens/colunas/tipos distintos
+// das tabelas das telas, sem valores de registros.
+app.get("/api/diag/telas", async (_req: Request, res: Response) => {
+  try {
+    const { localSqlite } = await import("./db");
+    const tables = ["transactions","financial_transactions","sales","products","inventory","batches","inventory_batches","cash_registers","cash_register"];
+    const out: any = { revision: process.env.K_REVISION || null, buildMarker: "diag-telas-20261214", uptimeSeconds: Math.floor(process.uptime()), tables: {} };
+    for (const t of tables) {
+      try {
+        const cols = (localSqlite.exec(`PRAGMA table_info("${t}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
+        if (!cols.length) { out.tables[t] = { exists: false }; continue; }
+        const count = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${t}"`)[0]?.values?.[0]?.[0] ?? 0);
+        const info: any = { exists: true, count, columns: cols };
+        for (const c of ["type","status","business_type","enterprise_id"]) {
+          if (cols.includes(c)) {
+            const rows = localSqlite.exec(`SELECT "${c}", COUNT(*) FROM "${t}" GROUP BY "${c}" ORDER BY 2 DESC LIMIT 12`)[0]?.values ?? [];
+            info["distinct_" + c] = rows.map((r: any[]) => [r[0], Number(r[1])]);
+          }
+        }
+        for (const c of ["created_at","date","data"]) {
+          if (cols.includes(c)) {
+            const r = localSqlite.exec(`SELECT MIN("${c}"), MAX("${c}") FROM "${t}"`)[0]?.values?.[0] ?? [];
+            info["range_" + c] = [r[0] ?? null, r[1] ?? null];
+          }
+        }
+        out.tables[t] = info;
+      } catch (e: any) { out.tables[t] = { error: String(e?.message || e) }; }
+    }
+    res.json(out);
+  } catch (e: any) { res.status(500).json({ message: String(e?.message || e) }); }
+});
 app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   // Hibernação: gate antes das rotas (503 curto, sem segurar conexão);
   // liberadas: status/login/logout/user/health p/ mestre acordar.
