@@ -86,6 +86,8 @@ function buildBootstrapApp(): Express {
     uptimeSeconds: Math.floor(process.uptime()),
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
     sentry: false,
+    revision: process.env.K_REVISION || null,
+    restoreError: (globalThis as any).__auraRestoreError || null,
   });
   // /health é LIVENESS (200 assim que a porta abre) — a startup probe do
   // Cloud Run não pode matar a revisão enquanto o checkpoint restaura.
