@@ -55,7 +55,7 @@ export const AUTO_HIBERNATE_MS = Math.max(60_000,
 // da subida nem antes de alguém conseguir usar.
 let lastActivityAt = Date.now();
 let autoTimer: NodeJS.Timeout | null = null;
-export function noteRealActivity() { lastActivityAt = Date.now(); }
+export function noteRealActivity() { lastActivityAt = Date.now(); } export function wakeOnEntry() { noteRealActivity(); if (isHibernating()) void setHibernating(false, "wake-on-entry").catch((e: any) => console.error("[hibernation] wake-on-entry falhou:", e?.message || e)); } // LEI Victor: acessar a URL acorda sozinha, sem botao/overlay bloqueando
 
 function startAutoHibernate() {
   if (autoTimer) return;
