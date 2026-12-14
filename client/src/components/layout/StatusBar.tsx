@@ -32,12 +32,12 @@ export function StatusBar() {
 
   const { data: dbStatus, isError: dbStatusError } = useQuery<DBStatus>({
     queryKey: ["/api/db/status"],
-    refetchInterval: 60000,
+    refetchInterval: () => document.hidden ? false : 60000, refetchIntervalInBackground: false,
   });
 
   const { data: googleDriveStatus, isError: googleDriveError } = useQuery<GoogleDriveStatus>({
     queryKey: ["/api/google-drive/status"],
-    refetchInterval: 60000,
+    refetchInterval: () => document.hidden ? false : 60000, refetchIntervalInBackground: false,
   });
 
   useEffect(() => {

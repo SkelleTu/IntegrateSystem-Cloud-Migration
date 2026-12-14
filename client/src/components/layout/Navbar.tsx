@@ -37,6 +37,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState } from "react";
 import { requestMasterAuthorization } from "@/lib/masterAccess";
+import { HibernationButton } from "@/components/Hibernation";
 
 export function Navbar() {
   const [location, setLocation] = useLocation();
@@ -500,6 +501,7 @@ export function Navbar() {
                     <ShieldAlert className="mr-2 h-4 w-4" />
                     <span className="font-bold uppercase text-[10px] tracking-widest">Mestre</span>
                   </DropdownMenuItem>
+                  {isMasterAccount && <HibernationButton />}
                   <DropdownMenuSeparator className="bg-white/5" />
                   <DropdownMenuItem className="cursor-pointer text-red-500 hover:bg-red-500/10 transition-colors py-3" onClick={() => logout.mutate()}>
                     <LogOut className="mr-2 h-4 w-4" />
