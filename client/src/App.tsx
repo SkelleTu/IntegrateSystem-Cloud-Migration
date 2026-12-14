@@ -7,6 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useUser } from "@/hooks/use-auth";
 import { PlatformStateProvider } from "@/components/cashier/PlatformStateProvider";
 import { Loader2 } from "lucide-react";
+import { HibernationOverlay } from "@/components/Hibernation";
 
 import LandingPage from "@/pages/LandingPage";
 
@@ -177,7 +178,7 @@ function Router() {
   const isImmersivePage = isCashierPage || isRendaVariavelPage;
 
   return (
-    <div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
+    <><HibernationOverlay /><div className={`flex h-screen w-full ${isImmersivePage ? "overflow-hidden" : ""}`}>
       <div className="flex flex-col flex-1 overflow-hidden relative">
         <main className={`aura-module-theme flex-1 relative ${isImmersivePage ? "overflow-hidden" : "overflow-y-auto custom-scrollbar"} ${["/financeiro", "/inventory", "/admin/monitoring", "/renda-variavel"].includes(location) ? "pt-20" : ""}`}>
           <Suspense fallback={<RouteLoading />}>
@@ -230,7 +231,7 @@ function Router() {
           </Suspense>
         </main>
       </div>
-    </div>
+    </div></>
   );
 }
 
