@@ -1052,6 +1052,27 @@ export async function setupDatabase() {
     localSqlite.prepare(stmt).run();
   }
 
+  // ── Backfill legado → tabelas novas (14/12/2026, telas zeradas) ──────────
+  // O checkpoint guarda dados reais em tabelas legadas; as telas leem as
+  // novas. Copia por colunas comuns, só com destino vazio, INSERT OR IGNORE
+  // (idempotente, sem duplicar). Falha aqui não derruba o boot.
+  for (const [legacy, target] of [["financial_transactions", "transactions"], ["inventory_batches", "batches"]] as const) {
+    try {
+      const cols = (t: string) => (localSqlite.exec(`PRAGMA table_info("${t}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
+      const targetCols = cols(target);
+      const common = cols(legacy).filter((c) => targetCols.includes(c));
+      const targetCount = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
+      if (common.length > 0 && targetCount === 0) {
+        const list = common.map((c) => `"${c}"`).join(", ");
+        localSqlite.exec(`INSERT OR IGNORE INTO "${target}" (${list}) SELECT ${list} FROM "${legacy}"`);
+        const after = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
+        console.log(`[DB BACKFILL] ${legacy} -> ${target}: ${after} registros`);
+      }
+    } catch (error) {
+      console.warn(`[DB BACKFILL] ${legacy} -> ${target} ignorado:`, (error as Error).message);
+    }
+  }
+
   // ── SQLite local: migrações incrementais (espelho das remotas) ───────────
   localMigrations = [
     "ALTER TABLE cash_register ADD COLUMN timezone TEXT DEFAULT 'America/Sao_Paulo'",
