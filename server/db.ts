@@ -63,9 +63,14 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   );
   // Canonical and dated archives are peers: the newest successful Drive write wins.
   // The canonical filename may be older than today's archive after an interrupted upload.
-  const candidates = [...validFiles].sort((a,b) =>
-    String(b.modifiedTime || b.name).localeCompare(String(a.modifiedTime || a.name))
-  );
+  // Checkpoint com dados tem centenas de MB; banco vazio (so schema) e
+  // minusculo. Vazios vao para o fim da fila mesmo sendo os mais novos.
+  const candidates = [...validFiles].sort((a,b) => {
+    const aSmall = Number(a.size || 0) < 1024 * 1024 ? 1 : 0;
+    const bSmall = Number(b.size || 0) < 1024 * 1024 ? 1 : 0;
+    if (aSmall !== bSmall) return aSmall - bSmall;
+    return String(b.modifiedTime || b.name).localeCompare(String(a.modifiedTime || a.name));
+  });
   if (!candidates.length) throw new Error("[DB FATAL] Nenhum backup SQLite reconhecido no Google Drive. Banco vazio não será criado.");
 
   const failures: string[] = [];
