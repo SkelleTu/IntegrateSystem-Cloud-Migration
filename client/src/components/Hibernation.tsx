@@ -38,13 +38,21 @@ export function HibernationButton() {
 
 export function HibernationOverlay() {
   const hibernating = useHibernating();
+  const [error, setError] = useState("");
   if (!hibernating) return null;
+  // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
+  // quem barra não-mestre é o servidor (403), exibido aqui.
   return (
     <div className="fixed inset-0 z-[20000] bg-black/95 flex flex-col items-center justify-center gap-4 text-center p-6">
       <Moon className="w-16 h-16 text-primary" />
       <h1 className="text-2xl font-black uppercase tracking-widest">Aura hibernando</h1>
       <p className="text-zinc-400 max-w-md">Plataforma pausada para custo mínimo. Dados preservados. Somente a conta mestre pode acordar.</p>
-      <HibernationButton />
+      <button type="button"
+        onClick={() => { setError(""); setHibernation(false).catch((e) => setError(e?.message || "Falha ao acordar")); }}
+        className="flex items-center gap-2 px-6 py-3 font-black uppercase text-sm tracking-widest rounded-md bg-primary text-white">
+        <Sun className="h-5 w-5" /> ACORDAR
+      </button>
+      {error && <p className="text-red-400 text-sm">{error}</p>}
     </div>
   );
 }
