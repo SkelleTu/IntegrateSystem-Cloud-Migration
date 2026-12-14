@@ -22,6 +22,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { ensureTerminalTables, query } from "./db.js";
+import { decryptSecret, encryptSecret } from "./crypto.js";
 
 export const SYNC_SCOPE = "terminal-sync";
 export const SYNC_FIELDS = [
@@ -313,5 +314,91 @@ export async function isMirrorMode(userId: number): Promise<boolean> {
     return rows[0]?.mirror_mode === true;
   } catch {
     return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pareamento automático (sem copiar token)
+// ---------------------------------------------------------------------------
+// O terminal interno gera um código curto de uso único e faz polling no
+// claim; o dono aprova o código na sessão web da Aura. Aprovar cria o
+// token de serviço e guarda o vínculo código->token (hash do código,
+// token cifrado com a chave mestra, expira em minutos). O claim devolve
+// o token uma única vez e apaga o vínculo. Código/token nunca em log.
+
+
+export const PAIR_CODE_TTL_MS = 10 * 60 * 1000;
+const PAIR_CODE_PATTERN = /^[A-Z2-7]{12}$/;
+
+/** Normaliza o código digitado/gerado (maiúsculas, sem hífen/espaço). */
+export function normalizePairCode(raw: string): string | null {
+  const code = raw.toUpperCase().replace(/[\s-]/g, "");
+  return PAIR_CODE_PATTERN.test(code) ? code : null;
+}
+
+export function hashPairCode(code: string): string {
+  return createHash("sha256").update(`aura-pair:${code}`, "utf8").digest("hex");
+}
+
+/** Decisão pura do claim (testável sem banco). */
+export function decidePairClaim(
+  row: { expiresAtMs: number } | null,
+  nowMs: number,
+): "ok" | "invalid" | "expired" {
+  if (!row) return "invalid";
+  return nowMs > row.expiresAtMs ? "expired" : "ok";
+}
+
+/**
+ * Aprova um código de pareamento para o usuário logado: cria o token de
+ * serviço, liga o modo espelho e guarda o vínculo até o claim (uso único).
+ * Não devolve o token — ele só sai no claim do terminal interno.
+ */
+export async function approvePairCode(
+  userId: number,
+  rawCode: string,
+): Promise<{ expiresAt: string } | null> {
+  const code = normalizePairCode(rawCode);
+  if (!code) return null;
+  await ensureTerminalTables();
+  const created = await createSyncToken(userId, "muse-internal (pareamento)");
+  const expiresAt = new Date(Date.now() + PAIR_CODE_TTL_MS);
+  await query(
+    `INSERT INTO terminal_sync_pairings (code_hash, user_id, token_encrypted, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (code_hash) DO UPDATE
+       SET user_id = EXCLUDED.user_id,
+           token_encrypted = EXCLUDED.token_encrypted,
+           expires_at = EXCLUDED.expires_at,
+           created_at = now()`,
+    [hashPairCode(code), userId, encryptSecret(created.token), expiresAt.toISOString()],
+  );
+  await setMirrorMode(userId, true);
+  return { expiresAt: expiresAt.toISOString() };
+}
+
+/**
+ * Claim público de uso único: devolve o token uma vez e apaga o vínculo.
+ * Código inválido/expirado/já usado = null (resposta genérica, sem vazar).
+ */
+export async function claimPairCode(rawCode: string): Promise<string | null> {
+  const code = normalizePairCode(rawCode);
+  if (!code) return null;
+  await ensureTerminalTables();
+  const rows = await query<{ token_encrypted: string; expires_at: string }>(
+    `DELETE FROM terminal_sync_pairings WHERE code_hash = $1
+     RETURNING token_encrypted, expires_at`,
+    [hashPairCode(code)],
+  );
+  const row = rows[0];
+  const decision = decidePairClaim(
+    row ? { expiresAtMs: new Date(row.expires_at).getTime() } : null,
+    Date.now(),
+  );
+  if (decision !== "ok" || !row) return null;
+  try {
+    return decryptSecret(row.token_encrypted);
+  } catch {
+    return null;
   }
 }

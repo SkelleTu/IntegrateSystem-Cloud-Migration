@@ -49,7 +49,9 @@ import { analyzeAsset, getStrategyState } from "./engine.js";
 import {
   SYNC_FIELDS,
   applySyncFields,
+  approvePairCode,
   authenticateSyncToken,
+  claimPairCode,
   createSyncToken,
   getMirrorState,
   listSyncTokens,
@@ -496,7 +498,10 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     next: NextFunction,
   ) => void;
   router.use((req, res, next) => {
-    if (req.path === "/sync/state" && (req.method === "PUT" || req.method === "GET")) {
+    if (
+      (req.path === "/sync/state" && (req.method === "PUT" || req.method === "GET")) ||
+      (req.path === "/sync/pair/claim" && req.method === "POST")
+    ) {
       next();
       return;
     }
@@ -1700,6 +1705,40 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = await authenticateSyncToken(req.headers.authorization);
       if (userId === null) throw new HttpError(401, "Token de sincronização inválido.");
       res.json(await getMirrorState(userId));
+    }),
+  );
+
+  // Pareamento automático: dono aprova o código do terminal interno na
+  // sessão web; o interno resgata o token uma única vez no claim público
+  // (rate-limit por IP, código de uso único com expiração curta).
+  router.post(
+    "/sync/pair/approve",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(z.object({ code: z.string().min(1).max(40) }), req.body);
+      const approved = await approvePairCode(userId, body.code);
+      if (!approved) throw new HttpError(400, "Código de pareamento inválido.");
+      res.json({ ok: true, mirrorMode: true, expiresAt: approved.expiresAt });
+    }),
+  );
+
+  const pairClaimHits = new Map<string, number[]>();
+  router.post(
+    "/sync/pair/claim",
+    wrap(async (req, res) => {
+      requireDb();
+      const ip = req.ip ?? "unknown";
+      const now = Date.now();
+      const hits = (pairClaimHits.get(ip) ?? []).filter((t) => now - t < 60_000);
+      if (hits.length >= 30) throw new HttpError(429, "Muitas tentativas. Aguarde um minuto.");
+      hits.push(now);
+      pairClaimHits.set(ip, hits);
+      const body = parseBody(z.object({ code: z.string().min(1).max(40) }), req.body);
+      const token = await claimPairCode(body.code);
+      if (!token) throw new HttpError(404, "Pareamento não encontrado, expirado ou já usado.");
+      // Token em claro só nesta resposta, uma única vez.
+      res.json({ token, scope: "terminal-sync" });
     }),
   );
 
