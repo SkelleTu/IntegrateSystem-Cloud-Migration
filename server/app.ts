@@ -28,6 +28,7 @@ import { registerCreditInternalRoutes, ensureCreditInternalSchema } from "./cred
 import { registerCreditInternalSqliteRoutes } from "./credit-internal-sqlite";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
+import { registerHibernation, isHibernating } from "./hibernation";
 
 export const app = express();
 export const httpServer = createServer(app);
@@ -105,6 +106,12 @@ app.get("/api/ready", (_req: Request, res: Response) => {
 // novo) e os arquivos estáticos/SPA já são servidos — sem página branca de
 // dezenas de segundos no reload nem landing esperando o banco.
 app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  // Hibernação: gate antes das rotas (503 curto, sem segurar conexão);
+  // liberadas: status/login/logout/user/health p/ mestre acordar.
+  if (appReady && isHibernating() && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
+    res.setHeader("Retry-After", "3600");
+    return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
+  }
   if (appReady || req.path === "/health" || req.path === "/runtime/status") return next();
   res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
 });
@@ -346,6 +353,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // já; o restante roda em segundo plano logo após o ready (abaixo), com
     // falha registrada e degradação explícita, nunca 503 eterno.
     await registerRoutes(httpServerOverride ?? httpServer, app);
+    registerHibernation(app); // após sessão/Passport: gate + botão mestre
     console.log(`[BOOT] rotas registradas em ${Date.now() - initStartedAt}ms`);
 
     // Browser renderer telemetry must run after Passport session middleware.
@@ -595,12 +603,12 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         });
       }
       // The first durable SQLite checkpoint has priority over replica publication.
-      startGoogleDriveBackupScheduler();
+      if (!isHibernating()) startGoogleDriveBackupScheduler(); // hibernando: sem background
       runtimeEvent("backup-scheduler-ready", "Backup prioritário do SQLite/Google Drive iniciado", {
         phase: "initialization",
         progress: 30,
       });
-      startReplicaSyncScheduler();
+      if (!isHibernating()) startReplicaSyncScheduler();
       runtimeEvent("database-replica", "Fila persistente iniciada após o agendamento prioritário do backup SQLite/Google Drive", {
         phase: "initialization",
         intervalMs: Number(process.env.AURA_REPLICA_SYNC_INTERVAL_MS || 300000),

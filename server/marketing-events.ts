@@ -203,6 +203,7 @@ export function registerMarketingEventRoutes(
     : [(req: any, res: any, next: any) => next()];
 
   app.get("/api/marketing/events", ...sseMiddleware, (req: any, res: Response) => {
+    // Hibernando o gate /api barra antes; SSE nunca segura instância ociosa.
     const enterpriseId = resolveTenant(req, res);
     if (!enterpriseId) return;
     res.writeHead(200, {
