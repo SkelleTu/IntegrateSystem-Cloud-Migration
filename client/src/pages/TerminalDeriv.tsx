@@ -12,7 +12,7 @@ import StrategyPanel from "@/components/terminal/StrategyPanel";
 import {
   buscarCandles, buscarPosicoes, buscarSimbolos, buscarStatus, buscarTicker, conectarBinance,
   conectarDeriv, cotar, desconectarBinance, desconectarDeriv, executarManual, fecharPosicao,
-  buscarEspelho, criarTokenSync, definirModoEspelho, listarTokensSync, revogarTokenSync,
+  aprovarPareamento, buscarEspelho, criarTokenSync, definirModoEspelho, listarTokensSync, revogarTokenSync,
   fmtNumero, fmtPct, fmtPreco, rotuloErro, selecionarContaDeriv,
   type Broker, type Candle, type Direction, type Position, type Quote, type SymbolGroup,
   type SyncTokenMeta, type TerminalStatus, type Ticker, type Timeframe,
@@ -187,6 +187,7 @@ export default function TerminalDeriv() {
   const [modoEspelho, setModoEspelho] = useState<boolean | null>(null);
   const [tokenNovo, setTokenNovo] = useState<string | null>(null);
   const [tokenCopiado, setTokenCopiado] = useState(false);
+  const [codigoPareamento, setCodigoPareamento] = useState("");
   const [larguraTela, setLarguraTela] = useState(() => window.innerWidth);
   const [area, setArea] = useState({ w: 1440, h: 800 });
   const [layout, setLayout] = useState<Layout>(layoutPadrao);
@@ -375,6 +376,13 @@ export default function TerminalDeriv() {
   const revogarTokenEspelho = (id: number) => void acao(`revogar-token-${id}`, async () => {
     await revogarTokenSync(id);
     setAviso("Token de sincronização revogado.");
+    await carregarEspelho();
+  });
+  const aprovarCodigoPareamento = () => void acao("aprovar-pareamento", async () => {
+    const r = await aprovarPareamento(codigoPareamento.trim());
+    setModoEspelho(r.mirrorMode);
+    setCodigoPareamento("");
+    setAviso("Pareamento aprovado: o terminal interno recebe o token sozinho, sem copiar nada.");
     await carregarEspelho();
   });
   const alternarModoEspelho = (enabled: boolean) => void acao("modo-espelho", async () => {
@@ -851,6 +859,24 @@ export default function TerminalDeriv() {
                 className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${modoEspelho ? "bg-emerald-500" : "bg-zinc-700"}`}>
                 <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all ${modoEspelho ? "left-[22px]" : "left-0.5"}`} />
               </button>
+            </div>
+
+            <div className="mt-4 rounded-lg border border-cyan-400/30 bg-cyan-400/10 p-3">
+              <p className="text-xs font-bold text-cyan-100">Pareamento automático (recomendado)</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-cyan-200/90">
+                Digite o código mostrado no terminal interno e aprove — ele recebe o token sozinho,
+                sem ninguém copiar token.
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                <input value={codigoPareamento} onChange={(e) => setCodigoPareamento(e.target.value.toUpperCase())}
+                  placeholder="CÓDIGO DE PAREAMENTO" aria-label="Código de pareamento do terminal interno"
+                  className="min-w-0 flex-1 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 font-mono text-xs tracking-widest text-white outline-none" />
+                <button type="button" disabled={ocupado !== null || codigoPareamento.trim().length < 8} onClick={aprovarCodigoPareamento}
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[#00e5ff] px-3 py-2 text-xs font-black uppercase italic tracking-wide text-black hover:brightness-110 disabled:opacity-50">
+                  {ocupado === "aprovar-pareamento" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+                  Aprovar pareamento
+                </button>
+              </div>
             </div>
 
             <button type="button" disabled={ocupado !== null} onClick={criarTokenEspelho}

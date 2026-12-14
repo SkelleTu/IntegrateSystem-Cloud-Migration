@@ -70,3 +70,15 @@ assert.deepEqual([...SYNC_FIELDS], [
 ]);
 
 console.log("verify-terminal-sync: OK");
+
+// 7) Pareamento: normalização, hash e decisão de claim.
+import { decidePairClaim, hashPairCode, normalizePairCode } from "../server/terminal/sync.js";
+assert.equal(normalizePairCode("abcd-efgh-2345"), "ABCDEFGH2345");
+assert.equal(normalizePairCode("curto"), null);
+assert.equal(normalizePairCode("ABCDEFGH234!"), null);
+assert.match(hashPairCode("ABCDEFGH2345"), /^[0-9a-f]{64}$/);
+assert.ok(!hashPairCode("ABCDEFGH2345").includes("ABCDEFGH2345"));
+assert.equal(decidePairClaim(null, 1000), "invalid");
+assert.equal(decidePairClaim({ expiresAtMs: 2000 }, 1000), "ok");
+assert.equal(decidePairClaim({ expiresAtMs: 500 }, 1000), "expired");
+console.log("verify-terminal-sync pair: OK");

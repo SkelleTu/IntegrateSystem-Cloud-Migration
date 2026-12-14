@@ -221,6 +221,13 @@ const DDL: string[] = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_terminal_sync_conflicts_user
      ON terminal_sync_conflicts (user_id, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS terminal_sync_pairings (
+     code_hash text PRIMARY KEY,
+     user_id int NOT NULL,
+     token_encrypted text NOT NULL,
+     expires_at timestamptz NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
   `CREATE TABLE IF NOT EXISTS terminal_sync_mode (
      user_id int PRIMARY KEY,
      mirror_mode boolean NOT NULL DEFAULT false,

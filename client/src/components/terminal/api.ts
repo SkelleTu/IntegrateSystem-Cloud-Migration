@@ -230,3 +230,6 @@ export const revogarTokenSync = (id: number) =>
 export const buscarEspelho = () => get<MirrorState>("/api/terminal/sync/mirror");
 export const definirModoEspelho = (enabled: boolean) =>
   put<{ ok: boolean; mirrorMode: boolean }>("/api/terminal/sync/mirror-mode", { enabled });
+
+export const aprovarPareamento = (code: string) =>
+  post<{ ok: boolean; mirrorMode: boolean; expiresAt: string }>("/api/terminal/sync/pair/approve", { code });
