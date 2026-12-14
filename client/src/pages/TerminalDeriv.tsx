@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
   BarChart3, Briefcase, ChevronDown, Eye, LayoutGrid, LineChart, Link2, Link2Off, Loader2,
-  Maximize2, Minimize2, PiggyBank, Search, Star, TrendingDown, TrendingUp, Wallet, X, Bot,
+  Maximize2, Minimize2, PiggyBank, Search, Star, TrendingDown, TrendingUp, Wallet, X, Bot, Copy, RefreshCw,
 } from "lucide-react";
 import Chart from "@/components/terminal/Chart";
 import ProfitPanel from "@/components/terminal/ProfitPanel";
@@ -12,9 +12,10 @@ import StrategyPanel from "@/components/terminal/StrategyPanel";
 import {
   buscarCandles, buscarPosicoes, buscarSimbolos, buscarStatus, buscarTicker, conectarBinance,
   conectarDeriv, cotar, desconectarBinance, desconectarDeriv, executarManual, fecharPosicao,
+  buscarEspelho, criarTokenSync, definirModoEspelho, listarTokensSync, revogarTokenSync,
   fmtNumero, fmtPct, fmtPreco, rotuloErro, selecionarContaDeriv,
   type Broker, type Candle, type Direction, type Position, type Quote, type SymbolGroup,
-  type TerminalStatus, type Ticker, type Timeframe,
+  type SyncTokenMeta, type TerminalStatus, type Ticker, type Timeframe,
 } from "@/components/terminal/api";
 
 type WindowId = "market" | "chart" | "boleta" | "positions" | "strategy" | "profit";
@@ -180,6 +181,12 @@ export default function TerminalDeriv() {
   const [aviso, setAviso] = useState<string | null>(null);
   const [ocupado, setOcupado] = useState<string | null>(null);
   const [menuAberto, setMenuAberto] = useState<string | null>(null);
+  // Espelho automático interno -> Aura (token só em memória, exibido 1x).
+  const [espelhoAberto, setEspelhoAberto] = useState(false);
+  const [tokensSync, setTokensSync] = useState<SyncTokenMeta[]>([]);
+  const [modoEspelho, setModoEspelho] = useState<boolean | null>(null);
+  const [tokenNovo, setTokenNovo] = useState<string | null>(null);
+  const [tokenCopiado, setTokenCopiado] = useState(false);
   const [larguraTela, setLarguraTela] = useState(() => window.innerWidth);
   const [area, setArea] = useState({ w: 1440, h: 800 });
   const [layout, setLayout] = useState<Layout>(layoutPadrao);
@@ -344,6 +351,38 @@ export default function TerminalDeriv() {
     if (broker === "deriv") await desconectarDeriv(); else await desconectarBinance();
     setAviso(`${broker === "deriv" ? "Deriv" : "Binance"} desconectada.`);
     await atualizarStatus();
+  });
+
+  const carregarEspelho = useCallback(async () => {
+    const [lista, espelho] = await Promise.all([listarTokensSync(), buscarEspelho()]);
+    setTokensSync(lista.tokens ?? []);
+    setModoEspelho(Boolean(espelho.mirrorMode));
+  }, []);
+  const abrirEspelho = () => {
+    setEspelhoAberto(true); setTokenNovo(null); setTokenCopiado(false);
+    void acao("espelho", carregarEspelho);
+  };
+  const criarTokenEspelho = () => void acao("criar-token-sync", async () => {
+    const criado = await criarTokenSync();
+    setTokenNovo(criado.token); setTokenCopiado(false);
+    await carregarEspelho();
+  });
+  const copiarTokenEspelho = () => void acao("copiar-token-sync", async () => {
+    if (!tokenNovo) return;
+    await navigator.clipboard.writeText(tokenNovo);
+    setTokenCopiado(true);
+  });
+  const revogarTokenEspelho = (id: number) => void acao(`revogar-token-${id}`, async () => {
+    await revogarTokenSync(id);
+    setAviso("Token de sincronização revogado.");
+    await carregarEspelho();
+  });
+  const alternarModoEspelho = (enabled: boolean) => void acao("modo-espelho", async () => {
+    const r = await definirModoEspelho(enabled);
+    setModoEspelho(r.mirrorMode);
+    setAviso(r.mirrorMode
+      ? "Modo espelho ligado: a Aura reflete o terminal interno e não executa automação por conta própria."
+      : "Modo espelho desligado.");
   });
 
   const stake = Number(stakeTexto.replace(",", "."));
@@ -700,6 +739,11 @@ export default function TerminalDeriv() {
           <button type="button" className={itemMenu} onClick={() => { if (!layout.profit.open) alternarJanela("profit"); else trazerParaFrente("profit"); }}>
             <Eye className="h-3.5 w-3.5 text-cyan-300" /> Mostrar janela de Lucro
           </button>
+          <div className="my-1 border-t border-white/10" />
+          <button type="button" className={itemMenu} onClick={abrirEspelho}>
+            <RefreshCw className="h-3.5 w-3.5 text-cyan-300" /> Espelho automático
+            {modoEspelho ? <span className="ml-auto font-bold text-emerald-300">ligado</span> : null}
+          </button>
         </>)}
 
         {/* Seletor Deriv|Binance + status/saldo compactos */}
@@ -776,6 +820,93 @@ export default function TerminalDeriv() {
           )}
         </div>
       </div>
+
+      {/* Espelho automático interno -> Aura */}
+      {espelhoAberto && (
+        <div className="fixed inset-0 z-[100] flex items-end justify-center bg-black/70 p-3 backdrop-blur-sm min-[640px]:items-center" role="dialog" aria-modal="true" aria-label="Espelho automático">
+          <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/15 bg-[#0b1018] p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <h2 className="flex items-center gap-2 text-base font-black uppercase italic tracking-wide text-white">
+                <RefreshCw className="h-4 w-4 text-cyan-300" /> Espelho automático
+              </h2>
+              <button type="button" aria-label="Fechar espelho automático" onClick={() => { setEspelhoAberto(false); setTokenNovo(null); }}
+                className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              O terminal interno do Muse é a fonte; esta Aura pública reflete settings, conta, banca,
+              logs, veredito e posições em tempo real. Segredo de corretora nunca viaja.
+            </p>
+
+            <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2.5">
+              <span className="text-xs text-zinc-300">
+                Modo espelho{" "}
+                <strong className={modoEspelho ? "text-emerald-300" : "text-zinc-500"}>
+                  {modoEspelho === null ? "carregando…" : modoEspelho ? "ligado" : "desligado"}
+                </strong>
+                <span className="block text-[11px] text-zinc-500">Ligado, a Aura não executa automação por conta própria.</span>
+              </span>
+              <button type="button" role="switch" aria-checked={Boolean(modoEspelho)} aria-label="Modo espelho"
+                disabled={ocupado !== null || modoEspelho === null}
+                onClick={() => alternarModoEspelho(!modoEspelho)}
+                className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${modoEspelho ? "bg-emerald-500" : "bg-zinc-700"}`}>
+                <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all ${modoEspelho ? "left-[22px]" : "left-0.5"}`} />
+              </button>
+            </div>
+
+            <button type="button" disabled={ocupado !== null} onClick={criarTokenEspelho}
+              className="mt-4 flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#00e5ff] px-5 py-3 text-xs font-black uppercase italic tracking-wide text-black shadow-[0_0_20px_rgba(0,229,255,.45)] transition hover:brightness-110 disabled:opacity-50">
+              {ocupado === "criar-token-sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
+              Criar token de sincronização
+            </button>
+
+            {tokenNovo && (
+              <div className="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/10 p-3">
+                <p className="text-xs font-bold text-amber-100">Token criado — ele aparece uma única vez.</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-amber-200/90">
+                  Copie e cole no terminal interno em <strong>Exibir → Espelho automático na Aura</strong>.
+                  Não cole em chat nem compartilhe.
+                </p>
+                <div className="mt-2 flex items-center gap-2">
+                  <input readOnly value={tokenNovo} aria-label="Token de sincronização (exibido uma única vez)"
+                    onFocus={(e) => e.target.select()}
+                    className="min-w-0 flex-1 rounded-md border border-white/15 bg-black/60 px-2.5 py-2 font-mono text-[11px] text-white outline-none" />
+                  <button type="button" disabled={ocupado !== null} onClick={copiarTokenEspelho}
+                    className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-2 text-xs font-black uppercase italic tracking-wide text-white hover:bg-white/20 disabled:opacity-50">
+                    <Copy className="h-3.5 w-3.5" /> {tokenCopiado ? "Copiado" : "Copiar"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <h3 className="mt-5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Tokens existentes</h3>
+            {tokensSync.length === 0 ? (
+              <p className="mt-2 text-xs text-zinc-500">Nenhum token criado ainda.</p>
+            ) : (
+              <ul className="mt-2 space-y-1.5">
+                {tokensSync.map((t) => (
+                  <li key={t.id} className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs">
+                    <span className="min-w-0 flex-1">
+                      <strong className="text-white">{t.label || "muse-internal"}</strong>
+                      <span className="block text-[11px] text-zinc-500">
+                        #{t.id} · criado em {new Date(t.created_at).toLocaleString("pt-BR")}
+                        {t.last_used_at ? ` · último uso ${new Date(t.last_used_at).toLocaleString("pt-BR")}` : " · nunca usado"}
+                      </span>
+                    </span>
+                    {t.revoked_at ? (
+                      <span className="shrink-0 font-bold text-red-300">revogado</span>
+                    ) : (
+                      <button type="button" disabled={ocupado !== null} onClick={() => revogarTokenEspelho(t.id)}
+                        className="flex shrink-0 items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-black uppercase italic tracking-wide text-red-200 hover:bg-red-500/20 disabled:opacity-50">
+                        {ocupado === `revogar-token-${t.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2Off className="h-3.5 w-3.5" />} Revogar
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Confirmação da ordem manual */}
       {confirmando && (

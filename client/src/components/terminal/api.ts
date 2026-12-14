@@ -212,3 +212,21 @@ export const fmtHora = (iso: string | number | null | undefined): string => {
 
 export const rotuloErro = (e: unknown): string =>
   e instanceof Error ? e.message : "Erro inesperado. Tente novamente.";
+
+// --- Espelho automático interno (Muse) -> Aura ---
+// Token de serviço escopo terminal-sync; o valor em claro só volta na
+// criação, uma única vez. Nunca registrar em log/console.
+export interface SyncTokenMeta {
+  id: number; label: string; scope: string;
+  created_at: string; last_used_at: string | null; revoked_at: string | null;
+}
+export interface MirrorState { mirrorMode: boolean }
+export const criarTokenSync = () =>
+  post<{ id: number; token: string; scope: string }>("/api/terminal/sync/token", { label: "muse-internal" });
+export const listarTokensSync = () =>
+  get<{ tokens: SyncTokenMeta[] }>("/api/terminal/sync/token");
+export const revogarTokenSync = (id: number) =>
+  requisitar<{ ok: boolean }>(`/api/terminal/sync/token/${id}`, { method: "DELETE" });
+export const buscarEspelho = () => get<MirrorState>("/api/terminal/sync/mirror");
+export const definirModoEspelho = (enabled: boolean) =>
+  put<{ ok: boolean; mirrorMode: boolean }>("/api/terminal/sync/mirror-mode", { enabled });
