@@ -84,7 +84,7 @@ export function HibernationOverlay() {
   const [error, setError] = useState("");
   const check = (attempt = 99) => {
     fetch("/api/hibernation").then((r) => r.json())
-      .then((d) => { const h = Boolean(d.hibernating); setHibernating(h); if (!h && attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); });
+      .then((d) => { const h = Boolean(d.hibernating); if (h) { void setHibernation(false).catch(() => setHibernating(true)); } else setHibernating(false); // LEI Victor: acorda sozinha ao acessar; ACORDAR so fallback se auto-wake falhar if (!h && attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1), 20_000); });
   };
   useEffect(check, []);
   useRealActivity(() => check(0)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s

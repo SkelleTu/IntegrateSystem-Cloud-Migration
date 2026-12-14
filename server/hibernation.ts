@@ -55,7 +55,7 @@ export const AUTO_HIBERNATE_MS = Math.max(60_000,
 // da subida nem antes de alguém conseguir usar.
 let lastActivityAt = Date.now();
 let autoTimer: NodeJS.Timeout | null = null;
-export function noteRealActivity() { lastActivityAt = Date.now(); }
+export function noteRealActivity() { lastActivityAt = Date.now(); } export function wakeOnEntry() { noteRealActivity(); if (isHibernating()) void setHibernating(false, "wake-on-entry").catch((e: any) => console.error("[hibernation] wake-on-entry falhou:", e?.message || e)); } // LEI Victor: acessar a URL acorda sozinha, sem botao/overlay bloqueando
 
 function startAutoHibernate() {
   if (autoTimer) return;
@@ -100,7 +100,7 @@ export function registerHibernation(app: Express) {
   });
   // Gate: hibernando, API responde 503 curto (sem segurar conexão/polling/SSE),
   // exceto rotas liberadas. Background checa isHibernating() e pula ciclos.
-  app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  app.use((req: Request, _res: Response, next: NextFunction) => { const accept = String(req.headers.accept || ""); if (req.method === "GET" && accept.includes("text/html") && !req.path.startsWith("/api") && !/\.[a-z0-9]+$/i.test(req.path)) wakeOnEntry(); next(); }); app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     if (!isHibernating()) return next();
     if (ALLOWED.some((r) => r.test(req.path))) return next();
     res.setHeader("Retry-After", "3600");
