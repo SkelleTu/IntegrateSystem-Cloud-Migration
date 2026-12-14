@@ -72,7 +72,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // No máximo 3 candidatos por tentativa: baixar + quick_check de dezenas de
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
   // (container sem escutar a porta / revisão morta pela probe).
-  for (const candidate of candidates.slice(0, 3)) {
+  for (const candidate of candidates.slice(0, 8)) {
     console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
       const download = await fetch(
@@ -113,6 +113,21 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
         if (!Number.isFinite(tableCount) || tableCount < 10) {
           throw new Error("schema SQLite inesperado: " + tableCount + " tabelas");
         }
+        // Checkpoint vazio (schema criado, zero registros de negócio) NUNCA
+        // vence um checkpoint com dados: instância que subiu vazia e fez
+        // backup por cima virava o "mais novo" e zerava as telas (14/12/2026).
+        const bizTables = ["sales","products","transactions","financial_transactions","inventory","batches","inventory_batches","customers"];
+        let bizRows = 0;
+        for (const t of bizTables) {
+          try {
+            const r = restoredDatabase.exec(`SELECT count(*) FROM "${t}"`);
+            bizRows += Number(r[0]?.values?.[0]?.[0] || 0);
+          } catch {}
+        }
+        if (bizRows === 0) {
+          throw new Error("checkpoint sem registros de negócio (banco vazio) — ignorado em favor de checkpoint com dados");
+        }
+        console.log("[DB RESTORE] Registros de negócio no checkpoint:", bizRows);
         if (!expectedMd5) {
           // No full quick_check on cold start: scanning 300+ MiB under
           // request-based CPU throttling timed out checkpoint validation
