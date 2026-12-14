@@ -43,13 +43,56 @@ const isMaster = (req: Request) => {
 // Rotas liberadas hibernando: status, login/logout, acordar (mestre), health.
 const ALLOWED = [/^\/api\/hibernation/, /^\/api\/login/, /^\/api\/logout/,
   /^\/api\/user/, /^\/api\/auth/, /^\/health/, /^\/ready/, /^\/api\/health/, /^\/api\/ready/];
+
+// AUTO-HIBERNAR (ordem Victor 14/12/2026): 5 min sem atividade REAL do
+// usuário hiberna sozinha, mesmo com a web aberta em algum dispositivo.
+// Atividade real = clique/tecla/navegação/scroll/toque no cliente, que
+// avisa POST /api/hibernation/activity (throttle no cliente). Polling
+// automático NÃO chama esse endpoint, logo não segura a Aura acordada.
+export const AUTO_HIBERNATE_MS = Math.max(60_000,
+  Number(process.env.AURA_AUTO_HIBERNATE_MS || 5 * 60_000));
+// Graça pós-boot/deploy: conta como atividade para não hibernar no meio
+// da subida nem antes de alguém conseguir usar.
+let lastActivityAt = Date.now();
+let autoTimer: NodeJS.Timeout | null = null;
+export function noteRealActivity() { lastActivityAt = Date.now(); }
+
+function startAutoHibernate() {
+  if (autoTimer) return;
+  autoTimer = setInterval(() => {
+    if (isHibernating()) return;
+    if (Date.now() - lastActivityAt < AUTO_HIBERNATE_MS) return;
+    // Evita loop de tentativas a cada 15s se o checkpoint falhar:
+    // próxima tentativa em ~1 min.
+    lastActivityAt = Date.now() - AUTO_HIBERNATE_MS + 60_000;
+    setHibernating(true, "auto-inatividade-5min")
+      .then(() => console.log("[hibernation] auto-hibernou: 5 min sem atividade real"))
+      .catch((e) => console.error("[hibernation] auto-hibernar falhou:", e?.message || e));
+  }, 15_000);
+  // unref: o timer nunca segura a instância acordada sozinho.
+  autoTimer.unref?.();
+}
+
 export function registerHibernation(app: Express) {
-  app.get("/api/hibernation", (_req, res) => res.json({ hibernating: isHibernating() }));
+  startAutoHibernate();
+  app.get("/api/hibernation", (_req, res) => res.json({
+    hibernating: isHibernating(),
+    autoHibernateMs: AUTO_HIBERNATE_MS,
+    idleMs: Math.max(0, Date.now() - lastActivityAt),
+  }));
+  // Ping de atividade real: qualquer usuário logado conta (ninguém mexendo
+  // = hiberna). Sem sessão, não conta. Polling não passa por aqui.
+  app.post("/api/hibernation/activity", (req: Request, res: Response) => {
+    if (!(req as any).user) return res.status(401).json({ ok: false });
+    noteRealActivity();
+    res.json({ ok: true, autoHibernateMs: AUTO_HIBERNATE_MS });
+  });
   app.post("/api/hibernation", async (req: Request, res: Response) => {
     if (!isMaster(req)) return res.status(403).json({ ok: false, error: "Somente a conta mestre pode hibernar/acordar." });
     const value = Boolean((req.body as any)?.hibernating);
     try {
       await setHibernating(value, String((req as any).user.username || "master"));
+      if (!value) noteRealActivity(); // acordou: janela nova de 5 min
       res.json({ ok: true, hibernating: value });
     } catch (e: any) {
       res.status(503).json({ ok: false, error: "Checkpoint não confirmado; estado não aplicado com segurança.", detail: e?.message });
