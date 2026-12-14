@@ -65,10 +65,11 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // The canonical filename may be older than today's archive after an interrupted upload.
   // Checkpoint com dados tem centenas de MB; banco vazio (so schema) e
   // minusculo. Vazios vao para o fim da fila mesmo sendo os mais novos.
+  // Maior primeiro: checkpoint com ~786 mil registros tem centenas de MB;
+  // qualquer backup de banco vazio/seed e ordens de magnitude menor.
   const candidates = [...validFiles].sort((a,b) => {
-    const aSmall = Number(a.size || 0) < 1024 * 1024 ? 1 : 0;
-    const bSmall = Number(b.size || 0) < 1024 * 1024 ? 1 : 0;
-    if (aSmall !== bSmall) return aSmall - bSmall;
+    const bySize = Number(b.size || 0) - Number(a.size || 0);
+    if (bySize !== 0) return bySize;
     return String(b.modifiedTime || b.name).localeCompare(String(a.modifiedTime || a.name));
   });
   if (!candidates.length) throw new Error("[DB FATAL] Nenhum backup SQLite reconhecido no Google Drive. Banco vazio não será criado.");
@@ -85,8 +86,22 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
         "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
         { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(180000) },
       );
-      if (!download.ok) throw new Error("download HTTP " + download.status);
-      let bytes: Buffer | null = Buffer.from(await download.arrayBuffer());
+      if (!download.ok || !download.body) throw new Error("download HTTP " + download.status);
+      // Stream p/ arquivo: arrayBuffer de ~310MB duplicava memoria no pico
+      // (chunks + concatenacao + copia WASM) e derrubava a revisao no boot.
+      const tmpPath = "/tmp/aura-restore-" + process.pid + ".db";
+      const hash = createHash("md5");
+      let downloadedBytes = 0;
+      const ws = fs.createWriteStream(tmpPath);
+      for await (const chunk of download.body as any) {
+        const buf = Buffer.from(chunk);
+        hash.update(buf); downloadedBytes += buf.byteLength;
+        if (!ws.write(buf)) await new Promise((r) => ws.once("drain", r));
+      }
+      await new Promise<void>((resolve, reject) => ws.end((e: any) => e ? reject(e) : resolve()));
+      let bytes: Buffer | null = fs.readFileSync(tmpPath);
+      try { fs.unlinkSync(tmpPath); } catch {}
+      const streamedMd5 = hash.digest("hex");
       if (bytes.byteLength < 100 || bytes.subarray(0, 16).toString("binary") !== "SQLite format 3\u0000") {
         throw new Error("assinatura SQLite inválida");
       }
@@ -103,7 +118,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
         throw new Error(`tamanho divergente: ${bytes.byteLength} != ${expectedSize}`);
       }
       const expectedMd5 = String(candidate.md5Checksum || "").toLowerCase();
-      if (expectedMd5 && createHash("md5").update(bytes).digest("hex") !== expectedMd5) {
+      if (expectedMd5 && streamedMd5 !== expectedMd5) {
         throw new Error("md5Checksum divergente do checkpoint verificado");
       }
       const SQL = await sqlJsPromise;
@@ -168,17 +183,20 @@ let initialSqliteBytes: Buffer | null = null;
 // produção). Tentar de novo no mesmo processo, com backoff, antes de
 // desistir — banco vazio continua proibido após as tentativas.
 async function loadCanonicalWithRetry(): Promise<any> {
-  let lastError: any = null;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  // Nunca derrubar o processo: sair durante o restore fazia a revisao nova
+  // nunca ficar pronta e o deploy nao promovia (14/12/2026, PRs #53-#55).
+  // O bootstrap em index.ts mantem /health e estatico; /ready fica 503 ate
+  // o restore concluir. Banco vazio continua proibido.
+  for (let attempt = 1; ; attempt++) {
     try {
       return await loadCanonicalSqliteFromGoogleDrive();
     } catch (error: any) {
-      lastError = error;
-      console.error(`[DB RESTORE] Tentativa ${attempt}/3 falhou: ${error?.message || String(error)}`);
-      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+      const waitMs = Math.min(30000, attempt * 5000);
+      console.error(`[DB RESTORE] Tentativa ${attempt} falhou: ${error?.message || String(error)}; nova tentativa em ${waitMs}ms`);
+      (globalThis as any).__auraRestoreError = String(error?.message || error);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
-  throw lastError;
 }
 if (isProductionRuntime) {
   initialSqliteDatabase = await loadCanonicalWithRetry();
