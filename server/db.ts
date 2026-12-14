@@ -77,12 +77,13 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // No máximo 3 candidatos por tentativa: baixar + quick_check de dezenas de
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
   // (container sem escutar a porta / revisão morta pela probe).
-  for (const candidate of candidates.slice(0, 8)) {
+  console.log("[DB RESTORE] Candidatos:", candidates.slice(0, 8).map(c => c.name + "(" + (c.size ?? "?") + ")").join(", "));
+  for (const candidate of candidates.slice(0, 3)) {
     console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
       const download = await fetch(
         "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
-        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(120000) },
+        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(180000) },
       );
       if (!download.ok) throw new Error("download HTTP " + download.status);
       let bytes: Buffer | null = Buffer.from(await download.arrayBuffer());

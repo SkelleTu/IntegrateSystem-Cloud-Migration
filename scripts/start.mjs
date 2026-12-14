@@ -27,9 +27,9 @@ const envFile = candidates.find((candidate) => {
   }
 });
 
-// Heap limitado a 1,5 GiB: container de 2 GiB precisa de folga para o
+// Heap limitado a 1 GiB (restore de checkpoint ~310MB + sql.js WASM precisam de folga no container de 2 GiB): container de 2 GiB precisa de folga para o
 // sql.js (WASM) e buffers; sem teto o V8 cresce até o OOM do Cloud Run.
-const heapArg = `--max-old-space-size=${process.env.AURA_NODE_HEAP_MB || "1536"}`;
+const heapArg = `--max-old-space-size=${process.env.AURA_NODE_HEAP_MB || "1024"}`;
 const args = envFile
   ? [heapArg, `--env-file=${envFile}`, "dist/index.js"]
   : [heapArg, "dist/index.js"];
