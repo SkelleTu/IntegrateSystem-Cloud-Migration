@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { useUser } from "@/hooks/use-auth";
+
+const AUTO_HIBERNATE_MS = 5 * 60_000;
 
 export function useHibernating() {
   const [hibernating, setHibernating] = useState(false);
@@ -36,9 +38,56 @@ export function HibernationButton() {
   );
 }
 
+// AUTO-HIBERNAR (ordem Victor 14/12/2026): só atividade REAL reseta o
+// relógio — clique, tecla, scroll, toque, roda do mouse, navegação.
+// Polling automático e aba aberta sem interação NÃO contam: nenhum
+// fetch de fundo chama o ping de atividade. O servidor é a autoridade
+// (hiberna sozinho aos 5 min); aqui só avisamos a atividade (throttle
+// 20s) e, vencidos 5 min locais sem interação, conferimos 1× o estado
+// para mostrar o overlay sem polling.
+function useRealActivity(onIdleCheck: () => void) {
+  const lastPing = useRef(0);
+  const idleTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const ping = () => {
+      const now = Date.now();
+      if (now - lastPing.current < 20_000) return;
+      lastPing.current = now;
+      fetch("/api/hibernation/activity", { method: "POST" }).catch(() => {});
+    };
+    const arm = () => {
+      window.clearTimeout(idleTimer.current);
+      idleTimer.current = window.setTimeout(onIdleCheck, AUTO_HIBERNATE_MS);
+    };
+    const onActivity = () => { ping(); arm(); };
+    const events: Array<[string, AddEventListenerOptions | undefined]> = [
+      ["pointerdown", { passive: true }],
+      ["keydown", undefined],
+      ["wheel", { passive: true }],
+      ["touchstart", { passive: true }],
+      ["scroll", { passive: true, capture: true }],
+      ["popstate", undefined],
+    ];
+    for (const [name, opts] of events) window.addEventListener(name, onActivity, opts);
+    ping(); // carregar/navegar até aqui é atividade real
+    arm();
+    return () => {
+      for (const [name, opts] of events) window.removeEventListener(name, onActivity, opts);
+      window.clearTimeout(idleTimer.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+}
+
 export function HibernationOverlay() {
-  const hibernating = useHibernating();
+  const [hibernating, setHibernating] = useState(false);
   const [error, setError] = useState("");
+  const check = () => {
+    fetch("/api/hibernation").then((r) => r.json())
+      .then((d) => setHibernating(Boolean(d.hibernating))).catch(() => {});
+  };
+  useEffect(check, []);
+  useRealActivity(check);
   if (!hibernating) return null;
   // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
   // quem barra não-mestre é o servidor (403), exibido aqui.
@@ -46,7 +95,7 @@ export function HibernationOverlay() {
     <div className="fixed inset-0 z-[20000] bg-black/95 flex flex-col items-center justify-center gap-4 text-center p-6">
       <Moon className="w-16 h-16 text-primary" />
       <h1 className="text-2xl font-black uppercase tracking-widest">Aura hibernando</h1>
-      <p className="text-zinc-400 max-w-md">Plataforma pausada para custo mínimo. Dados preservados. Somente a conta mestre pode acordar.</p>
+      <p className="text-zinc-400 max-w-md">Plataforma pausada para custo mínimo (manual ou 5 min sem uso). Dados preservados. Somente a conta mestre pode acordar.</p>
       <button type="button"
         onClick={() => { setError(""); setHibernation(false).catch((e) => setError(e?.message || "Falha ao acordar")); }}
         className="flex items-center gap-2 px-6 py-3 font-black uppercase text-sm tracking-widest rounded-md bg-primary text-white">
