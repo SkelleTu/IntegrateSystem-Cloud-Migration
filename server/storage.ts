@@ -26,6 +26,54 @@ function withoutUndefined<T extends Record<string, any>>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
 }
 
+
+// ─── Leitura legada/autoritativa (P0 telas zeradas, 14/12/2026) ────────────
+// O checkpoint restaurado guarda os dados reais em tabelas legadas
+// (financial_transactions, inventory_batches) e created_at em segundos
+// inteiros, enquanto as telas leem transactions/batches via Drizzle
+// pg-schema (timestamp Date). Resultado: Financeiro/Relatórios/Estoque
+// zerados com ~786 mil registros no banco. As leituras abaixo caem para o
+// SQLite autoritativo bruto quando a consulta Drizzle volta vazia/falha, e
+// o filtro de período é aplicado em JS com data normalizada.
+function rawTableRows(table: string): any[] {
+  try {
+    const res = localSqlite.exec(`SELECT * FROM "${table}"`);
+    if (!res?.length) return [];
+    const cols: string[] = res[0].columns;
+    return res[0].values.map((v: any[]) => {
+      const row: any = {};
+      cols.forEach((c, i) => {
+        const camel = c.replace(/_([a-z0-9])/g, (_m, ch) => ch.toUpperCase());
+        row[camel] = v[i];
+        if (!(c in row)) row[c] = v[i];
+      });
+      return row;
+    });
+  } catch { return []; }
+}
+function toEpochMs(value: any): number | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return value < 1e11 ? value * 1000 : value;
+  const n = Number(value);
+  if (Number.isFinite(n) && String(value).trim() !== "") return n < 1e11 ? n * 1000 : n;
+  const t = Date.parse(String(value));
+  return Number.isFinite(t) ? t : null;
+}
+function normalizeRowDates(row: any): any {
+  for (const k of ["createdAt", "updatedAt", "expiryDate", "openedAt", "closedAt"]) {
+    if (k in row) { const ms = toEpochMs(row[k]); row[k] = ms == null ? null : new Date(ms); }
+  }
+  return row;
+}
+function inPeriod(row: any, filters: { startDate?: Date; endDate?: Date }): boolean {
+  const ms = toEpochMs(row.createdAt);
+  if (ms == null) return !filters.startDate && !filters.endDate;
+  if (filters.startDate && ms < filters.startDate.getTime()) return false;
+  if (filters.endDate && ms > filters.endDate.getTime()) return false;
+  return true;
+}
+
 function timeZoneParts(date: Date, timeZone: string) {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone,
@@ -1082,14 +1130,12 @@ export class DatabaseStorage implements IStorage {
 
   async getSales(filters: { startDate?: Date; endDate?: Date }): Promise<Sale[]> {
     this.logAction("Consulta histórico de vendas");
-    let conditions = [];
-    if (filters.startDate) conditions.push(gte(sales.createdAt, filters.startDate));
-    if (filters.endDate) conditions.push(lte(sales.createdAt, filters.endDate));
-    
-    return await db.select()
-      .from(sales)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(desc(sales.createdAt));
+    let rows: any[] = [];
+    try { rows = await db.select().from(sales); } catch { rows = []; }
+    if (rows.length === 0) rows = rawTableRows("sales");
+    return rows.map(normalizeRowDates)
+      .filter((r: any) => inPeriod(r, filters))
+      .sort((a: any, b: any) => (toEpochMs(b.createdAt) ?? 0) - (toEpochMs(a.createdAt) ?? 0)) as Sale[];
   }
 
   async cancelSale(id: number): Promise<Sale> {
@@ -1264,26 +1310,26 @@ export class DatabaseStorage implements IStorage {
 
   async getTransactions(filters: { startDate?: Date; endDate?: Date }): Promise<Transaction[]> {
     this.logAction("Consulta financeiro");
-    let conditions = [];
-    if (filters.startDate) {
-      conditions.push(gte(transactions.createdAt, filters.startDate));
-    }
-    if (filters.endDate) {
-      conditions.push(lte(transactions.createdAt, filters.endDate));
-    }
     // Sem filtro businessType (P0 dados zerados): o rótulo gravado na venda
     // nem sempre é "outro"; escopo por empresa entra com enterprise_id (P1).
 
-    return await db.select()
-      .from(transactions)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(desc(transactions.createdAt));
+    let rows: any[] = [];
+    try { rows = await db.select().from(transactions); } catch { rows = []; }
+    if (rows.length === 0) rows = rawTableRows("financial_transactions");
+    return rows.map((r: any) => normalizeRowDates({
+        businessType: "outro", category: "geral", description: "", affectsResult: 1, ...r,
+      }))
+      .filter((r: any) => inPeriod(r, filters))
+      .sort((a: any, b: any) => (toEpochMs(b.createdAt) ?? 0) - (toEpochMs(a.createdAt) ?? 0)) as Transaction[];
   }
 
   // Inventory
   async getInventory(): Promise<Inventory[]> {
     this.logAction("Consulta estoque completo");
-    return await db.select().from(inventory);
+    let rows: any[] = [];
+    try { rows = await db.select().from(inventory); } catch { rows = []; }
+    if (rows.length === 0) rows = rawTableRows("inventory");
+    return rows.map(normalizeRowDates) as Inventory[];
   }
 
   async getInventoryItem(id: number): Promise<Inventory | undefined> {
@@ -1756,12 +1802,14 @@ export class DatabaseStorage implements IStorage {
 
   private async _enrichProducts(prods: Product[]) {
     if (prods.length === 0) return [];
-    const allBatches: any[] = await db.select().from(batches);
+    let allBatches: any[] = [];
+    try { allBatches = await db.select().from(batches); } catch { allBatches = []; }
+    if (allBatches.length === 0) allBatches = rawTableRows("inventory_batches").map(normalizeRowDates);
     return prods.map((p: any) => {
       const pb = allBatches.filter((b: any) => b.productId === p.id && b.quantity > 0);
       const allPb = allBatches.filter((b: any) => b.productId === p.id);
       const totalQuantity = pb.reduce((s: number, b: any) => s + b.quantity, 0);
-      const sorted = pb.filter((b: any) => b.expiryDate).sort((a: any, b: any) => a.expiryDate!.getTime() - b.expiryDate!.getTime());
+      const sorted = pb.filter((b: any) => b.expiryDate).sort((a: any, b: any) => (toEpochMs(a.expiryDate) ?? 0) - (toEpochMs(b.expiryDate) ?? 0));
       const nearestExpiry = sorted.length > 0 ? sorted[0].expiryDate : null;
       // Include batch SKUs and barcodes so the frontend can filter by variant code
       const batchSkus = allPb.flatMap((b: any) => [b.sku, b.barcode].filter((v): v is string => !!v));
@@ -1771,7 +1819,12 @@ export class DatabaseStorage implements IStorage {
 
   async getProducts() {
     this.logAction("Consulta produtos");
-    const prods = await db.select().from(products).orderBy(asc(products.name));
+    let prods: any[] = [];
+    try { prods = await db.select().from(products).orderBy(asc(products.name)); } catch { prods = []; }
+    if (prods.length === 0) {
+      prods = rawTableRows("products").map(normalizeRowDates)
+        .sort((a: any, b: any) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+    }
     return this._enrichProducts(prods);
   }
 
