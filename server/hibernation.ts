@@ -33,7 +33,7 @@ export async function setHibernating(value: boolean, by: string) {
   );
   cached = value;
   // Checkpoint imediato: estado + dados sobrevivem a deploy/scale-to-zero.
-  await backupSqliteToGoogleDrive();
+  const checkpoint = backupSqliteToGoogleDrive().catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
 }
 const isMaster = (req: Request) => {
   const u: any = (req as any).user;
