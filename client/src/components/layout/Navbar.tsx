@@ -571,7 +571,7 @@ export function Navbar() {
             </div>
           </DropdownMenuTrigger>
           <DropdownMenuContent className="w-56 bg-zinc-950 border-white/10 text-white z-[200]" align="end">
-            <DropdownMenuLabel className="font-black uppercase text-[10px] tracking-widest text-zinc-500">Minha Conta</DropdownMenuLabel>
+            <DropdownMenuLabel className="font-black uppercase text-[10px] tracking-widest text-zinc-500">Minha Conta</DropdownMenuLabel>            {isMasterAccount && (              <div className="px-2 py-1.5">                <HibernationButton />              </div>            )}
             <DropdownMenuSeparator className="bg-white/5" />
             <DropdownMenuItem className="cursor-pointer text-red-500 hover:bg-red-500/10 transition-colors py-3" onClick={() => logout.mutate()}>
               <LogOut className="mr-2 h-4 w-4" />
