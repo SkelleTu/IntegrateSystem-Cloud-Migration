@@ -68,6 +68,10 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // Maior primeiro: checkpoint com ~786 mil registros tem centenas de MB;
   // qualquer backup de banco vazio/seed e ordens de magnitude menor.
   const candidates = [...validFiles].sort((a,b) => {
+    // Canonico pode ter sido sobrescrito por instancia vazia; diarios primeiro.
+    const aCanon = a.name === "sqlite-backup.db" ? 1 : 0;
+    const bCanon = b.name === "sqlite-backup.db" ? 1 : 0;
+    if (aCanon !== bCanon) return aCanon - bCanon;
     const bySize = Number(b.size || 0) - Number(a.size || 0);
     if (bySize !== 0) return bySize;
     return String(b.modifiedTime || b.name).localeCompare(String(a.modifiedTime || a.name));
@@ -84,7 +88,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
     try {
       const download = await fetch(
         "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
-        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(180000) },
+        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(900000) },
       );
       if (!download.ok || !download.body) throw new Error("download HTTP " + download.status);
       // Stream p/ arquivo: arrayBuffer de ~310MB duplicava memoria no pico
