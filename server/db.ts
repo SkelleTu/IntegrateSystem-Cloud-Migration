@@ -83,7 +83,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
   // (container sem escutar a porta / revisão morta pela probe).
   console.log("[DB RESTORE] Candidatos:", candidates.slice(0, 8).map(c => c.name + "(" + (c.size ?? "?") + ")").join(", "));
-  for (const candidate of candidates.slice(0, 3)) {
+  for (const candidate of candidates.slice(0, 6)) {
     console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
       const download = await fetch(
@@ -141,18 +141,27 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
         // Checkpoint vazio (schema criado, zero registros de negócio) NUNCA
         // vence um checkpoint com dados: instância que subiu vazia e fez
         // backup por cima virava o "mais novo" e zerava as telas (14/12/2026).
-        const bizTables = ["sales","products","transactions","financial_transactions","inventory","batches","inventory_batches","customers"];
+        // Contagem em TODAS as tabelas: dados reais podem viver em tabelas
+        // fora da lista conhecida; vazio de verdade = total ~zero.
+        const tableNames = (restoredDatabase.exec(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )[0]?.values ?? []).map((r: any[]) => String(r[0]));
         let bizRows = 0;
-        for (const t of bizTables) {
+        const top: Array<[string, number]> = [];
+        for (const t of tableNames) {
           try {
-            const r = restoredDatabase.exec(`SELECT count(*) FROM "${t}"`);
-            bizRows += Number(r[0]?.values?.[0]?.[0] || 0);
+            const r = restoredDatabase.exec(`SELECT count(*) FROM "${t.replace(/"/g, '""')}"`);
+            const n = Number(r[0]?.values?.[0]?.[0] || 0);
+            bizRows += n;
+            if (n > 0) top.push([t, n]);
           } catch {}
         }
-        if (bizRows === 0) {
-          throw new Error("checkpoint sem registros de negócio (banco vazio) — ignorado em favor de checkpoint com dados");
+        top.sort((a, b) => b[1] - a[1]);
+        console.log("[DB RESTORE] Checkpoint", candidate.name, "total registros:", bizRows, "top:", top.slice(0, 8).map(([t, n]) => t + "=" + n).join(", "));
+        (globalThis as any).__auraRestoreError = "checkpoint " + candidate.name + " total=" + bizRows + " top=" + top.slice(0, 8).map(([t, n]) => t + "=" + n).join(",");
+        if (bizRows < 1000) {
+          throw new Error("checkpoint sem registros (total " + bizRows + ", top " + top.slice(0, 5).map(([t, n]) => t + "=" + n).join(",") + ") — ignorado em favor de checkpoint com dados");
         }
-        console.log("[DB RESTORE] Registros de negócio no checkpoint:", bizRows);
         if (!expectedMd5) {
           // No full quick_check on cold start: scanning 300+ MiB under
           // request-based CPU throttling timed out checkpoint validation
