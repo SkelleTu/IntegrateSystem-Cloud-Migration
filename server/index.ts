@@ -98,8 +98,12 @@ function buildBootstrapApp(): Express {
   bootstrap.get("/api/health", (_req, res) => {
     res.status(200).type("application/json").json(startingPayload());
   });
+  // /ready = liveness p/ startup probe do Cloud Run: 200 assim que a porta
+  // abre (status starting no corpo); prontidao real da API e o gate 503.
+  // 503 aqui fazia a revisao nunca ficar pronta durante restore longo e o
+  // deploy nao promovia (14/12/2026).
   bootstrap.get("/ready", (_req, res) => {
-    res.status(503).type("application/json").json(startingPayload());
+    res.status(200).type("application/json").json(startingPayload());
   });
   bootstrap.get("/api/runtime/status", (_req, res) => {
     res.status(503).json(startingPayload());
