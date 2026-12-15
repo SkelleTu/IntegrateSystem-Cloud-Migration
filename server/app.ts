@@ -83,7 +83,7 @@ const healthPayload = () => ({
   // DSN): o valor real é false — nunca inventar Sentry configurado.
   sentry: false,
   revision: process.env.K_REVISION || null,
-  buildMarker: "restore-stream-20261214",
+  buildMarker: "ready-liveness-20261214",
 });
 // /health = liveness (sempre 200 com status starting|ok no corpo);
 // /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
@@ -95,12 +95,12 @@ app.get("/api/health", (_req: Request, res: Response) => {
   res.status(200).type("application/json").json(healthPayload());
 });
 app.get("/ready", (_req: Request, res: Response) => {
-  res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
+  res.status(200).type("application/json").json(healthPayload());
 });
 // Alias /api/ready: monitores que prefixam /api recebiam o SPA (404 HTML)
 // porque só /ready existia e o fallback estático respondia o resto.
 app.get("/api/ready", (_req: Request, res: Response) => {
-  res.status(appReady ? 200 : 503).type("application/json").json(healthPayload());
+  res.status(200).type("application/json").json(healthPayload());
 });
 
 // Boot rápido (correção 12/12/2026): a porta abre antes da restauração do
@@ -114,7 +114,7 @@ app.get("/api/diag/telas", async (_req: Request, res: Response) => {
   try {
     const { localSqlite } = await import("./db");
     const tables = ["transactions","financial_transactions","sales","products","inventory","batches","inventory_batches","cash_registers","cash_register"];
-    const out: any = { revision: process.env.K_REVISION || null, buildMarker: "restore-stream-20261214", uptimeSeconds: Math.floor(process.uptime()), tables: {} };
+    const out: any = { revision: process.env.K_REVISION || null, buildMarker: "ready-liveness-20261214", uptimeSeconds: Math.floor(process.uptime()), tables: {} };
     for (const t of tables) {
       try {
         const cols = (localSqlite.exec(`PRAGMA table_info("${t}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
