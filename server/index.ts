@@ -92,7 +92,11 @@ function buildBootstrapApp(): Express {
   // /health é LIVENESS (200 assim que a porta abre) — a startup probe do
   // Cloud Run não pode matar a revisão enquanto o checkpoint restaura.
   // Prontidão real (API pronta) é /ready.
-  bootstrap.get("/health", (_req, res) => {
+  bootstrap.get("/health", async (req, res) => {
+    // ?wait=N segura a requisicao (CPU alocada no request-based) enquanto o
+    // restore baixa o checkpoint; sem isso o throttling congela o download.
+    const wait = Math.min(55, Math.max(0, Number(req.query.wait || 0)));
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait * 1000));
     res.status(200).type("application/json").json(startingPayload());
   });
   bootstrap.get("/api/health", (_req, res) => {
