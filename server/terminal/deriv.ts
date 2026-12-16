@@ -7,8 +7,12 @@
  *   Headers: Authorization: Bearer <PAT>, Deriv-App-ID: <appId>.
  * - WS público:  wss://api.derivws.com/trading/v1/options/ws/public
  *   (ticks_history/candles, active_symbols — sem autenticação).
- * - WS autenticado: wss://api.derivws.com/trading/v1/options/ws/otp?otp=...
- *   (proposal, buy, sell, balance, portfolio).
+ * - WS autenticado: URL pronta devolvida pelo OTP, ex.
+ *   wss://api.derivws.com/trading/v1/options/ws/demo?otp=... (demo) ou
+ *   .../ws/real?otp=... (real) — proposal, buy, sell, balance, portfolio.
+ *   NUNCA montar a URL na mão: /ws/otp?otp=... não existe e o handshake
+ *   é recusado ("Não foi possível conectar no WebSocket da Deriv",
+ *   corrigido em 15/12/2026).
  *
  * INCERTEZA DOCUMENTADA: o formato exato de alguns payloads/respostas da
  * nova API ainda é pouco documentado publicamente. Por isso TODO parsing
@@ -25,7 +29,9 @@ import { retryTransientWs } from "./wsRetry.js";
 
 const REST_BASE = "https://api.derivws.com";
 const WS_PUBLIC = "wss://api.derivws.com/trading/v1/options/ws/public";
-const WS_OTP_BASE = "wss://api.derivws.com/trading/v1/options/ws/otp";
+// Só reserva se a Deriv devolver o OTP solto, sem URL: o caminho varia
+// por tipo de conta (demo/real), então preferimos sempre a URL pronta.
+const WS_OTP_FALLBACK = "wss://api.derivws.com/trading/v1/options/ws/demo";
 const TIMEOUT_MS = 12_000;
 const PING_MS = 25_000;
 
@@ -196,7 +202,7 @@ export async function derivListAccounts(
   );
 }
 
-/** Obtém o OTP de uso único para abrir o WS autenticado da conta. */
+/** Obtém a URL pronta (OTP de uso único) do WS autenticado da conta. */
 export async function derivGetOtp(
   pat: string,
   appId: string | null | undefined,
@@ -209,32 +215,38 @@ export async function derivGetOtp(
     `/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`,
     {},
   );
-  const otp = extractOtp(json);
-  if (!otp) {
+  const url = extractWsUrl(json);
+  if (!url) {
     throw new DerivError(
       "A Deriv não retornou o OTP da conta. Tente de novo; se persistir, gere um novo PAT.",
       "DERIV_NO_OTP",
     );
   }
-  return otp;
+  return url;
 }
 
-function extractOtp(json: unknown): string | null {
-  if (typeof json === "string" && json.trim()) return otpFromMaybeUrl(json);
+/**
+ * Extrai a URL pronta do WS autenticado da resposta do OTP.
+ * A Deriv devolve { data: { url: "wss://.../ws/demo?otp=..." } } e o
+ * caminho muda conforme a conta (demo/real): usar a URL como veio.
+ * Se vier só o token solto, monta a reserva com ele.
+ */
+function extractWsUrl(json: unknown): string | null {
+  if (typeof json === "string" && json.trim()) return wsUrlFromValue(json);
   if (!json || typeof json !== "object") return null;
   const obj = json as Record<string, unknown>;
-  for (const key of ["otp", "token", "url", "ws_url", "websocket_url"]) {
+  for (const key of ["url", "ws_url", "websocket_url", "otp", "token"]) {
     const v = obj[key];
-    if (typeof v === "string" && v.trim()) return otpFromMaybeUrl(v);
+    if (typeof v === "string" && v.trim()) return wsUrlFromValue(v);
   }
-  if (obj.data != null) return extractOtp(obj.data);
+  if (obj.data != null) return extractWsUrl(obj.data);
   return null;
 }
 
-function otpFromMaybeUrl(value: string): string {
+function wsUrlFromValue(value: string): string {
   const trimmed = value.trim();
-  const match = trimmed.match(/[?&]otp=([^&\s]+)/);
-  return match ? decodeURIComponent(match[1]) : trimmed;
+  if (/^wss?:\/\//i.test(trimmed)) return trimmed;
+  return `${WS_OTP_FALLBACK}?otp=${encodeURIComponent(trimmed)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -463,10 +475,8 @@ async function withAuthedWs<T>(
   accountId: string,
   fn: (ws: DerivWs) => Promise<T>,
 ): Promise<T> {
-  const otp = await derivGetOtp(pat, appId, accountId);
-  const ws = await DerivWs.connect(
-    `${WS_OTP_BASE}?otp=${encodeURIComponent(otp)}`,
-  );
+  const wsUrl = await derivGetOtp(pat, appId, accountId);
+  const ws = await DerivWs.connect(wsUrl);
   try {
     return await fn(ws);
   } finally {
