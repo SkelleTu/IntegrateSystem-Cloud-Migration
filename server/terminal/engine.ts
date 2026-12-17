@@ -10,11 +10,19 @@
 //   multiplicadores com TP/SL via limit_order numérico quando possível) se
 //   houver credencial Deriv, senão Binance; SOL só Binance (não existe na
 //   Deriv). Binance: market order com quoteOrderQty = stake.
-// - startTerminalEngine(): loop de análise a cada 60s (usuários com
-//   settings.enabled + credencial, só em sessão de Brasília) e loop de
-//   monitoramento a cada 5s das posições abertas (parcial 50% no TP1,
+// - startTerminalEngine(): tick de análise a cada 60s, mas rodada só a
+//   cada 15min, 24h (paridade 16/12/2026): fora de sessão e em modo
+//   espelho analisa e grava, sem executar — a execução continua barrada
+//   por getStrategyState (sessão/espelho/risco) e pela trava explícita
+//   allowExecution=false no espelho. Timeout duro por ativo (150s +
+//   1 retry imediato de 90s, orçamento de rodada ~5min30s, ativos em
+//   paralelo isolados) e watchdog de 1min que recupera rodada travada
+//   (>6min30s) sem deixar tentativa abandonada executar depois.
+//   Monitoramento a cada 5s das posições abertas (parcial 50% no TP1,
 //   break-even após 1:1, trailing atrás de swings 5M sem nunca piorar o
 //   stop, fechamento no stop/TP2 e 5min antes do fim da sessão).
+// - getAutomationHealth(userId): estado das rodadas/monitor/risco e
+//   últimos vereditos gravados, para diagnóstico sem ler log.
 // - getStrategyState(userId): guardas de risco do dia (máx. 5 operações,
 //   pausa de 1h após 2 losses seguidos, para o dia após 3 losses).
 //
@@ -77,6 +85,16 @@ const MAX_LOSSES_PER_DAY = 3;
 const PAUSE_AFTER_CONSECUTIVE_LOSSES = 2;
 const PAUSE_MS = 60 * 60 * 1000;
 const CLOSE_BEFORE_SESSION_END_MIN = 5;
+
+// Paridade 16/12/2026 — cadência/timeouts da análise 24h.
+const ANALYSIS_TICK_MS = 60 * 1000;
+const ANALYSIS_ROUND_INTERVAL_MS = 15 * 60 * 1000;
+const ASSET_ANALYSIS_TIMEOUT_MS = 150 * 1000;
+const ASSET_ANALYSIS_RETRY_TIMEOUT_MS = 90 * 1000;
+const ANALYSIS_ROUND_BUDGET_MS = 5 * 60 * 1000 + 30 * 1000;
+const ANALYSIS_STUCK_MS = 6 * 60 * 1000 + 30 * 1000;
+const WATCHDOG_TICK_MS = 60 * 1000;
+const MONITOR_TICK_MS = 5 * 1000;
 
 // ---------------------------------------------------------------------------
 // Utilidades defensivas (respostas externas têm formato variável)
@@ -674,6 +692,7 @@ async function executeSignal(
   userId: UserId,
   signal: Signal,
   settings: StrategySettingsRow,
+  isAbandoned?: () => boolean,
 ): Promise<boolean> {
   const asset = signal.asset;
   const derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
@@ -738,6 +757,13 @@ async function executeSignal(
 
   if (!terminalDbAvailable()) {
     await log(userId, asset, "error", "execução abortada: banco indisponível, claim idempotente impossível — não arriscar duplicar ordem");
+    return false;
+  }
+  // Último ponto antes do claim/ordem: tentativa abandonada por timeout
+  // (ou rodada substituída pelo watchdog) nunca executa tarde. Depois do
+  // claim quem protege contra duplicação é o signal_key único.
+  if (isAbandoned?.()) {
+    await log(userId, asset, "warn", "execução abortada: tentativa abandonada por timeout/rodada substituída — nenhuma ordem enviada");
     return false;
   }
   let claimed = false;
@@ -816,9 +842,54 @@ async function executeSignal(
 // Análise de um ativo (com logs detalhados e execução automática)
 // ---------------------------------------------------------------------------
 
+export interface AnalyzeAssetOptions {
+  /**
+   * Tentativa abandonada (timeout do ativo ou rodada substituída pelo
+   * watchdog): pode terminar de logar, mas não grava veredito velho nem
+   * executa. É o que torna timeout+retry seguros contra ordem tardia.
+   */
+  isAbandoned?: () => boolean;
+  /**
+   * false = só analisa e grava, nunca executa (modo espelho detectado
+   * pelo ciclo). Defesa em profundidade além do getStrategyState, que
+   * também barra espelho/fora de sessão na hora do sinal.
+   */
+  allowExecution?: boolean;
+  executionBlockReason?: string;
+}
+
+// Execução serializada por usuário: ativos analisam em paralelo, mas só
+// uma ordem por vez sai — assim duas análises simultâneas (BTC+ETH, ou
+// retry ao lado da tentativa abandonada) não furam juntas o limite de
+// operações/losses do dia nem duplicam entrada. Quem espera na fila e
+// foi abandonado no meio desiste ao adquirir a trava (checagem abaixo).
+const executionChains = new Map<string, Promise<void>>();
+
+async function withUserExecutionLock<T>(
+  userId: UserId,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = String(userId);
+  const previous = executionChains.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  executionChains.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (executionChains.get(key) === chained) executionChains.delete(key);
+  }
+}
+
 export async function analyzeAsset(
   userId: UserId,
   assetInput: string,
+  options: AnalyzeAssetOptions = {},
 ): Promise<AnalysisResult | null> {
   const asset = normalizeAsset(assetInput);
   if (!asset) {
@@ -827,6 +898,7 @@ export async function analyzeAsset(
   }
   const strategy = strategyForAsset(asset);
   const now = new Date();
+  const abandoned = (): boolean => options.isAbandoned?.() === true;
 
   try {
     if (terminalDbAvailable()) await ensureTerminalTables();
@@ -852,6 +924,13 @@ export async function analyzeAsset(
     asset,
     now,
   });
+
+  if (abandoned()) {
+    // Timeout/retry já assumiu este ativo: não logar nem gravar veredito
+    // velho por cima do novo, e jamais executar a partir daqui.
+    console.warn(`[terminal][${asset}] tentativa abandonada descartada antes de gravar/executar`);
+    return analysis;
+  }
 
   // Logs detalhados, linha a linha.
   const session = isSessionOpen(now);
@@ -884,6 +963,11 @@ export async function analyzeAsset(
       `sem sinal: ${analysis.missingTrigger ?? analysis.verdict}`);
   }
 
+  if (abandoned()) {
+    console.warn(`[terminal][${asset}] tentativa abandonada descartada antes de gravar/executar`);
+    return analysis;
+  }
+
   // Grava a análise (best-effort: schema de análises é do módulo de banco).
   if (terminalDbAvailable()) {
     try {
@@ -912,12 +996,27 @@ export async function analyzeAsset(
     }
   }
 
-  if (!analysis.signal) {
+  const signal = analysis.signal;
+  if (!signal) {
     await log(userId, asset, "info", `resultado final: ${analysis.verdict} — nenhuma ordem enviada`);
     return analysis;
   }
 
-  // Guardas de risco do dia antes de qualquer ordem.
+  // Análise 24h/espelho grava o sinal, mas não executa: trava explícita
+  // do ciclo, além das guardas abaixo (sessão/espelho/risco).
+  if (options.allowExecution === false) {
+    await log(userId, asset, "warn",
+      `sinal válido registrado SEM execução: ${options.executionBlockReason ?? "execução desativada para esta análise"}`);
+    return analysis;
+  }
+  if (abandoned()) {
+    console.warn(`[terminal][${asset}] tentativa abandonada descartada antes de executar`);
+    return analysis;
+  }
+
+  // Guardas de risco do dia antes de qualquer ordem. Inclui sessão
+  // fechada e modo espelho: fora de sessão/espelho canTrade é sempre
+  // false, então analisar 24h nunca vira ordem fora de hora.
   const state = await getStrategyState(userId);
   await log(userId, asset, "info",
     `guardas de risco: operações hoje ${state.opsToday}/${MAX_OPS_PER_DAY}, losses hoje ${state.lossesToday}/${MAX_LOSSES_PER_DAY}, pausa até ${state.pausedUntil ?? "-"}, pode operar: ${state.canTrade ? "SIM" : "NÃO"}`);
@@ -933,7 +1032,23 @@ export async function analyzeAsset(
     return analysis;
   }
 
-  const executed = await executeSignal(userId, analysis.signal, settings);
+  // Serializa a execução por usuário e reconfere abandono + guardas já
+  // dentro da trava: enquanto esperava, outra ordem pode ter consumido
+  // o limite do dia, a sessão pode ter fechado, o espelho pode ter
+  // ligado ou esta tentativa pode ter sido abandonada por timeout.
+  const executed = await withUserExecutionLock(userId, async () => {
+    if (abandoned()) {
+      await log(userId, asset, "warn", "execução abortada: tentativa abandonada por timeout/rodada substituída — nenhuma ordem enviada");
+      return false;
+    }
+    const freshState = await getStrategyState(userId);
+    if (!freshState.canTrade) {
+      await log(userId, asset, "warn",
+        `sinal válido BLOQUEADO pelas guardas (rechecagem na execução): ${freshState.reasons.join("; ")}`);
+      return false;
+    }
+    return executeSignal(userId, signal, settings, options.isAbandoned);
+  });
   await log(userId, asset, executed ? "signal" : "warn",
     `resultado final: ${executed ? "SINAL EXECUTADO AUTOMATICAMENTE" : "sinal não executado (ver motivo acima)"}`);
   return analysis;
@@ -1362,58 +1477,250 @@ async function monitorOpenPositions(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Loops do engine
+// Loops do engine (análise 24h a cada 15min, watchdog, monitoramento)
 // ---------------------------------------------------------------------------
 
 let analysisRunning = false;
+let analysisRoundGeneration = 0;
+let analysisRoundStartedAtMs: number | null = null;
+let lastRoundStartedAtMs: number | null = null;
+let lastRoundCompletedAtMs: number | null = null;
+let lastRoundError: string | null = null;
+let analysisRecoveries = 0;
+
 let monitorRunning = false;
+let monitorLastCycleAtMs: number | null = null;
+
 let analysisTimer: ReturnType<typeof setInterval> | null = null;
 let monitorTimer: ReturnType<typeof setInterval> | null = null;
+let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
-async function runAnalysisCycle(): Promise<void> {
-  if (analysisRunning) return; // trava anti-sobreposição
-  analysisRunning = true;
+function toIso(ms: number | null): string | null {
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+function dateValueToIso(value: unknown): string | null {
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  if (typeof value === "string" || typeof value === "number") {
+    const parsed = new Date(value);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+  }
+  return null;
+}
+
+/**
+ * Uma tentativa de análise com timeout duro. Ao estourar, a tentativa é
+ * marcada abandonada: se o await travado (DB/log/corretora sem timeout)
+ * um dia destravar, analyzeAsset descarta antes de gravar/executar e
+ * executeSignal reconfere antes do claim — retry nunca duplica ordem.
+ */
+async function analyzeAssetAttempt(
+  userId: UserId,
+  asset: AssetCode,
+  timeoutMs: number,
+  roundGeneration: number,
+  allowExecution: boolean,
+): Promise<AnalysisResult | null> {
+  const token = { abandoned: false };
+  const attempt = analyzeAsset(userId, asset, {
+    isAbandoned: () =>
+      token.abandoned || roundGeneration !== analysisRoundGeneration,
+    allowExecution,
+    executionBlockReason: allowExecution
+      ? undefined
+      : "modo espelho ligado — quem executa é o ambiente interno (fonte única); Aura pública só analisa e grava",
+  });
+  // A tentativa abandonada pode rejeitar muito depois do timeout.
+  void attempt.catch(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    if (!terminalDbAvailable()) return;
-    const session = isSessionOpen(new Date());
-    if (!session.open) return; // fora de sessão: sem análise, sem trade
+    return await Promise.race([
+      attempt,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          token.abandoned = true;
+          const error = new Error(
+            `timeout de ${Math.round(timeoutMs / 1000)}s analisando ${asset}`,
+          );
+          error.name = "AnalysisTimeoutError";
+          reject(error);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Ativo isolado: 150s + 1 retry imediato de 90s, sempre dentro do
+ * orçamento da rodada. Falha/timeout de um ativo nunca impede os outros
+ * (rodam em paralelo e esta função não lança).
+ */
+async function analyzeAssetWithRetry(
+  userId: UserId,
+  asset: AssetCode,
+  roundDeadlineMs: number,
+  roundGeneration: number,
+  allowExecution: boolean,
+): Promise<void> {
+  const attemptTimeouts = [
+    ASSET_ANALYSIS_TIMEOUT_MS,
+    ASSET_ANALYSIS_RETRY_TIMEOUT_MS,
+  ];
+  for (let attemptIndex = 0; attemptIndex < attemptTimeouts.length; attemptIndex++) {
+    const remainingMs = roundDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      const message = `orçamento da rodada (~5min30s) esgotado antes de analisar ${asset} — ativo pulado nesta rodada`;
+      console.error(`[terminal] ${message}`);
+      if (roundGeneration === analysisRoundGeneration) lastRoundError = message;
+      return;
+    }
+    try {
+      const result = await analyzeAssetAttempt(
+        userId,
+        asset,
+        Math.min(attemptTimeouts[attemptIndex], remainingMs),
+        roundGeneration,
+        allowExecution,
+      );
+      if (result !== null) return;
+      // null = análise nem gravou (ex.: candles indisponíveis): retry.
+      if (attemptIndex === 0) {
+        console.error(
+          `[terminal] análise de ${asset} sem resultado; retry imediato de ${ASSET_ANALYSIS_RETRY_TIMEOUT_MS / 1000}s`,
+        );
+        continue;
+      }
+      const message = `análise de ${asset} sem resultado após retry`;
+      console.error(`[terminal] ${message}`);
+      if (roundGeneration === analysisRoundGeneration) {
+        lastRoundError = message;
+      }
+      return;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erro desconhecido";
+      if (attemptIndex === 0) {
+        console.error(
+          `[terminal] ${message}; retry imediato de ${ASSET_ANALYSIS_RETRY_TIMEOUT_MS / 1000}s para ${asset} (tentativa anterior abandonada, sem execução tardia)`,
+        );
+        continue;
+      }
+      console.error(`[terminal] erro analisando ${asset}: ${message}`);
+      if (roundGeneration === analysisRoundGeneration) {
+        lastRoundError = `${asset}: ${message}`;
+      }
+      return;
+    }
+  }
+}
+
+async function runAnalysisCycle(force = false): Promise<void> {
+  if (analysisRunning) return; // trava anti-sobreposição
+  // Banco fora não consome a rodada: tenta de novo no próximo tick (60s).
+  if (!terminalDbAvailable()) {
+    lastRoundError = "banco do terminal indisponível — rodada de análise não iniciada";
+    return;
+  }
+  const nowMs = Date.now();
+  if (
+    !force &&
+    lastRoundStartedAtMs !== null &&
+    nowMs - lastRoundStartedAtMs < ANALYSIS_ROUND_INTERVAL_MS
+  ) {
+    return; // cadência de 15min desde o início da última rodada
+  }
+
+  const generation = ++analysisRoundGeneration;
+  analysisRunning = true;
+  analysisRoundStartedAtMs = nowMs;
+  lastRoundStartedAtMs = nowMs;
+  lastRoundError = null;
+  const roundDeadlineMs = nowMs + ANALYSIS_ROUND_BUDGET_MS;
+
+  try {
+    // Sem gate de sessão (24h) e sem pular espelho/sem credencial:
+    // analisa e grava sempre; executar é que continua barrado pelas
+    // guardas de getStrategyState (sessão, espelho, risco, enabled) e,
+    // no espelho, também por allowExecution=false.
     await ensureTerminalTables();
     const rows = await query<Row>(
       "SELECT user_id FROM terminal_strategy_settings WHERE enabled = true",
       [],
     );
     for (const rawRow of rows ?? []) {
+      if (generation !== analysisRoundGeneration) return; // watchdog substituiu
       const userId = asRecord(rawRow).user_id as UserId;
       if (userId === undefined || userId === null) continue;
-      // Modo espelho: análise/execução são do interno; Aura só espelha.
-      if (await isMirrorMode(Number(userId))) continue;
-      // Sem nenhuma credencial, não há o que executar: pula o usuário.
-      const [derivCred, binanceCred] = await Promise.all([
-        loadDerivCredential(userId),
-        loadBinanceCredential(userId),
-      ]);
-      if (!derivCred && !binanceCred) continue;
-      for (const asset of ASSETS) {
-        try {
-          await analyzeAsset(userId, asset);
-        } catch (error) {
-          console.error(
-            `[terminal] erro analisando ${asset}:`,
-            error instanceof Error ? error.message : error,
-          );
-        }
+      let mirrorMode = false;
+      try {
+        mirrorMode = await isMirrorMode(Number(userId));
+      } catch {
+        // Leitura do espelho falhou de forma inesperada: analisa, mas
+        // não executa nesta rodada (nunca duplicar o interno).
+        mirrorMode = true;
       }
+      await Promise.allSettled(
+        ASSETS.map((asset) =>
+          analyzeAssetWithRetry(
+            userId,
+            asset,
+            roundDeadlineMs,
+            generation,
+            !mirrorMode,
+          ),
+        ),
+      );
     }
   } catch (error) {
-    console.error("[terminal] erro no ciclo de análise:", error instanceof Error ? error.message : error);
+    const message = error instanceof Error ? error.message : "erro desconhecido";
+    console.error("[terminal] erro no ciclo de análise:", message);
+    if (generation === analysisRoundGeneration) lastRoundError = message;
   } finally {
-    analysisRunning = false;
+    // Rodada substituída pelo watchdog não mexe no estado da nova.
+    if (generation === analysisRoundGeneration) {
+      analysisRunning = false;
+      analysisRoundStartedAtMs = null;
+      lastRoundCompletedAtMs = Date.now();
+    }
   }
+}
+
+/**
+ * Watchdog de 1min: rodada rodando há mais de 6min30s sem concluir é
+ * considerada travada (await sem timeout). Abandona a geração dela —
+ * qualquer destravamento tardio não grava nem executa —, registra a
+ * recuperação e dispara uma rodada nova na hora, fora da cadência.
+ */
+function runWatchdog(): void {
+  if (!analysisRunning || analysisRoundStartedAtMs === null) return;
+  const ageMs = Date.now() - analysisRoundStartedAtMs;
+  if (ageMs <= ANALYSIS_STUCK_MS) return;
+
+  analysisRecoveries += 1;
+  const message =
+    `watchdog: rodada de análise travada há ${Math.round(ageMs / 1000)}s ` +
+    `(limite ${ANALYSIS_STUCK_MS / 1000}s) — geração abandonada e rodada de ` +
+    `recuperação disparada (recuperação nº ${analysisRecoveries})`;
+  console.error(`[terminal] ${message}`);
+  lastRoundError = message;
+  analysisRoundGeneration += 1; // abandona a rodada travada
+  analysisRunning = false;
+  analysisRoundStartedAtMs = null;
+  // Se a recuperação não conseguir começar (ex.: banco fora), o próximo
+  // tick tenta de novo em 60s em vez de esperar a cadência de 15min.
+  lastRoundStartedAtMs = null;
+  void runAnalysisCycle(true);
 }
 
 async function runMonitorCycle(): Promise<void> {
   if (monitorRunning) return; // trava anti-sobreposição
   monitorRunning = true;
+  monitorLastCycleAtMs = Date.now();
   try {
     await monitorOpenPositions();
   } catch (error) {
@@ -1423,20 +1730,166 @@ async function runMonitorCycle(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Saúde da automação (diagnóstico das rodadas/monitor/risco)
+// ---------------------------------------------------------------------------
+
+export interface AutomationHealth {
+  generatedAt: string;
+  analysis: {
+    running: boolean;
+    lastRoundStartedAt: string | null;
+    lastRoundCompletedAt: string | null;
+    lastRoundError: string | null;
+    nextRoundAt: string | null;
+    stuck: boolean;
+    recoveries: number;
+    lastVerdicts: Array<{
+      asset: string;
+      strategy: string | null;
+      verdict: string | null;
+      summary: string | null;
+      sessionOpen: boolean;
+      createdAt: string | null;
+    }>;
+  };
+  monitor: {
+    alive: boolean;
+    lastCycleAt: string | null;
+    running: boolean;
+  };
+  risk: StrategyState;
+  positions: {
+    openManaged: number;
+  };
+}
+
+export async function getAutomationHealth(
+  userId: number,
+): Promise<AutomationHealth> {
+  const nowMs = Date.now();
+  const stuck =
+    analysisRunning &&
+    analysisRoundStartedAtMs !== null &&
+    nowMs - analysisRoundStartedAtMs > ANALYSIS_STUCK_MS;
+
+  let lastVerdicts: AutomationHealth["analysis"]["lastVerdicts"] = [];
+  let openManaged = 0;
+  if (terminalDbAvailable()) {
+    try {
+      await ensureTerminalTables();
+      const rows = await query<Row>(
+        `SELECT DISTINCT ON (asset)
+                asset, strategy, verdict, summary, session_open, created_at
+           FROM terminal_strategy_analyses
+          WHERE user_id = $1 AND asset IN ('BTC', 'ETH', 'SOL')
+          ORDER BY asset, created_at DESC, id DESC`,
+        [userId],
+      );
+      const byAsset = new Map<string, Row>();
+      for (const rawRow of rows ?? []) {
+        const row = asRecord(rawRow);
+        const asset = pickString(row, ["asset"]);
+        if (asset) byAsset.set(asset, row);
+      }
+      lastVerdicts = ASSETS.filter((asset) => byAsset.has(asset)).map(
+        (asset) => {
+          const row = byAsset.get(asset) as Row;
+          return {
+            asset,
+            strategy: pickString(row, ["strategy"]),
+            verdict: pickString(row, ["verdict"]),
+            summary: pickString(row, ["summary"]),
+            sessionOpen: pickBool(row, ["session_open"]) ?? false,
+            createdAt: dateValueToIso(row.created_at),
+          };
+        },
+      );
+    } catch {
+      lastVerdicts = []; // diagnóstico nunca derruba quem chamou
+    }
+    try {
+      const rows = await query<Row>(
+        "SELECT COUNT(*)::int AS open_managed FROM terminal_positions WHERE user_id = $1 AND status = 'open'",
+        [userId],
+      );
+      openManaged = pickNumber(asRecord(rows?.[0]), ["open_managed"]) ?? 0;
+    } catch {
+      openManaged = 0;
+    }
+  }
+
+  let risk: StrategyState;
+  try {
+    risk = await getStrategyState(userId);
+  } catch (error) {
+    risk = {
+      sessionOpen: isSessionOpen(new Date()).open,
+      opsToday: 0,
+      lossesToday: 0,
+      pausedUntil: null,
+      canTrade: false,
+      reasons: [
+        `guardas não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada`,
+      ],
+      autoConfig: true,
+      configSource: "automatico",
+      bankroll: null,
+      bankrollStatus: "aguardando-banca",
+      pnlToday: 0,
+      dailyLossLimit: null,
+      mirrorMode: false,
+    };
+  }
+
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    analysis: {
+      running: analysisRunning,
+      lastRoundStartedAt: toIso(lastRoundStartedAtMs),
+      lastRoundCompletedAt: toIso(lastRoundCompletedAtMs),
+      lastRoundError,
+      nextRoundAt:
+        lastRoundStartedAtMs === null
+          ? null
+          : toIso(lastRoundStartedAtMs + ANALYSIS_ROUND_INTERVAL_MS),
+      stuck,
+      recoveries: analysisRecoveries,
+      lastVerdicts,
+    },
+    monitor: {
+      alive:
+        monitorTimer !== null &&
+        (monitorLastCycleAtMs === null ||
+          nowMs - monitorLastCycleAtMs <= WATCHDOG_TICK_MS),
+      lastCycleAt: toIso(monitorLastCycleAtMs),
+      running: monitorRunning,
+    },
+    risk,
+    positions: { openManaged },
+  };
+}
+
 /**
- * Sobe os loops: análise a cada 60s e monitoramento a cada 5s.
- * Sem usuários/credenciais os loops simplesmente não fazem nada.
- * Idempotente: chamar de novo não duplica timers.
+ * Sobe os loops: tick de análise a cada 60s (rodada só a cada 15min,
+ * 24h; primeira rodada no primeiro tick), watchdog a cada 1min e
+ * monitoramento a cada 5s. Sem usuários habilitados os loops
+ * simplesmente não fazem nada. Idempotente: chamar de novo não
+ * duplica timers.
  */
 export function startTerminalEngine(): { stop: () => void } {
   if (!analysisTimer) {
-    analysisTimer = setInterval(() => void runAnalysisCycle(), 60 * 1000);
+    analysisTimer = setInterval(() => void runAnalysisCycle(), ANALYSIS_TICK_MS);
     analysisTimer.unref?.();
     // 12/12/2026: sem ciclo imediato no boot (processo morria segundos
-    // após o ready); primeiro ciclo no tick de 60s.
+    // após o ready); primeira rodada no tick de 60s.
+  }
+  if (!watchdogTimer) {
+    watchdogTimer = setInterval(runWatchdog, WATCHDOG_TICK_MS);
+    watchdogTimer.unref?.();
   }
   if (!monitorTimer) {
-    monitorTimer = setInterval(() => void runMonitorCycle(), 5 * 1000);
+    monitorTimer = setInterval(() => void runMonitorCycle(), MONITOR_TICK_MS);
     monitorTimer.unref?.();
   }
   return { stop: stopTerminalEngine };
@@ -1444,7 +1897,15 @@ export function startTerminalEngine(): { stop: () => void } {
 
 export function stopTerminalEngine(): void {
   if (analysisTimer) clearInterval(analysisTimer);
+  if (watchdogTimer) clearInterval(watchdogTimer);
   if (monitorTimer) clearInterval(monitorTimer);
   analysisTimer = null;
+  watchdogTimer = null;
   monitorTimer = null;
+  // Tentativa em andamento é abandonada: não grava nem executa depois
+  // do stop (a trava de execução e o claim seguem valendo).
+  analysisRoundGeneration += 1;
+  analysisRunning = false;
+  analysisRoundStartedAtMs = null;
+  lastRoundStartedAtMs = null; // restart roda já no primeiro tick
 }

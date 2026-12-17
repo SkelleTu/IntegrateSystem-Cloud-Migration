@@ -29,6 +29,8 @@ import {
 import { isMasterKeyConfigured } from "./crypto.js";
 import {
   DerivError,
+  closeDerivChannel,
+  derivDemoProof,
   derivListAccounts,
   derivPortfolio,
   derivProposal,
@@ -36,6 +38,9 @@ import {
   derivPublicCandles,
   derivPublicSymbols,
   derivSell,
+  getDerivChannelState,
+  prepareDerivChannel,
+  type DerivChannelState,
 } from "./deriv.js";
 import {
   BinanceError,
@@ -45,7 +50,7 @@ import {
   binanceOrder,
   binanceTicker,
 } from "./binance.js";
-import { analyzeAsset, getStrategyState } from "./engine.js";
+import { analyzeAsset, getAutomationHealth, getStrategyState } from "./engine.js";
 import {
   SYNC_FIELDS,
   applySyncFields,
@@ -115,7 +120,14 @@ function wrap(handler: Handler) {
         return;
       }
       if (err instanceof DerivError) {
-        res.status(502).json({ error: err.message, code: err.code });
+        res.status(502).json({
+          error: err.message,
+          code: err.code,
+          // Contrato aberto + timings quando o erro veio depois do buy
+          // (ex.: fechamento da prova demo) — nunca invisível.
+          ...(err.contractId ? { contractId: err.contractId } : {}),
+          ...(err.timings ? { timings: err.timings } : {}),
+        });
         return;
       }
       const message = err instanceof Error ? err.message : "";
@@ -217,6 +229,24 @@ function timeframeOf(value: unknown): string {
     );
   }
   return tf;
+}
+
+/** Corrida com timeout curto p/ refresh best-effort (nunca trava a rota). */
+async function withShortTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Tempo esgotado (${ms}ms) no refresh.`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function intParam(value: unknown, fallback: number, min: number, max: number): number {
@@ -524,7 +554,15 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         dbAvailable,
         masterKeyConfigured: isMasterKeyConfigured(),
         brokers: {
-          deriv: { connected: false, accounts: [] as unknown[], selectedAccountId: null as string | null },
+          deriv: {
+            connected: false,
+            accounts: [] as unknown[],
+            selectedAccountId: null as string | null,
+            accountsUpdatedAt: null as string | null,
+            stale: false,
+            refreshError: null as string | null,
+            channel: null as DerivChannelState | null,
+          },
           binance: {
             connected: false,
             balances: [] as { asset: string; free: number; locked: number }[],
@@ -540,12 +578,47 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       await ensureTerminalTables();
       const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
       if (deriv) {
+        // Contas/saldos guardados podem estar defasados: refresh
+        // best-effort com timeout curto; falha volta o guardado com
+        // stale:true + refreshError visível — nunca 500 por refresh.
+        // ?refresh=0 pula o refresh (polling leve).
+        const metaUpdatedAt =
+          typeof deriv.meta?.accountsUpdatedAt === "string"
+            ? deriv.meta.accountsUpdatedAt
+            : null;
+        const storedUpdatedAt = metaUpdatedAt ?? deriv.updatedAt ?? null;
+        const storedAgeMs = storedUpdatedAt
+          ? Date.now() - new Date(storedUpdatedAt).getTime()
+          : NaN;
         base.brokers.deriv = {
           connected: true,
-          // Contas/saldos do momento da conexão (podem estar defasados).
           accounts: deriv.payload.accounts ?? [],
           selectedAccountId: deriv.selectedAccountId,
+          accountsUpdatedAt: storedUpdatedAt,
+          // Sem refresh nesta chamada, stale = guardado velho (>60s).
+          stale: !(Number.isFinite(storedAgeMs) && storedAgeMs < 60_000),
+          refreshError: null,
+          channel: deriv.selectedAccountId
+            ? getDerivChannelState(deriv.selectedAccountId)
+            : null,
         };
+        if (req.query.refresh !== "0" && req.query.refresh !== "false") {
+          try {
+            const fresh = await withShortTimeout(
+              derivListAccounts(deriv.payload.pat, deriv.payload.appId),
+              3_000,
+            );
+            base.brokers.deriv.accounts = fresh;
+            base.brokers.deriv.accountsUpdatedAt = new Date().toISOString();
+            base.brokers.deriv.stale = false;
+          } catch (err) {
+            base.brokers.deriv.stale = true;
+            base.brokers.deriv.refreshError =
+              err instanceof Error
+                ? err.message
+                : "Falha ao atualizar contas/saldos da Deriv.";
+          }
+        }
       }
       const binance = await getCredential<BinanceCredentialPayload>(userId, "binance");
       if (binance) {
@@ -596,6 +669,9 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const payload: DerivCredentialPayload = { pat: body.pat, appId, accounts };
       await saveCredential(userId, "deriv", payload, selected.id);
       invalidateBankroll(userId);
+      // Canal persistente pré-aquecido p/ a 1ª abertura não pagar
+      // OTP+handshake; falha de preparação fica visível em GET /channel.
+      void prepareDerivChannel(body.pat, appId, selected.id).catch(() => undefined);
       res.json({ connected: true, accounts, selectedAccountId: selected.id });
     }),
   );
@@ -605,7 +681,12 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     wrap(async (req, res) => {
       const userId = userIdOf(req);
       requireDb();
+      const existing = await getCredential<DerivCredentialPayload>(userId, "deriv");
       await deleteCredential(userId, "deriv");
+      for (const account of existing?.payload.accounts ?? []) {
+        closeDerivChannel(account.id);
+      }
+      if (existing?.selectedAccountId) closeDerivChannel(existing.selectedAccountId);
       invalidateBankroll(userId);
       res.json({ connected: false });
     }),
@@ -636,6 +717,11 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         body.accountId,
       );
       invalidateBankroll(userId);
+      void prepareDerivChannel(
+        cred.payload.pat,
+        cred.payload.appId,
+        body.accountId,
+      ).catch(() => undefined);
       res.json({ connected: true, accounts, selectedAccountId: body.accountId });
     }),
   );
@@ -813,6 +899,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       if (body.broker === "deriv") {
         if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
         const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        const contractType = derivContractType(body.direction, body.contractType);
+        const isMultiplier = contractType.startsWith("MULT");
         const proposal = await derivProposal(
           payload.pat,
           payload.appId,
@@ -820,9 +908,10 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           {
             symbol: body.symbol,
             amount,
-            contractType: derivContractType(body.direction, body.contractType),
-            duration: body.duration ?? 5,
-            durationUnit: body.durationUnit ?? "m",
+            contractType,
+            // Multiplicador não expira por tempo: sem duration.
+            duration: isMultiplier ? undefined : body.duration ?? 5,
+            durationUnit: isMultiplier ? undefined : body.durationUnit ?? "m",
             currency: body.currency,
             multiplier: body.multiplier,
             barrier: body.barrier,
@@ -833,6 +922,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           quoteId: String(p.id ?? p.proposal_id ?? ""),
           askPrice: toNumber(p.ask_price ?? p.price) ?? amount,
           payout: toNumber(p.payout) ?? 0,
+          channel: getDerivChannelState(selectedAccountId),
         });
         return;
       }
@@ -868,8 +958,12 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         const amount = body.stake ?? body.amount;
         if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
         const contractType = derivContractType(body.direction, body.contractType);
+        const isMultiplier = contractType.startsWith("MULT");
         const { payload, selectedAccountId } = await requireDerivCredential(userId);
-        const { proposal, buy } = await derivProposalAndBuy(
+        // Um clique: proposal+buy no canal persistente (prepara se
+        // preciso, com preparationMs separado; falha de preparação é
+        // erro visível, sem fallback silencioso).
+        const { proposal, buy, timings, channel } = await derivProposalAndBuy(
           payload.pat,
           payload.appId,
           selectedAccountId,
@@ -877,8 +971,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
             symbol: body.symbol,
             amount,
             contractType,
-            duration: body.duration ?? 5,
-            durationUnit: body.durationUnit ?? "m",
+            duration: isMultiplier ? undefined : body.duration ?? 5,
+            durationUnit: isMultiplier ? undefined : body.durationUnit ?? "m",
             currency: body.currency,
             multiplier: body.multiplier,
             barrier: body.barrier,
@@ -900,12 +994,13 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           openedAt: new Date(),
           meta: {
             proposalId: proposal?.id ?? null,
-            duration: body.duration ?? 5,
-            durationUnit: body.durationUnit ?? "m",
+            duration: isMultiplier ? null : body.duration ?? 5,
+            durationUnit: isMultiplier ? null : body.durationUnit ?? "m",
             longcode: buy?.longcode ?? proposal?.longcode ?? null,
+            timings: timings ?? null,
           },
         });
-        res.json({ ok: true, operationId, proposal, buy });
+        res.json({ ok: true, operationId, proposal, buy, timings, channel });
         return;
       }
 
@@ -962,6 +1057,159 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     }),
   );
 
+  // --- Canal Deriv persistente / prova demo / saúde da automação ----------
+  router.get(
+    "/channel",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const { payload, selectedAccountId } = await requireDerivCredential(userId);
+      // Padrão prepara (ou reutiliza) o canal; ?prepare=0 só lê o estado.
+      const onlyRead = req.query.prepare === "0" || req.query.prepare === "false";
+      const channel = onlyRead
+        ? getDerivChannelState(selectedAccountId)
+        : await prepareDerivChannel(payload.pat, payload.appId, selectedAccountId);
+      res.json({
+        ok: channel.ready,
+        accountId: selectedAccountId,
+        selectedAccountId,
+        channel,
+      });
+    }),
+  );
+
+  router.post(
+    "/trade/demo-proof",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      const { payload, selectedAccountId } = await requireDerivCredential(userId);
+      const selected = (payload.accounts ?? []).find(
+        (a) => a.id === selectedAccountId,
+      );
+      if (!selected || selected.type !== "demo") {
+        throw new HttpError(
+          400,
+          "Prova demo só roda com a conta demo selecionada. Selecione a conta demo e tente de novo.",
+        );
+      }
+      let proof: Awaited<ReturnType<typeof derivDemoProof>>;
+      try {
+        proof = await derivDemoProof(payload.pat, payload.appId, selectedAccountId);
+      } catch (err) {
+        // Prefixo não-demo (defesa em deriv.ts) também é 400 aqui; erro
+        // depois do buy mantém contractId/timings via wrap (502).
+        if (err instanceof DerivError && err.code === "DERIV_DEMO_ONLY") {
+          throw new HttpError(400, err.message);
+        }
+        throw err;
+      }
+      // Registra a prova (abriu e fechou) sem derrubar a resposta se o
+      // registro falhar: o contrato já foi fechado na Deriv.
+      let operationId: number | null = null;
+      let warning: string | null = null;
+      try {
+        const buyPrice = toNumber(proof.buy?.buy_price);
+        const soldFor = toNumber(proof.sell?.sold_for);
+        operationId = await recordOperation({
+          userId,
+          broker: "deriv",
+          accountId: selectedAccountId,
+          symbol: "BOOM300N",
+          strategy: "Demo Proof",
+          direction: "MULTDOWN",
+          stake: buyPrice ?? 1,
+          payout: soldFor,
+          profit:
+            buyPrice !== null && soldFor !== null ? soldFor - buyPrice : null,
+          status: "closed",
+          externalId: proof.contractId,
+          openedAt: new Date(),
+          closedAt: new Date(),
+          meta: { demoProof: true, multiplier: 100, timings: proof.timings },
+        });
+      } catch (err) {
+        warning =
+          err instanceof Error
+            ? `Prova executou, mas o registro falhou: ${err.message}`
+            : "Prova executou, mas o registro falhou.";
+      }
+      res.json({
+        ok: true,
+        operationId,
+        contractId: proof.contractId,
+        timings: proof.timings,
+        buy: proof.buy,
+        sell: proof.sell,
+        channel: proof.channel,
+        ...(warning ? { warning } : {}),
+      });
+    }),
+  );
+
+  router.get(
+    "/automation/health",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      // Saúde é leitura de estado: erro de uma parte aparece no corpo,
+      // não derruba o endpoint inteiro.
+      let automation: unknown = null;
+      let automationError: string | null = null;
+      try {
+        automation = await getAutomationHealth(userId);
+      } catch (err) {
+        automationError =
+          err instanceof Error ? err.message : "Falha ao ler a saúde da automação.";
+      }
+      let derivHealth: {
+        connected: boolean;
+        selectedAccountId: string | null;
+        accounts: unknown[];
+        accountsUpdatedAt: string | null;
+        channel: DerivChannelState | null;
+      } = {
+        connected: false,
+        selectedAccountId: null,
+        accounts: [],
+        accountsUpdatedAt: null,
+        channel: null,
+      };
+      if (terminalDbAvailable()) {
+        await ensureTerminalTables();
+        const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
+        if (cred) {
+          derivHealth = {
+            connected: true,
+            selectedAccountId: cred.selectedAccountId,
+            // Contas/saldos guardados (sem refresh aqui: saúde não
+            // dispara chamada à corretora a cada polling).
+            accounts: cred.payload.accounts ?? [],
+            accountsUpdatedAt:
+              typeof cred.meta?.accountsUpdatedAt === "string"
+                ? cred.meta.accountsUpdatedAt
+                : cred.updatedAt ?? null,
+            channel: cred.selectedAccountId
+              ? getDerivChannelState(cred.selectedAccountId)
+              : null,
+          };
+        }
+      }
+      res.json({
+        ok:
+          automationError === null &&
+          derivHealth.connected &&
+          derivHealth.channel?.ready === true,
+        // Plano no topo (contrato do cliente) + aninhado p/ compatibilidade.
+        ...(automation && typeof automation === "object" ? automation : {}),
+        automation,
+        ...(automationError ? { automationError } : {}),
+        deriv: derivHealth,
+        // Atalhos no topo p/ consumo direto.
+        channel: derivHealth.channel,
+        accounts: derivHealth.accounts,
+        selectedAccountId: derivHealth.selectedAccountId,
+      });
+    }),
+  );
+
   // --- Posições -------------------------------------------------------------
   async function managedPositions(userId: number, broker?: Broker) {
     const rows = await query<Record<string, unknown>>(
@@ -986,11 +1234,16 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       takeProfit2: toNumber(r.take_profit2),
       partialDone: r.partial_done === true,
       breakEvenDone: r.break_even_done === true,
-      externalIds: Array.isArray(r.external_ids) ? r.external_ids : [],
+      externalIds: Array.isArray(r.external_ids)
+        ? r.external_ids.map((id) => String(id))
+        : [],
       status: r.status,
       openedAt: r.opened_at,
       closedAt: r.closed_at,
       meta: r.meta ?? {},
+      // Reconciliação com a corretora preenche abaixo (GET /positions).
+      stale: false,
+      reconciled: false,
     }));
   }
 
@@ -1016,12 +1269,68 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
               cred.payload.appId,
               cred.selectedAccountId,
             );
+            const contracts: unknown[] | null = Array.isArray(portfolio?.contracts)
+              ? portfolio.contracts
+              : Array.isArray(portfolio)
+                ? portfolio
+                : null;
+            // Reconciliação: posição gerenciada Deriv cujos externalIds
+            // sumiram TODOS do portfolio está fechada na corretora.
+            // Marca stale:true na resposta sempre; só fecha no banco
+            // quando é seguro e claro: portfolio legível, conta da
+            // posição = conta selecionada, externalIds presentes e
+            // abertura há mais de 60s (graça p/ propagação). Nada é
+            // apagado; falha de portfolio não marca nada.
+            let staleCount = 0;
+            if (contracts !== null) {
+              const openContractIds = new Set<string>();
+              for (const contract of contracts) {
+                if (!contract || typeof contract !== "object") continue;
+                const c = contract as Record<string, unknown>;
+                const cid = c.contract_id ?? c.contractId ?? c.id;
+                if (cid != null && String(cid)) openContractIds.add(String(cid));
+              }
+              for (const position of managed) {
+                if (position.broker !== "deriv") continue;
+                if (position.externalIds.length === 0) continue;
+                if (position.externalIds.some((id) => openContractIds.has(id))) {
+                  continue;
+                }
+                position.stale = true;
+                staleCount += 1;
+                const openedAtMs = position.openedAt
+                  ? new Date(String(position.openedAt)).getTime()
+                  : NaN;
+                const safeToClose =
+                  position.accountId === cred.selectedAccountId &&
+                  Number.isFinite(openedAtMs) &&
+                  Date.now() - openedAtMs > 60_000;
+                if (!safeToClose) continue;
+                try {
+                  await query(
+                    `UPDATE terminal_positions
+                        SET status = 'closed', closed_at = now()
+                      WHERE id = $1 AND user_id = $2 AND status = 'open'`,
+                    [position.id, userId],
+                  );
+                  position.status = "closed";
+                  position.closedAt = new Date().toISOString();
+                  position.reconciled = true;
+                } catch (err) {
+                  // Continua stale na resposta; banco não foi tocado.
+                  console.error(
+                    "[terminal] reconciliação de posição falhou:",
+                    err instanceof Error ? err.message : err,
+                  );
+                }
+              }
+            }
             result.deriv = {
               connected: true,
               accountId: cred.selectedAccountId,
-              contracts: Array.isArray(portfolio?.contracts)
-                ? portfolio.contracts
-                : portfolio,
+              contracts: contracts ?? portfolio,
+              reconciled: contracts !== null,
+              staleCount,
             };
           } catch (err) {
             result.deriv = {
@@ -1073,6 +1382,9 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       }
       const positions = managed
         .filter((m) => !broker || m.broker === broker)
+        // Reconciliada como fechada sai da lista de abertas (continua
+        // em `managed` com stale/reconciled p/ auditoria).
+        .filter((m) => !(m.reconciled && m.status === "closed"))
         .map((m) => ({
           id: String(m.id),
           symbol: m.symbol,
@@ -1083,6 +1395,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           profit: null,
           strategy: m.strategy,
           status: m.status,
+          stale: m.stale,
         }));
       res.json({ ...result, positions });
     }),

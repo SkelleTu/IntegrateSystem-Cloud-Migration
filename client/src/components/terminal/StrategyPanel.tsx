@@ -1,11 +1,11 @@
 // Painel Bit Action / Sola Action: análise, veredito, logs, configurações e estado de risco.
 // Execução é AUTOMÁTICA (demo e real) quando o sinal valida — sem confirmação manual.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, Eraser, Loader2, Play, Save, ShieldAlert, X } from "lucide-react";
+import { Activity, AlertTriangle, Bot, Check, Eraser, Loader2, Play, RefreshCw, Save, ShieldAlert, X } from "lucide-react";
 import {
-  analisarAtivo, buscarConfigEstrategia, buscarEstadoEstrategia, buscarLogsEstrategia,
-  buscarVeredito, fmtHora, fmtNumero, rotuloErro, salvarConfigEstrategia,
-  type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState, type StrategyVerdict,
+  analisarAtivo, buscarConfigEstrategia, buscarEstadoEstrategia, buscarLogsEstrategia, buscarSaudeAutomacao,
+  buscarVeredito, fmtHora, fmtMs, fmtNumero, rotuloErro, salvarConfigEstrategia,
+  type AutomationHealth, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState, type StrategyVerdict,
 } from "./api";
 
 const ATIVOS: { asset: StrategyAsset; nome: string }[] = [
@@ -22,6 +22,29 @@ const classeNivel = (level: string): string => {
   if (l.includes("debug")) return "text-zinc-500";
   return "text-cyan-100/80";
 };
+
+// Risco da saúde da automação: mostra os campos conhecidos e, para o resto,
+// só valores simples (número/texto/booleano) — objeto aninhado não vira chute.
+const ROTULOS_RISCO: Record<string, string> = {
+  canTrade: "Pode operar", sessionOpen: "Sessão aberta", pausedUntil: "Pausado até",
+  opsToday: "Operações hoje", lossesToday: "Losses hoje", pnlToday: "PnL hoje",
+  dailyLossLimit: "Limite perda/dia", bankroll: "Banca", enabled: "Automação ligada",
+  stake: "Stake", riskPct: "Risco (%)", riskAmount: "Risco/operação",
+};
+function linhasRisco(risco: AutomationHealth["risk"] | undefined): { rotulo: string; valor: string }[] {
+  if (!risco) return [];
+  const linhas: { rotulo: string; valor: string }[] = [];
+  for (const [chave, valor] of Object.entries(risco)) {
+    if (chave === "reasons" || valor === null || valor === undefined) continue;
+    const rotulo = ROTULOS_RISCO[chave] ?? chave;
+    if (typeof valor === "boolean") linhas.push({ rotulo, valor: valor ? "SIM" : "NÃO" });
+    else if (typeof valor === "number") linhas.push({ rotulo, valor: fmtNumero(valor) });
+    else if (typeof valor === "string" && valor) {
+      linhas.push({ rotulo, valor: chave === "pausedUntil" ? fmtHora(valor) : valor });
+    }
+  }
+  return linhas;
+}
 
 const inputCls = "w-full rounded-md border border-white/10 bg-black/50 px-2.5 py-1.5 text-sm text-white outline-none focus:border-cyan-400/60";
 const rotuloCls = "mb-1 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400";
@@ -43,6 +66,9 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
   const [erro, setErro] = useState<string | null>(null);
   const [aviso, setAviso] = useState<string | null>(null);
   const [salvando, setSalvando] = useState(false);
+  const [saude, setSaude] = useState<AutomationHealth | null>(null);
+  const [saudeErro, setSaudeErro] = useState<string | null>(null);
+  const [carregandoSaude, setCarregandoSaude] = useState(false);
   const consoleRef = useRef<HTMLDivElement>(null);
 
   const carregarLogs = useCallback(async () => {
@@ -89,7 +115,7 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
 
   useEffect(() => { void carregarVeredito(ativo); }, [ativo, carregarVeredito]);
 
-  // Logs: 2s durante a rodada, 10s fora dela. Estado de risco acompanha no mesmo ritmo lento.
+  // Logs: 5s durante a rodada, 30s fora dela. Estado de risco acompanha no mesmo ritmo lento.
   useEffect(() => {
     void carregarLogs();
     const id = window.setInterval(() => { if (!document.hidden) void carregarLogs(); }, analisando ? 5000 : 30000);
@@ -100,6 +126,20 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
     const id = window.setInterval(() => { if (!document.hidden) void carregarEstado(); }, 30000);
     return () => window.clearInterval(id);
   }, [carregarEstado]);
+
+  // Saúde da automação: leitura modesta a cada 45s (custo da Aura), erro visível
+  // no próprio card e última leitura boa preservada.
+  const carregarSaude = useCallback(async () => {
+    setCarregandoSaude(true);
+    try { setSaude(await buscarSaudeAutomacao()); setSaudeErro(null); }
+    catch (e) { setSaudeErro(rotuloErro(e)); }
+    finally { setCarregandoSaude(false); }
+  }, []);
+  useEffect(() => {
+    void carregarSaude();
+    const id = window.setInterval(() => { if (!document.hidden) void carregarSaude(); }, 45000);
+    return () => window.clearInterval(id);
+  }, [carregarSaude]);
 
   // "Seguir": rola o console para o fim quando chegam logs novos.
   useEffect(() => {
@@ -189,6 +229,140 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
             )}
           </>
         ) : <p className="text-xs text-zinc-500">Estado indisponível no momento — sem dado, sem chute.</p>}
+      </section>
+
+      {/* Saúde da automação (análise, monitor, canal, contas, risco) */}
+      <section aria-label="Saúde da automação" className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <h3 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-300">
+            <Activity className="h-4 w-4 text-cyan-300" /> Saúde da automação
+          </h3>
+          <span className="text-[11px] text-zinc-500">
+            {saude ? `atualizado em ${fmtHora(saude.generatedAt)} · relê a cada 45s` : "relê a cada 45s"}
+          </span>
+          <button type="button" disabled={carregandoSaude} onClick={() => void carregarSaude()}
+            className="ml-auto flex items-center gap-1 rounded-md bg-white/5 px-2 py-1 text-[11px] font-bold text-zinc-300 hover:text-white disabled:opacity-40">
+            {carregandoSaude ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Atualizar
+          </button>
+        </div>
+        {saudeErro && (
+          <p role="alert" className="mb-2 rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-200">
+            Falha ao ler a saúde da automação: {saudeErro}
+            {saude ? ` Mostrando a última leitura boa (${fmtHora(saude.generatedAt)}).` : ""}
+          </p>
+        )}
+        {saude ? (
+          <div className="space-y-3">
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs min-[420px]:grid-cols-4">
+              <div><dt className="text-zinc-500">Monitor</dt>
+                <dd className={saude.monitor.alive ? "font-bold text-emerald-300" : "font-bold text-red-300"}>
+                  {saude.monitor.alive ? "Vivo" : "MORTO"}{saude.monitor.running ? " · rodando" : ""}
+                </dd></div>
+              <div><dt className="text-zinc-500">Último ciclo</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.monitor.lastCycleAt)}</dd></div>
+              <div><dt className="text-zinc-500">Análise</dt>
+                <dd className={saude.analysis.stuck ? "font-bold text-red-300" : saude.analysis.running ? "font-bold text-cyan-200" : "font-bold text-zinc-300"}>
+                  {saude.analysis.stuck ? "TRAVADA" : saude.analysis.running ? "Rodando" : "Parada"}
+                </dd></div>
+              <div><dt className="text-zinc-500">Recuperações</dt><dd className="font-bold tabular-nums text-white">{saude.analysis.recoveries}</dd></div>
+              <div><dt className="text-zinc-500">Última rodada</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.analysis.lastRoundCompletedAt ?? saude.analysis.lastRoundStartedAt)}</dd></div>
+              <div><dt className="text-zinc-500">Próxima rodada</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.analysis.nextRoundAt)}</dd></div>
+              <div><dt className="text-zinc-500">Posições gerenciadas</dt><dd className="font-bold tabular-nums text-white">{saude.positions.openManaged} aberta(s)</dd></div>
+              <div><dt className="text-zinc-500">Conta selecionada</dt><dd className="truncate font-bold text-white">{saude.selectedAccountId || "—"}</dd></div>
+              <div><dt className="text-zinc-500">Canal de abertura</dt>
+                <dd className={saude.channel.ready ? "font-bold text-emerald-300" : saude.channel.preparing ? "font-bold text-cyan-200" : "font-bold text-red-300"}>
+                  {saude.channel.ready ? "Pronto" : saude.channel.preparing ? "Preparando…" : "Não pronto"}
+                </dd></div>
+              <div><dt className="text-zinc-500">Latência de abertura</dt><dd className="font-bold tabular-nums text-white">{fmtMs(saude.channel.lastOpeningLatencyMs)}</dd></div>
+              <div><dt className="text-zinc-500">Proposta / compra</dt>
+                <dd className="font-bold tabular-nums text-white">{fmtMs(saude.channel.lastProposalMs)} / {fmtMs(saude.channel.lastBuyMs)}</dd></div>
+              <div><dt className="text-zinc-500">Canal preparado em</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.channel.preparedAt)}</dd></div>
+            </dl>
+
+            {saude.analysis.lastRoundError && (
+              <p role="alert" className="rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-200">
+                <strong>Erro da última rodada:</strong> {saude.analysis.lastRoundError}
+              </p>
+            )}
+            {saude.channel.lastError && (
+              <p role="alert" className="rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-200">
+                <strong>Erro do canal:</strong> {saude.channel.lastError}
+              </p>
+            )}
+
+            <div>
+              <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Últimos vereditos</h4>
+              <ul className="space-y-1.5">
+                {["BTC", "ETH"].map((asset) => {
+                  const v = saude.analysis.lastVerdicts?.find((x) => x.asset?.toUpperCase() === asset);
+                  return (
+                    <li key={asset} className="rounded-md border border-white/10 bg-black/40 p-2 text-xs leading-relaxed">
+                      <span className="font-black text-white">{asset}</span>{" "}
+                      {v ? (
+                        <>
+                          <span className="font-bold text-cyan-200">{v.verdict || "—"}</span>
+                          <span className="text-zinc-500"> · {fmtHora(v.createdAt)} · sessão {v.sessionOpen ? "aberta" : "fechada"}</span>
+                          {v.summary && <span className="block text-zinc-300">{v.summary}</span>}
+                        </>
+                      ) : <span className="text-zinc-500">sem veredito registrado ainda.</span>}
+                    </li>
+                  );
+                })}
+                {(saude.analysis.lastVerdicts ?? [])
+                  .filter((v) => !["BTC", "ETH"].includes(v.asset?.toUpperCase()))
+                  .map((v, i) => (
+                    <li key={`${v.asset}-${i}`} className="rounded-md border border-white/10 bg-black/40 p-2 text-xs leading-relaxed">
+                      <span className="font-black text-white">{v.asset}</span>{" "}
+                      <span className="font-bold text-cyan-200">{v.verdict || "—"}</span>
+                      <span className="text-zinc-500"> · {fmtHora(v.createdAt)} · sessão {v.sessionOpen ? "aberta" : "fechada"}</span>
+                      {v.summary && <span className="block text-zinc-300">{v.summary}</span>}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+
+            <div className="grid gap-3 min-[420px]:grid-cols-2">
+              <div>
+                <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Saldos</h4>
+                {saude.accounts?.length ? (
+                  <ul className="space-y-1 text-xs">
+                    {saude.accounts.map((a, i) => {
+                      const id = a.id ?? a.accountId ?? `conta-${i + 1}`;
+                      const selecionada = a.selected === true || (saude.selectedAccountId != null && id === saude.selectedAccountId);
+                      return (
+                        <li key={String(id)} className="flex items-center gap-2 rounded-md border border-white/10 bg-black/40 px-2 py-1.5">
+                          {a.type && (
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${/demo|virtual/i.test(a.type) ? "bg-cyan-400/20 text-cyan-200" : "bg-red-500/20 text-red-200"}`}>
+                              {/demo|virtual/i.test(a.type) ? "Demo" : "Real"}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-zinc-300">{id}{selecionada ? " · selecionada" : ""}</span>
+                          <strong className="tabular-nums text-white">{fmtNumero(a.balance)}{a.currency ? ` ${a.currency}` : ""}</strong>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : <p className="text-xs text-zinc-500">Sem contas na leitura de saúde.</p>}
+              </div>
+              <div>
+                <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Risco</h4>
+                {linhasRisco(saude.risk).length ? (
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+                    {linhasRisco(saude.risk).map((l) => (
+                      <div key={l.rotulo}><dt className="text-zinc-500">{l.rotulo}</dt><dd className="font-bold tabular-nums text-white">{l.valor}</dd></div>
+                    ))}
+                  </dl>
+                ) : <p className="text-xs text-zinc-500">Sem estado de risco na leitura.</p>}
+                {Array.isArray(saude.risk?.reasons) && saude.risk.reasons.length > 0 && (
+                  <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-xs text-zinc-400">
+                    {saude.risk.reasons.map((r, i) => <li key={i}>{r}</li>)}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          !saudeErro && <p className="flex items-center gap-1.5 text-xs text-zinc-500"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Lendo a saúde da automação…</p>
+        )}
       </section>
 
       {/* Veredito */}
@@ -306,7 +480,7 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
       <section aria-label="Logs da análise" className="flex min-h-[180px] flex-1 flex-col rounded-lg border border-white/10 bg-black/60 p-3">
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Logs da análise</h3>
-          <span className="text-[11px] text-zinc-500">{analisando ? "atualizando a cada 2s…" : "atualiza a cada 10s"}</span>
+          <span className="text-[11px] text-zinc-500">{analisando ? "atualizando a cada 5s…" : "atualiza a cada 30s"}</span>
           <div className="ml-auto flex items-center gap-1.5">
             <select aria-label="Filtrar logs por ativo" value={filtroLog} onChange={(e) => { setFiltroLog(e.target.value); setOcultosAte(null); }}
               className="rounded-md border border-white/10 bg-zinc-900 px-2 py-1 text-xs text-white outline-none">

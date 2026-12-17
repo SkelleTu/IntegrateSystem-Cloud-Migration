@@ -22,7 +22,15 @@
  * Deriv rejeitar citando o campo, repetimos com o alternativo.
  *
  * Regra dura: PAT e OTP nunca são logados, nem incluídos em erro.
+ *
+ * Canal autenticado persistente (paridade 16/12/2026, estilo MT5): uma
+ * única sessão WS autenticada por accountId fica preparada e é reutilizada
+ * por proposal/buy/sell/balance/portfolio — abertura não paga OTP+handshake
+ * a cada clique. Preparação é medida separadamente (preparationMs) e falha
+ * de preparação é erro visível (DerivError + lastError no estado do canal),
+ * nunca fallback silencioso p/ OTP por chamada.
  */
+import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import type { Candle, DerivAccount, SymbolInfo } from "./types.js";
 import { retryTransientWs } from "./wsRetry.js";
@@ -38,6 +46,10 @@ const PING_MS = 25_000;
 export class DerivError extends Error {
   code: string;
   status?: number;
+  /** Contrato já aberto quando o erro aconteceu depois do buy (ex.: sell da prova demo falhou). */
+  contractId?: string;
+  /** Timings parciais até o erro, quando medidos (sem segredo). */
+  timings?: Record<string, unknown>;
   constructor(message: string, code = "DERIV_ERROR", status?: number) {
     super(message);
     this.name = "DerivError";
@@ -469,34 +481,8 @@ async function withPublicWs<T>(fn: (ws: DerivWs) => Promise<T>): Promise<T> {
   );
 }
 
-async function withAuthedWs<T>(
-  pat: string,
-  appId: string | null | undefined,
-  accountId: string,
-  fn: (ws: DerivWs) => Promise<T>,
-): Promise<T> {
-  const wsUrl = await derivGetOtp(pat, appId, accountId);
-  const ws = await DerivWs.connect(wsUrl);
-  try {
-    return await fn(ws);
-  } finally {
-    ws.close();
-  }
-}
-
-/**
- * Leitura autenticada (proposal/saldo/portfolio) com retry silencioso:
- * cada tentativa pede um OTP NOVO (uso único, nunca reutilizado), então
- * handshake transitório não vira erro na tela. Buy/sell NÃO passam aqui.
- */
-async function withAuthedWsReadonly<T>(
-  pat: string,
-  appId: string | null | undefined,
-  accountId: string,
-  fn: (ws: DerivWs) => Promise<T>,
-): Promise<T> {
-  return retryTransientWs(() => withAuthedWs(pat, appId, accountId, fn));
-}
+// O WS autenticado NÃO é mais aberto por chamada: ver canal persistente
+// por conta na seção "Canal autenticado persistente" abaixo.
 
 // ---------------------------------------------------------------------------
 // Dados públicos: candles e símbolos
@@ -739,18 +725,311 @@ function proposalPayload(
   return payload;
 }
 
-async function proposalOn(
+// ---------------------------------------------------------------------------
+// Canal autenticado persistente por conta (estilo MT5)
+// ---------------------------------------------------------------------------
+//
+// Uma sessão WS autenticada por accountId, preparada uma vez (OTP -> URL
+// pronta da Deriv -> handshake) e reutilizada. Keepalive já existe no
+// DerivWs (ping de protocolo a cada 25s). Se o socket cair (onGone), o
+// canal é invalidado e a próxima operação reprepara — com preparationMs
+// medido e visível, nunca com fallback silencioso p/ OTP por chamada:
+// se a preparação falhar, a operação lança DerivError visível e o estado
+// do canal guarda lastError.
+//
+// Operações de trade (proposal avulsa, proposal+buy como unidade, buy,
+// sell, prova demo) são serializadas por conta: respostas sem req_id
+// casam por chaves e duas proposals simultâneas na mesma sessão poderiam
+// se confundir. Balance/portfolio (chaves distintas) não entram na fila.
+
+export interface DerivChannelState {
+  accountId: string;
+  /** Socket autenticado aberto e reutilizável agora. */
+  ready: boolean;
+  /** Preparação (OTP+handshake) em andamento. */
+  preparing: boolean;
+  /** ISO da última preparação concluída com sucesso; null se nunca. */
+  preparedAt: string | null;
+  /** Último erro do canal (preparação ou operação); null se o último ciclo foi limpo. */
+  lastError: string | null;
+  /** proposalMs+buyMs da última abertura (sem preparação). */
+  lastOpeningLatencyMs: number | null;
+  lastProposalMs: number | null;
+  lastBuyMs: number | null;
+  lastSellMs: number | null;
+}
+
+export interface DerivTradeTimings {
+  /** Tempo p/ deixar o canal pronto (0 quando já estava pronto). */
+  preparationMs: number;
+  proposalMs: number;
+  buyMs: number;
+  /** Parede total da chamada, incluindo a preparação. */
+  totalMs: number;
+  /** true se o canal já estava pronto antes desta chamada. */
+  channelReadyBefore: boolean;
+}
+
+interface ChannelEntry {
+  accountId: string;
+  ws: DerivWs | null;
+  preparing: Promise<DerivWs> | null;
+  /** Hash de pat+appId da sessão atual (detecta troca de credencial sem guardar o PAT). */
+  fingerprint: string | null;
+  preparedAt: string | null;
+  lastError: string | null;
+  lastOpeningLatencyMs: number | null;
+  lastProposalMs: number | null;
+  lastBuyMs: number | null;
+  lastSellMs: number | null;
+  /** Fila de serialização das operações de trade desta conta. */
+  tradeQueue: Promise<unknown>;
+}
+
+const channels = new Map<string, ChannelEntry>();
+
+function channelEntry(accountId: string): ChannelEntry {
+  let entry = channels.get(accountId);
+  if (!entry) {
+    entry = {
+      accountId,
+      ws: null,
+      preparing: null,
+      fingerprint: null,
+      preparedAt: null,
+      lastError: null,
+      lastOpeningLatencyMs: null,
+      lastProposalMs: null,
+      lastBuyMs: null,
+      lastSellMs: null,
+      tradeQueue: Promise.resolve(),
+    };
+    channels.set(accountId, entry);
+  }
+  return entry;
+}
+
+function channelState(entry: ChannelEntry): DerivChannelState {
+  return {
+    accountId: entry.accountId,
+    ready: entry.ws?.isOpen === true,
+    preparing: entry.preparing !== null,
+    preparedAt: entry.preparedAt,
+    lastError: entry.lastError,
+    lastOpeningLatencyMs: entry.lastOpeningLatencyMs,
+    lastProposalMs: entry.lastProposalMs,
+    lastBuyMs: entry.lastBuyMs,
+    lastSellMs: entry.lastSellMs,
+  };
+}
+
+/** Estado do canal da conta (sem preparar nada). Conta desconhecida = estado vazio. */
+export function getDerivChannelState(accountId: string): DerivChannelState {
+  const id = String(accountId ?? "").trim();
+  const entry = id ? channels.get(id) : undefined;
+  if (!entry) {
+    return {
+      accountId: id,
+      ready: false,
+      preparing: false,
+      preparedAt: null,
+      lastError: null,
+      lastOpeningLatencyMs: null,
+      lastProposalMs: null,
+      lastBuyMs: null,
+      lastSellMs: null,
+    };
+  }
+  return channelState(entry);
+}
+
+function credentialFingerprint(pat: string, appId: string | null | undefined): string {
+  // Só o hash fica no canal: PAT nunca é guardado nem logado aqui.
+  return createHash("sha256")
+    .update(`${pat}\0${(appId ?? "").trim()}`)
+    .digest("hex");
+}
+
+function dropChannelSocket(entry: ChannelEntry, ws?: DerivWs): void {
+  if (ws && entry.ws !== ws) return;
+  const current = entry.ws;
+  entry.ws = null;
+  entry.fingerprint = null;
+  current?.close();
+}
+
+/**
+ * Garante o canal pronto e devolve o socket. Chamadas concorrentes
+ * compartilham a MESMA preparação. Falha lança DerivError visível
+ * (código original preservado) e fica registrada em lastError.
+ */
+async function ensureDerivChannel(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+): Promise<{ entry: ChannelEntry; ws: DerivWs; preparationMs: number; channelReadyBefore: boolean }> {
+  const id = String(accountId ?? "").trim();
+  if (!id) {
+    throw new DerivError("Conta Deriv não informada para o canal.", "DERIV_ACCOUNT_MISSING");
+  }
+  const entry = channelEntry(id);
+  const fingerprint = credentialFingerprint(pat, appId);
+  const channelReadyBefore =
+    entry.ws?.isOpen === true && entry.fingerprint === fingerprint;
+  if (channelReadyBefore) {
+    return { entry, ws: entry.ws!, preparationMs: 0, channelReadyBefore: true };
+  }
+
+  const startedAt = performance.now();
+  // Loop curto: se uma preparação com outra credencial estiver em voo,
+  // espera ela assentar e reprepara com a credencial atual.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (entry.ws?.isOpen && entry.fingerprint === fingerprint) {
+      return {
+        entry,
+        ws: entry.ws,
+        preparationMs: Math.round(performance.now() - startedAt),
+        channelReadyBefore,
+      };
+    }
+    if (!entry.preparing) {
+      // Sessão de outra credencial (PAT trocado) não é reutilizada.
+      if (entry.ws && entry.fingerprint !== fingerprint) dropChannelSocket(entry);
+      entry.preparing = (async () => {
+        // URL pronta do OTP (PR #60): nunca montar wss na mão.
+        const wsUrl = await derivGetOtp(pat, appId, id);
+        const ws = await DerivWs.connect(wsUrl);
+        ws.onGone = () => {
+          if (entry.ws === ws) {
+            entry.ws = null;
+            entry.fingerprint = null;
+            entry.lastError =
+              entry.lastError ?? "Conexão autenticada com a Deriv foi encerrada; canal será repreparado.";
+          }
+        };
+        entry.ws = ws;
+        entry.fingerprint = fingerprint;
+        entry.preparedAt = new Date().toISOString();
+        entry.lastError = null;
+        return ws;
+      })();
+      // A promessa compartilhada é limpa ao assentar; quem espera recebe
+      // o mesmo resultado/erro (dedupe de preparação concorrente).
+      const preparing = entry.preparing;
+      preparing.then(
+        () => {
+          if (entry.preparing === preparing) entry.preparing = null;
+        },
+        () => {
+          if (entry.preparing === preparing) entry.preparing = null;
+        },
+      );
+    }
+    try {
+      const ws = await entry.preparing;
+      if (entry.fingerprint !== fingerprint) continue; // credencial trocou no meio
+      if (!ws.isOpen) {
+        dropChannelSocket(entry, ws);
+        continue;
+      }
+      return {
+        entry,
+        ws,
+        preparationMs: Math.round(performance.now() - startedAt),
+        channelReadyBefore,
+      };
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Falha ao preparar o canal da Deriv.";
+      entry.lastError = message;
+      if (err instanceof DerivError) {
+        throw new DerivError(
+          `Canal Deriv da conta ${id} não ficou pronto: ${err.message}`,
+          err.code,
+          err.status,
+        );
+      }
+      throw new DerivError(
+        `Canal Deriv da conta ${id} não ficou pronto: ${message}`,
+        "DERIV_CHANNEL_PREPARE_FAILED",
+      );
+    }
+  }
+  const message = "Canal Deriv não estabilizou após trocas de credencial; tente de novo.";
+  entry.lastError = message;
+  throw new DerivError(message, "DERIV_CHANNEL_PREPARE_FAILED");
+}
+
+/**
+ * Prepara (ou reutiliza) o canal da conta e devolve o estado. Falha de
+ * preparação NÃO lança: volta no estado (ready=false, lastError) p/ a UI
+ * mostrar. Quem opera (buy/sell/...) usa ensureDerivChannel e recebe o
+ * DerivError visível — sem fallback silencioso.
+ */
+export async function prepareDerivChannel(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+): Promise<DerivChannelState> {
+  const id = String(accountId ?? "").trim();
+  if (!id) {
+    throw new DerivError("Conta Deriv não informada para o canal.", "DERIV_ACCOUNT_MISSING");
+  }
+  try {
+    const { entry } = await ensureDerivChannel(pat, appId, id);
+    return channelState(entry);
+  } catch {
+    return getDerivChannelState(id);
+  }
+}
+
+/** Fecha e esquece o canal da conta (desconexão da corretora). */
+export function closeDerivChannel(accountId: string): void {
+  const id = String(accountId ?? "").trim();
+  const entry = channels.get(id);
+  if (!entry) return;
+  dropChannelSocket(entry);
+  channels.delete(id);
+}
+
+/**
+ * Request no canal com invalidação em falha de transporte: socket morto
+ * ou timeout derruba o canal p/ a próxima operação repreparar (erro desta
+ * chamada continua visível; buy/sell nunca são repetidos automaticamente).
+ */
+async function channelRequest(
+  entry: ChannelEntry,
+  ws: DerivWs,
+  payload: Record<string, unknown>,
+  expectKeys: string[] = [],
+): Promise<Record<string, unknown>> {
+  try {
+    return await ws.request(payload, expectKeys);
+  } catch (err) {
+    if (
+      err instanceof DerivError &&
+      ["DERIV_WS_CLOSED", "DERIV_WS_TIMEOUT", "DERIV_WS_SEND", "DERIV_WS_CONNECT"].includes(err.code)
+    ) {
+      dropChannelSocket(entry, ws);
+    }
+    entry.lastError = err instanceof Error ? err.message : "Erro no canal da Deriv.";
+    throw err;
+  }
+}
+
+async function proposalOnChannel(
+  entry: ChannelEntry,
   ws: DerivWs,
   params: DerivProposalParams,
 ): Promise<Record<string, unknown>> {
   try {
-    return await ws.request(proposalPayload(params, "symbol"), ["proposal"]);
+    return await channelRequest(entry, ws, proposalPayload(params, "symbol"), ["proposal"]);
   } catch (err) {
     // Nova API pode exigir `underlying_symbol`; só repetimos se a Deriv
     // apontou o campo — erro de negócio (stake mínimo etc.) não repete.
     const message = err instanceof Error ? err.message : "";
     if (/underlying|symbol/i.test(message) && !/invalid.*symbol|not.*found/i.test(message)) {
-      return ws.request(proposalPayload(params, "underlying_symbol"), [
+      return channelRequest(entry, ws, proposalPayload(params, "underlying_symbol"), [
         "proposal",
       ]);
     }
@@ -758,7 +1037,30 @@ async function proposalOn(
   }
 }
 
-/** Cotação (proposal) de um contrato. Não executa nada. */
+/** Entry da conta p/ entrar na fila de trade (ensure roda dentro da fila). */
+function tradeEntry(accountId: string): ChannelEntry {
+  const id = String(accountId ?? "").trim();
+  if (!id) {
+    throw new DerivError("Conta Deriv não informada para o canal.", "DERIV_ACCOUNT_MISSING");
+  }
+  return channelEntry(id);
+}
+
+/** Serializa operações de trade da conta sem travar as leituras. */
+function withTradeLock<T>(entry: ChannelEntry, fn: () => Promise<T>): Promise<T> {
+  const run = entry.tradeQueue.then(fn, fn);
+  entry.tradeQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function elapsedMs(startedAt: number): number {
+  return Math.round(performance.now() - startedAt);
+}
+
+/** Cotação (proposal) de um contrato pelo canal. Não executa nada. */
 export async function derivProposal(
   pat: string,
   appId: string | null | undefined,
@@ -766,13 +1068,19 @@ export async function derivProposal(
   params: DerivProposalParams,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
-    proposalOn(ws, params),
-  );
-  return res.proposal ?? res;
+  const entry = tradeEntry(accountId);
+  return withTradeLock(entry, async () => {
+    const { ws } = await ensureDerivChannel(pat, appId, accountId);
+    const res = await proposalOnChannel(entry, ws, params);
+    return res.proposal ?? res;
+  });
 }
 
-/** Compra um contrato a partir de um proposal_id, com preço máximo. */
+/**
+ * Compra um contrato a partir de um proposal_id, com preço máximo.
+ * Mesmo canal da proposal (engine chama proposal e buy separados):
+ * o proposal_id não atravessa sessões.
+ */
 export async function derivBuy(
   pat: string,
   appId: string | null | undefined,
@@ -780,16 +1088,26 @@ export async function derivBuy(
   params: { proposalId: string; price: number },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWs(pat, appId, accountId, (ws) =>
-    ws.request({ buy: params.proposalId, price: params.price }, ["buy"]),
-  );
-  return res.buy ?? res;
+  const entry = tradeEntry(accountId);
+  return withTradeLock(entry, async () => {
+    const { ws } = await ensureDerivChannel(pat, appId, accountId);
+    const startedAt = performance.now();
+    const res = await channelRequest(
+      entry,
+      ws,
+      { buy: params.proposalId, price: params.price },
+      ["buy"],
+    );
+    entry.lastBuyMs = elapsedMs(startedAt);
+    entry.lastError = null;
+    return res.buy ?? res;
+  });
 }
 
 /**
- * Proposal + buy na MESMA sessão WS. Preferido p/ execução: o proposal_id
- * pode ser vinculado à sessão/conta, então não arriscamos reusá-lo em outra
- * conexão. Devolve { proposal, buy }.
+ * Proposal + buy no canal persistente, como unidade serializada.
+ * Devolve { proposal, buy, timings, channel }: preparação medida à
+ * parte p/ a latência de abertura (proposal+buy) ficar limpa.
  */
 export async function derivProposalAndBuy(
   pat: string,
@@ -798,30 +1116,53 @@ export async function derivProposalAndBuy(
   params: DerivProposalParams & { maxPrice?: number },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  return withAuthedWs(pat, appId, accountId, async (ws) => {
-    const proposalRes = await proposalOn(ws, params);
+  const totalStartedAt = performance.now();
+  const entry = tradeEntry(accountId);
+  return withTradeLock(entry, async () => {
+    const { ws, preparationMs, channelReadyBefore } =
+      await ensureDerivChannel(pat, appId, accountId);
+    const proposalStartedAt = performance.now();
+    const proposalRes = await proposalOnChannel(entry, ws, params);
+    const proposalMs = elapsedMs(proposalStartedAt);
     const proposal = (proposalRes.proposal ?? proposalRes) as Record<
       string,
       unknown
     >;
     const proposalId = String(proposal.id ?? proposal.proposal_id ?? "");
     if (!proposalId) {
-      throw new DerivError(
+      const err = new DerivError(
         "A Deriv retornou uma cotação sem identificador; compra não executada.",
         "DERIV_NO_PROPOSAL_ID",
       );
+      entry.lastError = err.message;
+      throw err;
     }
     const askPrice = num(proposal.ask_price ?? proposal.price ?? params.amount);
     const maxPrice = params.maxPrice ?? askPrice;
-    const buyRes = await ws.request(
+    const buyStartedAt = performance.now();
+    const buyRes = await channelRequest(
+      entry,
+      ws,
       { buy: proposalId, price: maxPrice },
       ["buy"],
     );
-    return { proposal, buy: buyRes.buy ?? buyRes };
+    const buyMs = elapsedMs(buyStartedAt);
+    entry.lastProposalMs = proposalMs;
+    entry.lastBuyMs = buyMs;
+    entry.lastOpeningLatencyMs = proposalMs + buyMs;
+    entry.lastError = null;
+    const timings: DerivTradeTimings = {
+      preparationMs,
+      proposalMs,
+      buyMs,
+      totalMs: elapsedMs(totalStartedAt),
+      channelReadyBefore,
+    };
+    return { proposal, buy: buyRes.buy ?? buyRes, timings, channel: channelState(entry) };
   });
 }
 
-/** Vende/fecha um contrato aberto. price 0 = preço de mercado. */
+/** Vende/fecha um contrato aberto pelo canal. price 0 = preço de mercado. */
 export async function derivSell(
   pat: string,
   appId: string | null | undefined,
@@ -829,16 +1170,23 @@ export async function derivSell(
   params: { contractId: string | number; price?: number },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWs(pat, appId, accountId, (ws) =>
-    ws.request(
+  const entry = tradeEntry(accountId);
+  return withTradeLock(entry, async () => {
+    const { ws } = await ensureDerivChannel(pat, appId, accountId);
+    const startedAt = performance.now();
+    const res = await channelRequest(
+      entry,
+      ws,
       { sell: params.contractId, price: params.price ?? 0 },
       ["sell"],
-    ),
-  );
-  return res.sell ?? res;
+    );
+    entry.lastSellMs = elapsedMs(startedAt);
+    entry.lastError = null;
+    return res.sell ?? res;
+  });
 }
 
-/** Saldo da conta autenticada. */
+/** Saldo da conta autenticada, pelo canal. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function derivBalance(
   pat: string,
@@ -846,13 +1194,12 @@ export async function derivBalance(
   accountId: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
-    ws.request({ balance: 1 }, ["balance"]),
-  );
+  const { entry, ws } = await ensureDerivChannel(pat, appId, accountId);
+  const res = await channelRequest(entry, ws, { balance: 1 }, ["balance"]);
   return res.balance ?? res;
 }
 
-/** Contratos abertos da conta autenticada (portfolio). */
+/** Contratos abertos da conta autenticada (portfolio), pelo canal. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function derivPortfolio(
   pat: string,
@@ -860,8 +1207,150 @@ export async function derivPortfolio(
   accountId: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
-  const res = await withAuthedWsReadonly(pat, appId, accountId, (ws) =>
-    ws.request({ portfolio: 1 }, ["portfolio"]),
-  );
+  const { entry, ws } = await ensureDerivChannel(pat, appId, accountId);
+  const res = await channelRequest(entry, ws, { portfolio: 1 }, ["portfolio"]);
   return res.portfolio ?? res;
+}
+
+/** Prefixos de conta demo/virtual da Deriv (DOT=demo options, VRTC/VR=virtual). */
+const DEMO_ACCOUNT_PREFIX = /^(DOT|VRTC|VR)/i;
+
+export interface DerivDemoProofResult {
+  ok: true;
+  contractId: string;
+  timings: DerivTradeTimings & { sellMs: number };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  buy: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sell: any;
+  channel: DerivChannelState;
+}
+
+/**
+ * Prova de abertura na DEMO (paridade 16/12/2026): abre BOOM300N
+ * MULTDOWN, stake USD 1, multiplier 100 (multiplicador não leva duration)
+ * pelo canal e fecha imediatamente. Recusa conta que não pareça demo.
+ * Se o fechamento falhar, o erro carrega contractId + timings p/ o
+ * contrato aberto nunca ficar invisível.
+ */
+export async function derivDemoProof(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+): Promise<DerivDemoProofResult> {
+  const id = String(accountId ?? "").trim();
+  if (!DEMO_ACCOUNT_PREFIX.test(id)) {
+    throw new DerivError(
+      "Prova demo recusada: a conta selecionada não parece demo (prefixo DOT/VRTC/VR). Selecione a conta demo.",
+      "DERIV_DEMO_ONLY",
+    );
+  }
+  const totalStartedAt = performance.now();
+  const entry = tradeEntry(id);
+  return withTradeLock(entry, async () => {
+    const { ws, preparationMs, channelReadyBefore } =
+      await ensureDerivChannel(pat, appId, id);
+    const proposalStartedAt = performance.now();
+    const proposalRes = await proposalOnChannel(entry, ws, {
+      symbol: "BOOM300N",
+      amount: 1,
+      basis: "stake",
+      contractType: "MULTDOWN",
+      currency: "USD",
+      multiplier: 100,
+      // Sem duration: contrato multiplicador não expira por tempo.
+    });
+    const proposalMs = elapsedMs(proposalStartedAt);
+    const proposal = (proposalRes.proposal ?? proposalRes) as Record<
+      string,
+      unknown
+    >;
+    const proposalId = String(proposal.id ?? proposal.proposal_id ?? "");
+    if (!proposalId) {
+      const err = new DerivError(
+        "A Deriv retornou uma cotação sem identificador; prova demo não executada.",
+        "DERIV_NO_PROPOSAL_ID",
+      );
+      entry.lastError = err.message;
+      throw err;
+    }
+    const askPrice = num(proposal.ask_price ?? proposal.price ?? 1);
+    const buyStartedAt = performance.now();
+    const buyRes = await channelRequest(
+      entry,
+      ws,
+      { buy: proposalId, price: askPrice },
+      ["buy"],
+    );
+    const buyMs = elapsedMs(buyStartedAt);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const buy: any = buyRes.buy ?? buyRes;
+    const contractId = String(buy?.contract_id ?? buy?.contractId ?? buy?.id ?? "");
+    entry.lastProposalMs = proposalMs;
+    entry.lastBuyMs = buyMs;
+    entry.lastOpeningLatencyMs = proposalMs + buyMs;
+    if (!contractId) {
+      const err = new DerivError(
+        "Compra da prova demo executou sem contract_id na resposta; confira o portfolio da conta demo.",
+        "DERIV_NO_CONTRACT_ID",
+      );
+      err.timings = {
+        preparationMs,
+        proposalMs,
+        buyMs,
+        totalMs: elapsedMs(totalStartedAt),
+        channelReadyBefore,
+      };
+      entry.lastError = err.message;
+      throw err;
+    }
+    const sellStartedAt = performance.now();
+    let sellRes: Record<string, unknown>;
+    try {
+      sellRes = await channelRequest(
+        entry,
+        ws,
+        { sell: contractId, price: 0 },
+        ["sell"],
+      );
+    } catch (err) {
+      const sellMs = elapsedMs(sellStartedAt);
+      const message = err instanceof Error ? err.message : "Falha ao fechar a prova demo.";
+      const wrapped = new DerivError(
+        `Prova demo abriu o contrato ${contractId} mas o fechamento falhou: ${message} Feche manualmente na conta demo.`,
+        err instanceof DerivError ? err.code : "DERIV_DEMO_PROOF_SELL_FAILED",
+        err instanceof DerivError ? err.status : undefined,
+      );
+      wrapped.contractId = contractId;
+      wrapped.timings = {
+        preparationMs,
+        proposalMs,
+        buyMs,
+        sellMs,
+        totalMs: elapsedMs(totalStartedAt),
+        channelReadyBefore,
+      };
+      entry.lastSellMs = sellMs;
+      entry.lastError = wrapped.message;
+      throw wrapped;
+    }
+    const sellMs = elapsedMs(sellStartedAt);
+    entry.lastSellMs = sellMs;
+    entry.lastError = null;
+    return {
+      ok: true as const,
+      contractId,
+      timings: {
+        preparationMs,
+        proposalMs,
+        buyMs,
+        sellMs,
+        totalMs: elapsedMs(totalStartedAt),
+        channelReadyBefore,
+      },
+      buy,
+      sell: sellRes.sell ?? sellRes,
+      channel: channelState(entry),
+    };
+  });
 }
