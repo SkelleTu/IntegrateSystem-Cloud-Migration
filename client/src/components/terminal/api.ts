@@ -156,12 +156,102 @@ export const buscarCandles = (broker: Broker, symbol: string, timeframe: Timefra
 export const buscarTicker = (broker: Broker, symbol: string) =>
   get<Ticker>(`/api/terminal/ticker${qs({ broker, symbol })}`);
 
+// --- Canal de abertura Deriv (preparado antes do clique) ---
+export interface ChannelState {
+  accountId: string | null;
+  ready: boolean;
+  preparing: boolean;
+  preparedAt: string | null;
+  lastError: string | null;
+  lastOpeningLatencyMs: number | null;
+  lastProposalMs: number | null;
+  lastBuyMs: number | null;
+}
+export interface TradeTimings {
+  preparationMs?: number | null;
+  proposalMs?: number | null;
+  buyMs?: number | null;
+  sellMs?: number | null;
+  totalMs?: number | null;
+  channelReadyBefore?: boolean | null;
+}
+export interface ManualTradeResponse {
+  ok: boolean;
+  id?: string;
+  contractId?: string | number;
+  balance?: number | null;
+  balanceAfter?: number | null;
+  accountBalance?: number | null;
+  currency?: string;
+  timings?: TradeTimings;
+  channel?: ChannelState;
+}
+export interface DemoProofResponse {
+  ok: boolean;
+  contractId: string | number;
+  timings: {
+    preparationMs: number;
+    proposalMs: number;
+    buyMs: number;
+    sellMs: number;
+    totalMs: number;
+    channelReadyBefore: boolean;
+  };
+}
+// GET sem parâmetro prepara o canal; ?prepare=0 é só leitura do estado.
+export const buscarCanal = (preparar = true) =>
+  get<ChannelState>(preparar ? "/api/terminal/channel" : "/api/terminal/channel?prepare=0");
+export const provarDemo = (signal?: AbortSignal) =>
+  requisitar<DemoProofResponse>("/api/terminal/trade/demo-proof", { method: "POST", signal });
+
+// --- Saúde da automação (análise, monitor, risco, canal, contas) ---
+export interface AutomationHealthVerdict {
+  asset: string; verdict: string; summary: string; sessionOpen: boolean; createdAt: string;
+}
+export interface AutomationHealthRisk {
+  canTrade?: boolean; sessionOpen?: boolean; pausedUntil?: string | null;
+  opsToday?: number; lossesToday?: number; pnlToday?: number;
+  dailyLossLimit?: number | null; bankroll?: number | null; reasons?: string[];
+  [key: string]: unknown;
+}
+export interface AutomationHealthAccount extends Partial<DerivAccount> {
+  accountId?: string; selected?: boolean;
+  [key: string]: unknown;
+}
+export interface AutomationHealth {
+  generatedAt: string;
+  analysis: {
+    running: boolean;
+    lastRoundStartedAt: string | null;
+    lastRoundCompletedAt: string | null;
+    lastRoundError: string | null;
+    nextRoundAt: string | null;
+    stuck: boolean;
+    recoveries: number;
+    lastVerdicts: AutomationHealthVerdict[];
+  };
+  monitor: { alive: boolean; lastCycleAt: string | null; running: boolean };
+  risk: AutomationHealthRisk;
+  positions: { openManaged: number };
+  channel: ChannelState;
+  accounts: AutomationHealthAccount[];
+  selectedAccountId: string | null;
+}
+export const buscarSaudeAutomacao = () =>
+  get<AutomationHealth>("/api/terminal/automation/health");
+
 // --- Boleta e posições ---
 export const cotar = (broker: Broker, symbol: string, direction: Direction, stake: number) =>
   post<Quote>("/api/terminal/quote", { broker, symbol, direction, stake });
-export const executarManual = (broker: Broker, symbol: string, direction: Direction, stake: number, quoteId?: string) =>
-  post<{ ok: boolean; id?: string }>("/api/terminal/trade/manual",
-    quoteId ? { broker, symbol, direction, stake, quoteId } : { broker, symbol, direction, stake });
+export const executarManual = (
+  broker: Broker, symbol: string, direction: Direction, stake: number,
+  quoteId?: string, signal?: AbortSignal,
+) =>
+  requisitar<ManualTradeResponse>("/api/terminal/trade/manual", {
+    method: "POST",
+    signal,
+    body: JSON.stringify(quoteId ? { broker, symbol, direction, stake, quoteId } : { broker, symbol, direction, stake }),
+  });
 export const buscarPosicoes = (broker: Broker) =>
   get<{ positions: Position[] }>(`/api/terminal/positions${qs({ broker })}`);
 export const fecharPosicao = (broker: Broker, id: string) =>
@@ -209,6 +299,9 @@ export const fmtHora = (iso: string | number | null | undefined): string => {
   const d = typeof iso === "number" ? new Date(iso < 1e12 ? iso * 1000 : iso) : new Date(iso);
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 };
+
+export const fmtMs = (v: number | null | undefined): string =>
+  v === null || v === undefined || !Number.isFinite(v) ? "—" : `${Math.round(v).toLocaleString("pt-BR")} ms`;
 
 export const rotuloErro = (e: unknown): string =>
   e instanceof Error ? e.message : "Erro inesperado. Tente novamente.";

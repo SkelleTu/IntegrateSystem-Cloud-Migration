@@ -3,19 +3,19 @@
 // Tablet 768–1439px: grade de tiles. Mobile: coluna única empilhada. Sem dado = "—", nunca preço inventado.
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  BarChart3, Briefcase, ChevronDown, Eye, LayoutGrid, LineChart, Link2, Link2Off, Loader2,
-  Maximize2, Minimize2, PiggyBank, Search, Star, TrendingDown, TrendingUp, Wallet, X, Bot, Copy, RefreshCw,
+  AlertTriangle, BarChart3, Briefcase, CheckCircle2, ChevronDown, Eye, LayoutGrid, LineChart, Link2, Link2Off, Loader2,
+  Maximize2, Minimize2, PiggyBank, Search, Star, Timer, TrendingDown, TrendingUp, Wallet, X, Bot, Copy, RefreshCw,
 } from "lucide-react";
 import Chart from "@/components/terminal/Chart";
 import ProfitPanel from "@/components/terminal/ProfitPanel";
 import StrategyPanel from "@/components/terminal/StrategyPanel";
 import {
-  buscarCandles, buscarPosicoes, buscarSimbolos, buscarStatus, buscarTicker, conectarBinance,
-  conectarDeriv, cotar, desconectarBinance, desconectarDeriv, executarManual, fecharPosicao,
+  buscarCandles, buscarCanal, buscarPosicoes, buscarSimbolos, buscarStatus, buscarTicker, conectarBinance,
+  conectarDeriv, cotar, desconectarBinance, desconectarDeriv, executarManual, fecharPosicao, provarDemo,
   aprovarPareamento, buscarEspelho, criarTokenSync, definirModoEspelho, listarTokensSync, revogarTokenSync,
-  fmtNumero, fmtPct, fmtPreco, rotuloErro, selecionarContaDeriv,
-  type Broker, type Candle, type Direction, type Position, type Quote, type SymbolGroup,
-  type SyncTokenMeta, type TerminalStatus, type Ticker, type Timeframe,
+  fmtHora, fmtMs, fmtNumero, fmtPct, fmtPreco, rotuloErro, selecionarContaDeriv,
+  type Broker, type Candle, type ChannelState, type DemoProofResponse, type Direction, type Position, type Quote,
+  type SymbolGroup, type SyncTokenMeta, type TerminalStatus, type Ticker, type Timeframe, type TradeTimings,
 } from "@/components/terminal/api";
 
 type WindowId = "market" | "chart" | "boleta" | "positions" | "strategy" | "profit";
@@ -39,6 +39,62 @@ const layoutPadrao = (): Layout => ({
 
 const CHAVE_LAYOUT = "aura-terminal-layout-v1";
 const CHAVE_FAVORITOS = "aura-terminal-favoritos-v1";
+const CHAVE_OPERACAO = "aura-terminal-operacao-manual-v1";
+const TIMEOUT_OPERACAO_MS = 4 * 60 * 1000; // 4 min sem resposta = erro visível, nunca silêncio
+const ERRO_TIMEOUT_OPERACAO =
+  "Sem resposta em 4 minutos. A ordem pode ter sido enviada mesmo assim — confira as Posições antes de tentar de novo, para não duplicar.";
+
+// Última operação manual (1 clique): o estado sobrevive ao refresh da página.
+interface OperacaoManual {
+  status: "abrindo" | "aberta" | "erro";
+  broker: Broker; symbol: string; direction: Direction; stake: number;
+  accountId: string | null; demo: boolean | null;
+  startedAt: number; finishedAt?: number;
+  contractId?: string; balance?: number | null; currency?: string | null;
+  error?: string; timings?: TradeTimings | null;
+  // Restaurada de um refresh: não há requisição viva nesta aba; ao bater
+  // 4 min do clique vira o erro de timeout acima.
+  semRequisicao?: boolean;
+}
+
+function lerOperacaoSalva(): OperacaoManual | null {
+  try {
+    const bruto = JSON.parse(localStorage.getItem(CHAVE_OPERACAO) ?? "null") as Partial<OperacaoManual> | null;
+    if (!bruto || typeof bruto !== "object") return null;
+    if (bruto.status !== "abrindo" && bruto.status !== "aberta" && bruto.status !== "erro") return null;
+    if (bruto.broker !== "deriv" && bruto.broker !== "binance") return null;
+    if (bruto.direction !== "buy" && bruto.direction !== "sell") return null;
+    if (typeof bruto.symbol !== "string" || !bruto.symbol) return null;
+    if (typeof bruto.stake !== "number" || !Number.isFinite(bruto.stake) || bruto.stake <= 0) return null;
+    if (typeof bruto.startedAt !== "number" || !Number.isFinite(bruto.startedAt)) return null;
+    const op = bruto as OperacaoManual;
+    if (op.status === "abrindo") {
+      if (Date.now() - op.startedAt >= TIMEOUT_OPERACAO_MS) {
+        return { ...op, status: "erro", error: ERRO_TIMEOUT_OPERACAO, finishedAt: op.startedAt + TIMEOUT_OPERACAO_MS, semRequisicao: undefined };
+      }
+      return { ...op, semRequisicao: true };
+    }
+    return { ...op, semRequisicao: undefined };
+  } catch { return null; }
+}
+
+const relogio = (ms: number): string => {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+};
+
+// Tempos reais da abertura, sem esconder preparação de canal atrás de "fallback".
+function textoTimings(t: TradeTimings | null | undefined): string | null {
+  if (!t) return null;
+  const partes: string[] = [];
+  if (t.channelReadyBefore === true) partes.push("canal já estava pronto");
+  else if (t.channelReadyBefore === false) partes.push(`canal foi preparado nesta abertura (${fmtMs(t.preparationMs)})`);
+  if (t.proposalMs != null) partes.push(`proposta ${fmtMs(t.proposalMs)}`);
+  if (t.buyMs != null) partes.push(`compra ${fmtMs(t.buyMs)}`);
+  if (t.sellMs != null) partes.push(`fecho ${fmtMs(t.sellMs)}`);
+  if (t.totalMs != null) partes.push(`total ${fmtMs(t.totalMs)}`);
+  return partes.length ? partes.join(" · ") : null;
+}
 
 // Descarta layout salvo se estiver bagunçado/fora da tela; senão, limita cada janela à área útil.
 function sanearLayout(bruto: unknown, largura: number, altura: number): Layout | null {
@@ -174,8 +230,17 @@ export default function TerminalDeriv() {
   const [ticker, setTicker] = useState<Ticker | null>(null);
   const [direcao, setDirecao] = useState<Direction>("buy");
   const [stakeTexto, setStakeTexto] = useState("10");
-  const [cotacao, setCotacao] = useState<Quote | null>(null);
-  const [confirmando, setConfirmando] = useState(false);
+  const [cotacoes, setCotacoes] = useState<{ buy: Quote | null; sell: Quote | null } | null>(null);
+  // Boleta de 1 clique: operação em andamento/última, restaurada do localStorage.
+  const [operacao, setOperacao] = useState<OperacaoManual | null>(lerOperacaoSalva);
+  const [enviandoManual, setEnviandoManual] = useState(false);
+  const [canal, setCanal] = useState<ChannelState | null>(null);
+  const [prova, setProva] = useState<{
+    status: "rodando" | "ok" | "erro"; startedAt: number;
+    resultado?: DemoProofResponse; error?: string;
+  } | null>(null);
+  const [agora, setAgora] = useState(() => Date.now());
+  const canalReq = useRef(0);
   const [posicoes, setPosicoes] = useState<Position[]>([]);
   const [erro, setErro] = useState<string | null>(null);
   const [aviso, setAviso] = useState<string | null>(null);
@@ -251,7 +316,7 @@ export default function TerminalDeriv() {
 
   // Símbolos ao trocar de corretora (só busca com a corretora conectada).
   useEffect(() => {
-    setGrupos([]); setCandles([]); setTicker(null); setCotacao(null);
+    setGrupos([]); setCandles([]); setTicker(null); setCotacoes(null);
     if (!conectado) { setSimbolo(""); return; }
     let vivo = true;
     void (async () => {
@@ -328,7 +393,79 @@ export default function TerminalDeriv() {
   }, [atualizarPosicoes]);
 
   // Cotação velha não vale: qualquer mudança na boleta invalida.
-  useEffect(() => { setCotacao(null); }, [broker, simbolo, direcao, stakeTexto]);
+  useEffect(() => { setCotacoes(null); }, [broker, simbolo, stakeTexto]);
+
+  // Persiste a última operação manual: refresh não apaga o que aconteceu.
+  useEffect(() => {
+    try {
+      if (operacao) localStorage.setItem(CHAVE_OPERACAO, JSON.stringify(operacao));
+      else localStorage.removeItem(CHAVE_OPERACAO);
+    } catch { /* armazenamento indisponível: o card continua na tela */ }
+  }, [operacao]);
+
+  // Relógio do card de progresso (só enquanto algo está abrindo/rodando) e
+  // timeout visível de 4 min para operação restaurada sem requisição viva.
+  const algoRodando = operacao?.status === "abrindo" || prova?.status === "rodando";
+  useEffect(() => {
+    if (!algoRodando) return;
+    setAgora(Date.now());
+    const id = window.setInterval(() => {
+      setAgora(Date.now());
+      setOperacao((op) => (op?.status === "abrindo" && op.semRequisicao
+        && Date.now() - op.startedAt >= TIMEOUT_OPERACAO_MS
+        ? { ...op, status: "erro", error: ERRO_TIMEOUT_OPERACAO, finishedAt: Date.now(), semRequisicao: undefined }
+        : op));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [algoRodando]);
+
+  // Canal Deriv: prepara ao abrir o terminal e ao trocar de conta; enquanto
+  // o servidor disser "preparando", confere só leitura a cada 3s (no máx. ~60s).
+  const derivConectada = Boolean(status?.brokers?.deriv.connected);
+  const prepararCanal = useCallback(async (accountId: string) => {
+    const req = ++canalReq.current;
+    setCanal((atual) => ({
+      accountId, ready: atual?.accountId === accountId ? atual.ready : false, preparing: true,
+      preparedAt: atual?.accountId === accountId ? atual.preparedAt : null, lastError: null,
+      lastOpeningLatencyMs: atual?.accountId === accountId ? atual.lastOpeningLatencyMs : null,
+      lastProposalMs: atual?.accountId === accountId ? atual.lastProposalMs : null,
+      lastBuyMs: atual?.accountId === accountId ? atual.lastBuyMs : null,
+    }));
+    try {
+      let estado = await buscarCanal(true);
+      for (let tentativa = 0; estado.preparing && !estado.ready && !estado.lastError && tentativa < 20; tentativa += 1) {
+        if (canalReq.current !== req) return;
+        setCanal(estado);
+        await new Promise((r) => { window.setTimeout(r, 3000); });
+        if (canalReq.current !== req) return;
+        estado = await buscarCanal(false);
+      }
+      if (canalReq.current === req) setCanal(estado);
+    } catch (e) {
+      if (canalReq.current === req) {
+        setCanal({
+          accountId, ready: false, preparing: false, preparedAt: null, lastError: rotuloErro(e),
+          lastOpeningLatencyMs: null, lastProposalMs: null, lastBuyMs: null,
+        });
+      }
+    }
+  }, []);
+  useEffect(() => {
+    if (derivConectada && contaSelecionadaId) void prepararCanal(contaSelecionadaId);
+    else { canalReq.current += 1; setCanal(null); }
+  }, [derivConectada, contaSelecionadaId, prepararCanal]);
+  // Sincroniza o estado do canal (só leitura) 1x/min — custo baixo, sem preparar de novo.
+  useEffect(() => {
+    if (!derivConectada || !contaSelecionadaId) return;
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      const req = canalReq.current;
+      void buscarCanal(false)
+        .then((estado) => { if (canalReq.current === req) setCanal(estado); })
+        .catch(() => { /* mantém o último estado conhecido; erro aparece ao preparar */ });
+    }, 60000);
+    return () => window.clearInterval(id);
+  }, [derivConectada, contaSelecionadaId]);
 
   const acao = async (chave: string, fn: () => Promise<void>) => {
     setOcupado(chave); setErro(null);
@@ -394,18 +531,127 @@ export default function TerminalDeriv() {
   });
 
   const stake = Number(stakeTexto.replace(",", "."));
+  const stakeValido = Number.isFinite(stake) && stake > 0;
+  // Cotar mostra o payout dos dois lados; o clique em COMPRAR/VENDER executa direto.
   const cotarAgora = () => void acao("cotar", async () => {
     if (!simbolo) throw new Error("Selecione um ativo no Market Watch.");
-    if (!Number.isFinite(stake) || stake <= 0) throw new Error("Informe um stake válido (maior que zero).");
-    setCotacao(await cotar(broker, simbolo, direcao, stake));
+    if (!stakeValido) throw new Error("Informe um stake válido (maior que zero).");
+    const [compra, venda] = await Promise.allSettled([
+      cotar(broker, simbolo, "buy", stake),
+      cotar(broker, simbolo, "sell", stake),
+    ]);
+    if (compra.status === "rejected" && venda.status === "rejected") throw compra.reason;
+    setCotacoes({
+      buy: compra.status === "fulfilled" ? compra.value : null,
+      sell: venda.status === "fulfilled" ? venda.value : null,
+    });
+    if (compra.status === "rejected") setErro(`Cotação de compra falhou: ${rotuloErro(compra.reason)}`);
+    if (venda.status === "rejected") setErro(`Cotação de venda falhou: ${rotuloErro(venda.reason)}`);
   });
 
-  const executar = () => void acao("executar", async () => {
-    await executarManual(broker, simbolo, direcao, stake, cotacao?.quoteId);
-    setConfirmando(false); setCotacao(null);
-    setAviso(`Ordem manual enviada: ${direcao === "buy" ? "COMPRAR" : "VENDER"} ${simbolo} · stake ${fmtNumero(stake)}.`);
-    await Promise.all([atualizarPosicoes(), atualizarStatus()]);
-  });
+  // Um clique executa (sem card de confirmação). O progresso vive no card
+  // logo abaixo dos botões e persiste no localStorage.
+  const executarDirecao = async (dir: Direction, alvo?: OperacaoManual) => {
+    const opBroker = alvo?.broker ?? broker;
+    const opSimbolo = alvo?.symbol ?? simbolo;
+    const opStake = alvo?.stake ?? stake;
+    if (enviandoManual || prova?.status === "rodando") return;
+    if (!alvo) {
+      if (!conectado) { setErro(`Conecte a ${broker === "deriv" ? "Deriv" : "Binance"} antes de operar.`); return; }
+      if (!opSimbolo) { setErro("Selecione um ativo no Market Watch."); return; }
+      if (!stakeValido) { setErro("Informe um stake válido (maior que zero)."); return; }
+    }
+    setDirecao(dir);
+    setErro(null);
+    const base: OperacaoManual = {
+      status: "abrindo", broker: opBroker, symbol: opSimbolo, direction: dir, stake: opStake,
+      accountId: opBroker === "deriv" ? (alvo?.accountId ?? contaDeriv?.id ?? null) : null,
+      demo: opBroker === "deriv" ? (alvo?.demo ?? ehDemo) : null,
+      startedAt: Date.now(),
+    };
+    setOperacao(base);
+    setEnviandoManual(true);
+    const controle = new AbortController();
+    const timeout = window.setTimeout(() => controle.abort(), TIMEOUT_OPERACAO_MS);
+    try {
+      const r = await executarManual(opBroker, opSimbolo, dir, opStake,
+        alvo ? undefined : cotacoes?.[dir]?.quoteId, controle.signal);
+      if (r.channel) { canalReq.current += 1; setCanal(r.channel); }
+      // Saldo: o da resposta; sem ele, busca o status fresco (nunca chuta).
+      let saldo = r.balance ?? r.balanceAfter ?? r.accountBalance ?? null;
+      let moeda = r.currency ?? null;
+      try {
+        const fresco = await buscarStatus();
+        setStatus(fresco);
+        if (saldo === null) {
+          if (opBroker === "deriv") {
+            const conta = fresco.brokers.deriv.accounts.find((a) => a.id === base.accountId)
+              ?? fresco.brokers.deriv.accounts.find((a) => a.id === fresco.brokers.deriv.selectedAccountId);
+            if (conta) { saldo = conta.balance; moeda = moeda ?? conta.currency; }
+          } else {
+            const usdt = fresco.brokers.binance.balances.find((b) => b.asset === "USDT")
+              ?? fresco.brokers.binance.balances[0];
+            if (usdt) { saldo = usdt.free; moeda = moeda ?? usdt.asset; }
+          }
+        }
+      } catch { /* saldo fica "—" no card; a posição aberta é o fato principal */ }
+      setCotacoes(null);
+      setOperacao({
+        ...base, status: "aberta", finishedAt: Date.now(),
+        contractId: r.contractId != null ? String(r.contractId) : r.id,
+        balance: saldo, currency: moeda, timings: r.timings ?? null,
+      });
+      void atualizarPosicoes();
+    } catch (e) {
+      const estourou = controle.signal.aborted;
+      setOperacao({
+        ...base, status: "erro", finishedAt: Date.now(),
+        error: estourou ? ERRO_TIMEOUT_OPERACAO : rotuloErro(e),
+      });
+      // Erro pode ter derrubado o canal: relê o estado (só leitura) para o chip mostrar a verdade.
+      if (opBroker === "deriv") {
+        const req = canalReq.current;
+        void buscarCanal(false)
+          .then((estado) => { if (canalReq.current === req) setCanal(estado); })
+          .catch(() => { /* chip mantém o último estado conhecido */ });
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      setEnviandoManual(false);
+    }
+  };
+
+  // Prova real na demo: abre e fecha posição mínima e mostra os tempos medidos.
+  const provarAgoraDemo = async () => {
+    if (enviandoManual || prova?.status === "rodando") return;
+    const inicioProva = Date.now();
+    setProva({ status: "rodando", startedAt: inicioProva });
+    const controle = new AbortController();
+    const timeout = window.setTimeout(() => controle.abort(), TIMEOUT_OPERACAO_MS);
+    try {
+      const resultado = await provarDemo(controle.signal);
+      setProva({ status: "ok", startedAt: inicioProva, resultado });
+      const req = canalReq.current;
+      void buscarCanal(false)
+        .then((estado) => { if (canalReq.current === req) setCanal(estado); })
+        .catch((e: unknown) => {
+          if (canalReq.current === req) {
+            setCanal({
+              accountId: contaSelecionadaId, ready: false, preparing: false, preparedAt: null,
+              lastError: rotuloErro(e), lastOpeningLatencyMs: null, lastProposalMs: null, lastBuyMs: null,
+            });
+          }
+        });
+      void Promise.all([atualizarPosicoes(), atualizarStatus()]);
+    } catch (e) {
+      setProva({
+        status: "erro", startedAt: inicioProva,
+        error: controle.signal.aborted ? ERRO_TIMEOUT_OPERACAO : rotuloErro(e),
+      });
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
 
   const alternarFavorito = (s: string) => {
     const chave = `${broker}:${s}`;
@@ -532,6 +778,10 @@ export default function TerminalDeriv() {
     </div>
   );
 
+  const canalDaConta = canal && contaSelecionadaId && canal.accountId === contaSelecionadaId ? canal : null;
+  const boletaOcupada = enviandoManual || prova?.status === "rodando";
+  const rotuloStake = stakeValido ? fmtNumero(stake) : "—";
+
   const conteudoBoleta = (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
       <p className="text-xs text-zinc-400">
@@ -542,40 +792,188 @@ export default function TerminalDeriv() {
           </span>
         )}
       </p>
-      <div className="grid grid-cols-2 gap-2" role="group" aria-label="Direção">
-        <button type="button" onClick={() => setDirecao("sell")} aria-pressed={direcao === "sell"}
-          className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-3 text-sm font-black uppercase italic tracking-wide transition ${direcao === "sell" ? "bg-red-500 text-white shadow-[0_0_22px_rgba(239,68,68,.55)]" : "border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20"}`}>
-          <TrendingDown className="h-4 w-4" /> Vender
-        </button>
-        <button type="button" onClick={() => setDirecao("buy")} aria-pressed={direcao === "buy"}
-          className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-3 text-sm font-black uppercase italic tracking-wide transition ${direcao === "buy" ? "bg-emerald-500 text-white shadow-[0_0_22px_rgba(16,185,129,.55)]" : "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"}`}>
-          <TrendingUp className="h-4 w-4" /> Comprar
-        </button>
-      </div>
+
+      {/* Estado do canal de abertura Deriv, colado na boleta */}
+      {broker === "deriv" && (
+        <div aria-live="polite" className={`flex items-start gap-2 rounded-lg border p-2.5 text-[11px] leading-relaxed ${
+          canalDaConta?.ready ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
+            : canalDaConta?.lastError ? "border-red-500/40 bg-red-500/10 text-red-100"
+              : "border-cyan-400/25 bg-cyan-400/10 text-cyan-100"}`}>
+          {canalDaConta?.ready
+            ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+            : canalDaConta?.lastError
+              ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+              : <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300" />}
+          <span className="min-w-0 flex-1">
+            {!conectado
+              ? "Canal de abertura: conecte a Deriv para preparar."
+              : canalDaConta?.ready
+                ? <>Canal pronto{canalDaConta.preparedAt ? <> desde {fmtHora(canalDaConta.preparedAt)}</> : null}
+                    {canalDaConta.lastOpeningLatencyMs != null && <> · última abertura {fmtMs(canalDaConta.lastOpeningLatencyMs)}</>}</>
+                : canalDaConta?.lastError
+                  ? <>Erro ao preparar o canal: {canalDaConta.lastError}</>
+                  : canalDaConta?.preparing || !canalDaConta
+                    ? "Preparando canal de abertura…"
+                    : "Canal ainda não está pronto."}
+          </span>
+          {conectado && contaSelecionadaId && !canalDaConta?.ready && !canalDaConta?.preparing && (
+            <button type="button" onClick={() => void prepararCanal(contaSelecionadaId)}
+              className="shrink-0 rounded-md border border-white/20 bg-white/10 px-2 py-1 font-black uppercase italic tracking-wide text-white hover:bg-white/20">
+              Preparar canal
+            </button>
+          )}
+        </div>
+      )}
+
       <div>
         <label htmlFor="boleta-stake" className={rotuloCls}>Stake</label>
         <input id="boleta-stake" inputMode="decimal" value={stakeTexto} onChange={(e) => setStakeTexto(e.target.value)} className={inputCls} />
       </div>
+
+      {/* Um clique executa direto — sem card de confirmação */}
+      <div className="grid grid-cols-2 gap-2" role="group" aria-label="Executar ordem manual">
+        <button type="button" disabled={!conectado || !simbolo || boletaOcupada}
+          aria-label={`Vender ${simbolo || "ativo"} com stake ${rotuloStake}`}
+          onClick={() => void executarDirecao("sell")}
+          className={`flex flex-col items-center justify-center gap-0.5 rounded-lg bg-red-500 px-3 py-3 text-white shadow-[0_0_22px_rgba(239,68,68,.5)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 ${direcao === "sell" ? "ring-2 ring-white/70" : ""}`}>
+          <span className="flex items-center gap-1.5 text-sm font-black uppercase italic tracking-wide">
+            {enviandoManual && operacao?.direction === "sell" ? <Loader2 className="h-4 w-4 animate-spin" /> : <TrendingDown className="h-4 w-4" />} Vender
+          </span>
+          <span className="text-[11px] font-bold tabular-nums opacity-90">stake {rotuloStake}</span>
+        </button>
+        <button type="button" disabled={!conectado || !simbolo || boletaOcupada}
+          aria-label={`Comprar ${simbolo || "ativo"} com stake ${rotuloStake}`}
+          onClick={() => void executarDirecao("buy")}
+          className={`flex flex-col items-center justify-center gap-0.5 rounded-lg bg-emerald-500 px-3 py-3 text-white shadow-[0_0_22px_rgba(16,185,129,.5)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 ${direcao === "buy" ? "ring-2 ring-white/70" : ""}`}>
+          <span className="flex items-center gap-1.5 text-sm font-black uppercase italic tracking-wide">
+            {enviandoManual && operacao?.direction === "buy" ? <Loader2 className="h-4 w-4 animate-spin" /> : <TrendingUp className="h-4 w-4" />} Comprar
+          </span>
+          <span className="text-[11px] font-bold tabular-nums opacity-90">stake {rotuloStake}</span>
+        </button>
+      </div>
+
+      {/* Progresso/resultado da última operação, logo abaixo dos botões */}
+      {operacao && (
+        <div aria-live="polite" className={`rounded-lg border p-3 text-xs leading-relaxed ${
+          operacao.status === "aberta" ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-50"
+            : operacao.status === "erro" ? "border-red-500/40 bg-red-500/10 text-red-50"
+              : "border-cyan-400/30 bg-cyan-400/10 text-cyan-50"}`}>
+          <div className="flex items-start gap-2">
+            {operacao.status === "abrindo"
+              ? <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-cyan-300" />
+              : operacao.status === "aberta"
+                ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
+                : <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />}
+            <div className="min-w-0 flex-1">
+              <p className="font-black uppercase italic tracking-wide">
+                {operacao.status === "abrindo" ? "Abrindo posição…"
+                  : operacao.status === "aberta" ? "Posição aberta" : "Não abriu"}
+                {" · "}{operacao.direction === "buy" ? "Comprar" : "Vender"} {operacao.symbol}
+                {" · "}stake <span className="tabular-nums">{fmtNumero(operacao.stake)}</span>
+                {operacao.demo !== null && (
+                  <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${operacao.demo ? "bg-cyan-400/20 text-cyan-200" : "bg-red-500/20 text-red-200"}`}>
+                    {operacao.demo ? "Demo" : "Real"}
+                  </span>
+                )}
+              </p>
+              {operacao.status === "abrindo" && (
+                <p className="mt-1 flex items-center gap-1.5 tabular-nums text-cyan-100">
+                  <Timer className="h-3.5 w-3.5" /> {relogio(agora - operacao.startedAt)}
+                  {operacao.semRequisicao && <span>· página recarregou durante a abertura; confira as Posições</span>}
+                </p>
+              )}
+              {operacao.status === "aberta" && (
+                <>
+                  <p className="mt-1 tabular-nums">
+                    Contrato <strong>{operacao.contractId || "—"}</strong>
+                    {" · "}saldo <strong>{fmtNumero(operacao.balance)}{operacao.currency ? ` ${operacao.currency}` : ""}</strong>
+                  </p>
+                  {textoTimings(operacao.timings) && <p className="mt-0.5 text-emerald-100/80">{textoTimings(operacao.timings)}</p>}
+                </>
+              )}
+              {operacao.status === "erro" && (
+                <>
+                  <p role="alert" className="mt-1 break-words">{operacao.error || "Erro desconhecido ao abrir a posição."}</p>
+                  <button type="button" disabled={boletaOcupada}
+                    onClick={() => void executarDirecao(operacao.direction, operacao)}
+                    className="mt-2 flex items-center gap-1.5 rounded-md border border-red-400/50 bg-red-500/20 px-2.5 py-1.5 text-[11px] font-black uppercase italic tracking-wide text-red-50 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-40">
+                    <RefreshCw className="h-3.5 w-3.5" /> Tentar de novo
+                  </button>
+                </>
+              )}
+            </div>
+            {operacao.status !== "abrindo" && (
+              <button type="button" aria-label="Dispensar resultado da operação" onClick={() => setOperacao(null)}
+                className="shrink-0 rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {broker === "deriv" && ehDemo === false && (
+        <p className="rounded-md border border-red-500/30 bg-red-500/10 p-2 text-[11px] leading-relaxed text-red-200">
+          Conta <strong>REAL</strong> selecionada: um clique em Comprar/Vender executa direto, com dinheiro de verdade.
+        </p>
+      )}
       <dl className="grid grid-cols-3 gap-2 text-center text-xs">
         <div className="rounded-lg border border-white/10 bg-black/40 p-2"><dt className="text-zinc-500">Preço</dt><dd className="mt-0.5 font-bold tabular-nums text-white">{fmtPreco(ticker?.price)}</dd></div>
-        <div className="rounded-lg border border-white/10 bg-black/40 p-2"><dt className="text-zinc-500">Cotação</dt><dd className="mt-0.5 font-bold tabular-nums text-white">{fmtPreco(cotacao?.askPrice)}</dd></div>
-        <div className="rounded-lg border border-white/10 bg-black/40 p-2"><dt className="text-zinc-500">Payout</dt><dd className="mt-0.5 font-bold tabular-nums text-emerald-300">{fmtNumero(cotacao?.payout)}</dd></div>
+        <div className="rounded-lg border border-white/10 bg-black/40 p-2"><dt className="text-zinc-500">Payout compra</dt><dd className="mt-0.5 font-bold tabular-nums text-emerald-300">{fmtNumero(cotacoes?.buy?.payout)}</dd></div>
+        <div className="rounded-lg border border-white/10 bg-black/40 p-2"><dt className="text-zinc-500">Payout venda</dt><dd className="mt-0.5 font-bold tabular-nums text-red-300">{fmtNumero(cotacoes?.sell?.payout)}</dd></div>
       </dl>
       <button type="button" disabled={!conectado || !simbolo || ocupado !== null} onClick={cotarAgora}
         className="flex items-center justify-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-3 py-2.5 text-xs font-black uppercase italic tracking-wide text-cyan-100 transition hover:bg-cyan-400/20 disabled:cursor-not-allowed disabled:opacity-40">
-        {ocupado === "cotar" ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Cotar
-      </button>
-      <button type="button" disabled={!conectado || !simbolo || ocupado !== null}
-        onClick={() => {
-          if (!Number.isFinite(stake) || stake <= 0) { setErro("Informe um stake válido (maior que zero)."); return; }
-          setConfirmando(true);
-        }}
-        className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-3 text-sm font-black uppercase italic tracking-wide text-white transition disabled:cursor-not-allowed disabled:opacity-40 ${direcao === "buy" ? "bg-emerald-500 shadow-[0_0_22px_rgba(16,185,129,.5)] hover:brightness-110" : "bg-red-500 shadow-[0_0_22px_rgba(239,68,68,.5)] hover:brightness-110"}`}>
-        Executar {direcao === "buy" ? "compra" : "venda"}
+        {ocupado === "cotar" ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Cotar compra e venda
       </button>
       <p className="text-[11px] leading-relaxed text-zinc-500">
-        Ordem manual sempre pede confirmação. Já a automação Bit/Sola Action executa sozinha quando o sinal valida.
+        Um clique em Comprar/Vender executa na hora, com o stake do botão — sem confirmação. Confira ativo, stake e conta (demo/real) antes de clicar.
       </p>
+
+      {/* Prova real de abertura na demo, com os tempos medidos */}
+      {broker === "deriv" && ehDemo === true && (
+        <section aria-label="Prova de abertura na demo" className="rounded-lg border border-cyan-400/25 bg-white/[0.03] p-3">
+          <button type="button" disabled={!conectado || boletaOcupada} onClick={() => void provarAgoraDemo()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#00e5ff] px-3 py-2.5 text-xs font-black uppercase italic tracking-wide text-black shadow-[0_0_18px_rgba(0,229,255,.35)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">
+            {prova?.status === "rodando" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Timer className="h-4 w-4" />}
+            Provar agora na demo
+          </button>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+            Abre e fecha uma posição mínima na conta demo e mede os tempos reais de preparação, proposta, compra e fecho.
+          </p>
+          {prova?.status === "rodando" && (
+            <p aria-live="polite" className="mt-2 flex items-center gap-1.5 text-xs tabular-nums text-cyan-100">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Provando na demo… {relogio(agora - prova.startedAt)}
+            </p>
+          )}
+          {prova?.status === "ok" && prova.resultado && (
+            <div aria-live="polite" className="mt-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs leading-relaxed text-emerald-50">
+              <p className="font-bold">Prova concluída · contrato {String(prova.resultado.contractId)}</p>
+              <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 tabular-nums">
+                <div className="flex justify-between"><dt className="text-emerald-100/70">Preparação</dt><dd className="font-bold">{fmtMs(prova.resultado.timings.preparationMs)}</dd></div>
+                <div className="flex justify-between"><dt className="text-emerald-100/70">Proposta</dt><dd className="font-bold">{fmtMs(prova.resultado.timings.proposalMs)}</dd></div>
+                <div className="flex justify-between"><dt className="text-emerald-100/70">Compra</dt><dd className="font-bold">{fmtMs(prova.resultado.timings.buyMs)}</dd></div>
+                <div className="flex justify-between"><dt className="text-emerald-100/70">Fecho</dt><dd className="font-bold">{fmtMs(prova.resultado.timings.sellMs)}</dd></div>
+                <div className="col-span-2 flex justify-between border-t border-emerald-500/20 pt-1"><dt className="text-emerald-100/70">Total</dt><dd className="font-black">{fmtMs(prova.resultado.timings.totalMs)}</dd></div>
+              </dl>
+              <p className="mt-1.5">
+                {prova.resultado.timings.channelReadyBefore
+                  ? "O canal já estava pronto antes da prova."
+                  : `O canal NÃO estava pronto: foi preparado nesta prova (${fmtMs(prova.resultado.timings.preparationMs)}), às claras.`}
+              </p>
+            </div>
+          )}
+          {prova?.status === "erro" && (
+            <div aria-live="polite" className="mt-2 rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs leading-relaxed text-red-50">
+              <p role="alert" className="break-words"><strong>Prova falhou:</strong> {prova.error || "erro desconhecido."}</p>
+              <button type="button" disabled={boletaOcupada} onClick={() => void provarAgoraDemo()}
+                className="mt-2 flex items-center gap-1.5 rounded-md border border-red-400/50 bg-red-500/20 px-2.5 py-1.5 text-[11px] font-black uppercase italic tracking-wide text-red-50 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-40">
+                <RefreshCw className="h-3.5 w-3.5" /> Tentar de novo
+              </button>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 
@@ -623,7 +1021,7 @@ export default function TerminalDeriv() {
   const conteudos: Record<WindowId, { icone: ReactNode; alturaTile: string; corpo: ReactNode }> = {
     market: { icone: <BarChart3 className="h-4 w-4" />, alturaTile: "h-[440px] min-[768px]:h-[560px]", corpo: conteudoMarket },
     chart: { icone: <LineChart className="h-4 w-4" />, alturaTile: "h-[420px] min-[768px]:h-[560px] min-[768px]:col-span-2", corpo: conteudoGrafico },
-    boleta: { icone: <Wallet className="h-4 w-4" />, alturaTile: "h-[430px]", corpo: conteudoBoleta },
+    boleta: { icone: <Wallet className="h-4 w-4" />, alturaTile: "h-[620px]", corpo: conteudoBoleta },
     positions: { icone: <Briefcase className="h-4 w-4" />, alturaTile: "h-[300px] min-[768px]:col-span-2", corpo: conteudoPosicoes },
     strategy: { icone: <Bot className="h-4 w-4" />, alturaTile: "h-[640px] min-[768px]:col-span-2", corpo: <StrategyPanel onAnalyzeDone={() => { void atualizarPosicoes(); void atualizarStatus(); }} /> },
     profit: { icone: <PiggyBank className="h-4 w-4" />, alturaTile: "h-[720px] min-[768px]:col-span-2", corpo: <ProfitPanel defaultBroker={broker} /> },
@@ -934,39 +1332,6 @@ export default function TerminalDeriv() {
         </div>
       )}
 
-      {/* Confirmação da ordem manual */}
-      {confirmando && (
-        <div className="fixed inset-0 z-[100] flex items-end justify-center bg-black/70 p-3 backdrop-blur-sm min-[640px]:items-center" role="dialog" aria-modal="true" aria-label="Confirmar ordem manual">
-          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0b1018] p-5 shadow-2xl">
-            <h2 className="text-base font-black uppercase italic tracking-wide text-white">Confirmar ordem manual</h2>
-            <dl className="mt-4 space-y-2 text-sm">
-              <div className="flex justify-between"><dt className="text-zinc-500">Corretora</dt><dd className="font-bold capitalize text-white">{broker}</dd></div>
-              {broker === "deriv" && contaDeriv && (
-                <div className="flex justify-between"><dt className="text-zinc-500">Conta</dt>
-                  <dd className={`font-black uppercase ${ehDemo ? "text-cyan-300" : "text-red-300"}`}>{ehDemo ? "Demo" : "Real"} · {contaDeriv.id}</dd></div>
-              )}
-              <div className="flex justify-between"><dt className="text-zinc-500">Ativo</dt><dd className="font-bold text-white">{simbolo}</dd></div>
-              <div className="flex justify-between"><dt className="text-zinc-500">Direção</dt>
-                <dd className={`font-black uppercase ${direcao === "buy" ? "text-emerald-300" : "text-red-300"}`}>{direcao === "buy" ? "Comprar" : "Vender"}</dd></div>
-              <div className="flex justify-between"><dt className="text-zinc-500">Stake</dt><dd className="font-bold tabular-nums text-white">{fmtNumero(stake)}</dd></div>
-              <div className="flex justify-between"><dt className="text-zinc-500">Cotação</dt><dd className="font-bold tabular-nums text-white">{fmtPreco(cotacao?.askPrice)}</dd></div>
-              <div className="flex justify-between"><dt className="text-zinc-500">Payout</dt><dd className="font-bold tabular-nums text-emerald-300">{fmtNumero(cotacao?.payout)}</dd></div>
-            </dl>
-            {!cotacao && <p className="mt-3 rounded-md border border-amber-400/25 bg-amber-400/10 p-2 text-xs text-amber-100">Sem cotação prévia: o preço final será o do momento da execução. Para ver o payout antes, cancele e toque em “Cotar”.</p>}
-            {broker === "deriv" && ehDemo === false && <p className="mt-3 rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">Conta REAL selecionada: esta ordem usa dinheiro de verdade.</p>}
-            <div className="mt-5 grid grid-cols-2 gap-2">
-              <button type="button" disabled={ocupado !== null} onClick={() => setConfirmando(false)}
-                className="rounded-lg border border-white/15 bg-white/5 px-3 py-3 text-xs font-black uppercase italic tracking-wide text-zinc-200 hover:bg-white/10 disabled:opacity-50">
-                Cancelar
-              </button>
-              <button type="button" disabled={ocupado !== null} onClick={executar}
-                className={`flex items-center justify-center gap-1.5 rounded-lg px-3 py-3 text-xs font-black uppercase italic tracking-wide text-white disabled:opacity-50 ${direcao === "buy" ? "bg-emerald-500 shadow-[0_0_20px_rgba(16,185,129,.5)]" : "bg-red-500 shadow-[0_0_20px_rgba(239,68,68,.5)]"}`}>
-                {ocupado === "executar" ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Confirmar e executar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

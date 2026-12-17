@@ -313,7 +313,9 @@ export async function isMirrorMode(userId: number): Promise<boolean> {
     );
     return rows[0]?.mirror_mode === true;
   } catch {
-    return false;
+    // Fail-closed (17/12/2026): se não dá pra ler o modo, assume espelho
+    // e bloqueia execução na Aura — duplicar ordem é pior que não operar.
+    return true;
   }
 }
 
