@@ -20,7 +20,9 @@
 //   (>6min30s) sem deixar tentativa abandonada executar depois.
 //   Monitoramento a cada 5s das posições abertas (parcial 50% no TP1,
 //   break-even após 1:1, trailing atrás de swings 5M sem nunca piorar o
-//   stop, fechamento no stop/TP2 e 5min antes do fim da sessão).
+//   stop, fechamento no stop/TP2 e 5min antes do fim da sessão). Ordem
+//   do ciclo em monitorOrder.ts: transições (parcial/break-even/trailing)
+//   antes do fechamento forçado TP2/sessão, no mesmo ciclo.
 // - getAutomationHealth(userId): estado das rodadas/monitor/risco e
 //   últimos vereditos gravados, para diagnóstico sem ler log.
 // - getStrategyState(userId): guardas de risco do dia (máx. 5 operações,
@@ -56,6 +58,7 @@ import {
   stakeForSignal,
 } from "./autoConfig.js";
 import { isMirrorMode } from "./sync.js";
+import { planMonitorActions } from "./monitorOrder.js";
 import {
   cachedCurrentBankroll,
   currentBankroll,
@@ -1159,7 +1162,12 @@ async function currentPrice(asset: AssetCode): Promise<number | null> {
 }
 
 /** PnL estimado do fechamento (para guardas de loss; valor real é da corretora). */
-function estimatePnl(pos: ManagedPosition, exitPrice: number, fraction: number): number {
+function estimatePnl(
+  pos: ManagedPosition,
+  exitPrice: number,
+  fraction: number,
+  riskDistanceOverride?: number,
+): number {
   const dir = pos.direction === "buy" ? 1 : -1;
   const move = dir * (exitPrice - pos.entryPrice);
   if (pos.broker === "binance" && pos.quantity !== null && pos.quantity > 0) {
@@ -1167,7 +1175,10 @@ function estimatePnl(pos: ManagedPosition, exitPrice: number, fraction: number):
   }
   // Deriv multiplicador: stake dimensionado para o stop consumir ~o stake,
   // então PnL ≈ stake fechado x (movimento / distância do stop original).
-  const riskDistance = Math.abs(pos.entryPrice - pos.stopPrice);
+  // Quem moveu o stop neste ciclo (parcial/break-even/trailing) passa a
+  // distância de antes da transição: com stop em break-even ela seria 0
+  // e o PnL do fechamento forçado do mesmo ciclo sairia zerado.
+  const riskDistance = riskDistanceOverride ?? Math.abs(pos.entryPrice - pos.stopPrice);
   if (riskDistance <= 0) return 0;
   return round2(pos.stake * fraction * (move / riskDistance));
 }
@@ -1223,6 +1234,7 @@ async function closePositionFraction(
   fraction: number,
   exitPrice: number,
   reason: string,
+  riskDistanceOverride?: number,
 ): Promise<boolean> {
   try {
     if (pos.broker === "deriv") {
@@ -1266,7 +1278,7 @@ async function closePositionFraction(
     return false;
   }
 
-  const pnl = estimatePnl(pos, exitPrice, fraction);
+  const pnl = estimatePnl(pos, exitPrice, fraction, riskDistanceOverride);
   await log(pos.userId, pos.asset, "signal",
     `${fraction < 1 ? "PARCIAL 50%" : "FECHAMENTO"} ${pos.direction.toUpperCase()} ${pos.asset} via ${pos.broker} a ~${fmt(exitPrice)} (${reason}); PnL estimado ${pnl}`);
   try {
@@ -1331,21 +1343,31 @@ async function monitorPosition(
   const sessionEnding =
     !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
 
-  // Fechamento total: stop, TP2 ou fim de sessão (5min antes).
-  if (stopHit || tp2Hit || sessionEnding) {
-    const reason = stopHit
-      ? `stop atingido em ${fmt(pos.stopPrice)}`
-      : tp2Hit
-        ? `TP2 atingido em ${fmt(pos.tp2Price)}`
-        : "fechamento 5min antes do fim da sessão";
+  // Ordem do ciclo (monitorOrder.ts): stop fecha tudo; parcial TP1 /
+  // break-even / trailing ANTES do fechamento forçado (TP2 ou fim de
+  // sessão), que fecha o restante no mesmo ciclo. Antes o forçado
+  // disparava primeiro e retornava, pulando as transições.
+  const plan = planMonitorActions({
+    stopHit, tp1Hit, tp2Hit, sessionEnding,
+    partialDone: pos.partialDone, breakevenDone: pos.breakevenDone,
+    moved, riskDistance,
+  });
+  const forcedClose = plan.includes("forced-close");
+  const forcedReason = tp2Hit
+    ? `TP2 atingido em ${fmt(pos.tp2Price)}`
+    : "fechamento 5min antes do fim da sessão";
+
+  // Fechamento total no stop: proteção máxima, nenhuma transição antes.
+  if (plan.includes("close-stop")) {
+    const reason = `stop atingido em ${fmt(pos.stopPrice)}`;
     const fraction = pos.partialDone ? 0.5 : 1;
-    const closed = await closePositionFraction(pos, fraction, price, reason);
+    const closed = await closePositionFraction(pos, fraction, price, reason, riskDistance);
     if (closed) {
       remember(true);
       await updatePositionRow(pos, {
         status: "closed",
         currentPrice: price,
-        pnl: estimatePnl(pos, price, fraction) + (pos.partialDone ? estimatePnl(pos, pos.tp1Price, 0.5) : 0),
+        pnl: estimatePnl(pos, price, fraction, riskDistance) + (pos.partialDone ? estimatePnl(pos, pos.tp1Price, 0.5, riskDistance) : 0),
         closeReason: reason,
       });
     }
@@ -1353,7 +1375,9 @@ async function monitorPosition(
   }
 
   // Parcial de 50% no TP1 + break-even (TP1 ~1,5R já passou de 1:1).
-  if (tp1Hit && !pos.partialDone) {
+  // Com fechamento forçado no mesmo ciclo, não retorna: o forçado abaixo
+  // fecha o restante (ou tudo, se a parcial falhar na corretora).
+  if (plan.includes("partial-tp1")) {
     const closed = await closePositionFraction(pos, 0.5, price, `TP1 atingido em ${fmt(pos.tp1Price)}`);
     if (closed) {
       pos.partialDone = true;
@@ -1371,11 +1395,11 @@ async function monitorPosition(
       await log(pos.userId, pos.asset, "info",
         `parcial realizada; stop movido para break-even ${fmt(pos.stopPrice)}`);
     }
-    return;
+    if (!forcedClose) return;
   }
 
   // Break-even após andar 1:1 a favor.
-  if (!pos.breakevenDone && riskDistance > 0 && moved >= riskDistance) {
+  if (plan.includes("breakeven")) {
     pos.breakevenDone = true;
     pos.stopPrice = pos.direction === "buy"
       ? Math.max(pos.stopPrice, pos.entryPrice)
@@ -1391,7 +1415,7 @@ async function monitorPosition(
   }
 
   // Trailing atrás dos swings 5M (só depois do break-even, nunca piorando).
-  if (pos.breakevenDone) {
+  if (plan.includes("trailing")) {
     let m5 = m5Cache.get(pos.asset);
     if (!m5) {
       try {
@@ -1428,6 +1452,25 @@ async function monitorPosition(
         }
       }
     }
+  }
+
+  // Fechamento forçado (TP2 ou 5min antes do fim da sessão): depois das
+  // transições acima, fecha o restante no mesmo ciclo. riskDistance é a
+  // de antes das transições, para o PnL estimado não zerar/inflar com o
+  // stop já em break-even/trailing.
+  if (forcedClose) {
+    const fraction = pos.partialDone ? 0.5 : 1;
+    const closed = await closePositionFraction(pos, fraction, price, forcedReason, riskDistance);
+    if (closed) {
+      remember(true);
+      await updatePositionRow(pos, {
+        status: "closed",
+        currentPrice: price,
+        pnl: estimatePnl(pos, price, fraction, riskDistance) + (pos.partialDone ? estimatePnl(pos, pos.tp1Price, 0.5, riskDistance) : 0),
+        closeReason: forcedReason,
+      });
+    }
+    return;
   }
 
   await updatePositionRow(pos, { currentPrice: price });
