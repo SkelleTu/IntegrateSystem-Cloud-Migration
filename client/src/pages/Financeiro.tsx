@@ -184,7 +184,7 @@ export default function Financeiro() {
   }, [transactions]);
 
   const financialData = useMemo(() => {
-    if (!sales || !transactions) return { gross: 0, net: 0, expenses: 0, extraIncome: 0, count: 0, inventoryValue: 0, finalNetBalance: 0 };
+    if (!sales || !transactions) return { gross: 0, salesGross: 0, net: 0, expenses: 0, extraIncome: 0, count: 0, inventoryValue: 0, finalNetBalance: 0 };
     const completedSales = (sales || []).filter(s => s.status === "completed");
     
     const toFiniteNumber = (value: unknown) => {
@@ -194,12 +194,12 @@ export default function Financeiro() {
     const affects = (t: any) => Number(t.affectsResult ?? 1) === 1;
     const extraIncome = (transactions || []).filter(t => t.type === "income" && t.category !== "vendas" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
     const expenses = (transactions || []).filter(t => t.type === "expense" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
-    const inventoryValue = inventory.reduce((sum, item) => sum + (toFiniteNumber(item.costPrice) * toFiniteNumber(item.quantity)), 0);
+    const inventoryValue = toFiniteNumber(cogsData?.inventoryValue) || inventory.reduce((sum, item) => sum + (toFiniteNumber(item.costPrice) * toFiniteNumber(item.quantity)), 0);
     const salesGross = completedSales.reduce((sum, s) => sum + toFiniteNumber(s.totalAmount), 0);
     const grossProfit = toFiniteNumber(cogsData?.grossProfit);
     const totalNet = grossProfit + extraIncome - expenses;
     const finalNetBalance = totalNet;
-    return { gross: salesGross + extraIncome, net: totalNet, grossProfit, expenses, extraIncome, count: completedSales.length, inventoryValue, finalNetBalance };
+    return { gross: salesGross + extraIncome, salesGross, net: totalNet, grossProfit, expenses, extraIncome, count: completedSales.length, inventoryValue, finalNetBalance };
   }, [sales, transactions, inventory, cogsData]);
 
   const onSubmit = (data: any) => {
@@ -527,7 +527,7 @@ export default function Financeiro() {
                   <div className="rounded-2xl border border-primary/20 bg-primary/5 p-5"><p className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Lucro líquido</p><p className={financialData.net >= 0 ? "mt-2 text-2xl font-black italic text-primary" : "mt-2 text-2xl font-black italic text-red-400"}>R$ {(financialData.net / 100).toFixed(2)}</p></div>
                   <div className="rounded-2xl border border-white/10 bg-black/35 p-5"><p className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Entradas extras</p><p className="mt-2 text-2xl font-black italic text-violet-300">R$ {(financialData.extraIncome / 100).toFixed(2)}</p></div>
                   <div className="rounded-2xl border border-white/10 bg-black/35 p-5"><p className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Despesas</p><p className="mt-2 text-2xl font-black italic text-red-400">R$ {(financialData.expenses / 100).toFixed(2)}</p></div>
-                  <div className="rounded-2xl border border-white/10 bg-black/35 p-5"><p className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Ticket médio</p><p className="mt-2 text-2xl font-black italic text-white">R$ {financialData.count > 0 ? (financialData.gross / 100 / financialData.count).toFixed(2) : "0,00"}</p></div>
+                  <div className="rounded-2xl border border-white/10 bg-black/35 p-5"><p className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Ticket médio</p><p className="mt-2 text-2xl font-black italic text-white">R$ {financialData.count > 0 ? ((financialData.salesGross ?? financialData.gross) / 100 / financialData.count).toFixed(2) : "0,00"}</p></div>
                 </div>
                 <div className="rounded-2xl border border-primary/15 bg-gradient-to-br from-primary/10 via-black/30 to-violet-500/5 p-6">
                   <div className="flex flex-wrap items-center justify-between gap-4">

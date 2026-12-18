@@ -6,7 +6,6 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { useQuery } from "@tanstack/react-query";
-import { MenuItem, Category } from "@shared/schema";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
 import { useState, useEffect } from "react";
@@ -60,9 +59,11 @@ export default function Home() {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const menuItemsQuery = useQuery<MenuItem[]>({ queryKey: ["/api/menu-items"] });
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const categoriesQuery = useQuery<Category[]>({ queryKey: ["/api/categories"] });
+  const _today=new Intl.DateTimeFormat("en-CA",{timeZone:"America/Sao_Paulo"}).format(new Date());
+  const {data:salesToday,isError:kpiError}=useQuery<any[]>({queryKey:["/api/sales",_today],queryFn:async()=>{const r=await fetch(`/api/sales?start=${_today}T00:00:00.000-03:00&end=${_today}T23:59:59.999-03:00`,{credentials:"include"});if(!r.ok)throw new Error(String(r.status));return r.json();},refetchInterval:60000});
+  const _completed=(salesToday||[]).filter((v:any)=>v.status==="completed");
+  const kpiTotal=_completed.reduce((s:number,v:any)=>s+Number(v.totalAmount||0),0)/100;
+  const kpiTicket=_completed.length?kpiTotal/_completed.length:0;
 
   const permissions = (user?.permissions || {}) as Record<string, Record<string, boolean>>;
   const hasConfiguredScopes = Object.keys(permissions).length > 0;
@@ -112,6 +113,9 @@ export default function Home() {
         </div>
       </motion.div>
 
+      <div className="z-10 grid grid-cols-3 gap-4 w-full max-w-[1400px] mb-8">
+        {[["Vendas hoje",kpiError||!salesToday?"—":`R$ ${kpiTotal.toFixed(2)}`],["Nº vendas",kpiError||!salesToday?"—":String(_completed.length)],["Ticket médio",kpiError||!salesToday?"—":`R$ ${kpiTicket.toFixed(2)}`]].map(([l,v])=>(<div key={l} className="rounded-2xl border border-white/10 bg-black/40 p-5"><p className="text-[10px] uppercase tracking-widest text-white/50">{l}</p><p className="mt-2 text-2xl font-black text-white">{v}</p></div>))}
+      </div>
       {/* ── Module cards ────────────────────────────────────────────────── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 md:gap-6 w-full max-w-[1400px] z-10 mb-12 md:mb-20 px-2 auto-rows-fr justify-center mx-auto">
         {[
