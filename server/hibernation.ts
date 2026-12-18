@@ -5,6 +5,8 @@ import { backupSqliteToGoogleDrive } from "./googleDriveBackup";
 // Estado persistente no SQLite canônico (checkpoint Drive): sobrevive a
 // logout, deploy e scale-to-zero. Nunca em memória/localStorage.
 let cached: boolean | null = null;
+let cachedEpoch = "";
+export const HIBERNATE_HOLD_COOKIE = "aura_hibernate_hold";
 function ensureTable() {
   localSqlite.exec(`CREATE TABLE IF NOT EXISTS aura_hibernation (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -17,24 +19,40 @@ export function isHibernating(): boolean {
   if (cached !== null) return cached;
   try {
     ensureTable();
-    const rows = localSqlite.exec("SELECT hibernating FROM aura_hibernation WHERE id = 1");
+    const rows = localSqlite.exec("SELECT hibernating, updated_at FROM aura_hibernation WHERE id = 1");
     cached = Number(rows[0]?.values?.[0]?.[0] ?? 0) === 1;
-  } catch { cached = false; }
+    cachedEpoch = String(rows[0]?.values?.[0]?.[1] ?? "");
+  } catch { cached = false; cachedEpoch = ""; }
   return cached;
 }
 export async function setHibernating(value: boolean, by: string) {
   ensureTable();
+  const epoch = new Date().toISOString();
   localSqlite.run(
     `INSERT INTO aura_hibernation (id, hibernating, updated_at, updated_by)
      VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
      hibernating = excluded.hibernating, updated_at = excluded.updated_at,
      updated_by = excluded.updated_by`,
-    [value ? 1 : 0, new Date().toISOString(), by],
+    [value ? 1 : 0, epoch, by],
   );
   cached = value;
+  cachedEpoch = epoch;
   if(!value){ void import("./replicaSync.js").then(m=>m.startReplicaSyncScheduler()).catch(()=>{}); }
   // Checkpoint imediato: estado + dados sobrevivem a deploy/scale-to-zero.
   const checkpoint = backupSqliteToGoogleDrive().catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
+}
+export function hibernationEpoch(): string { isHibernating(); return cachedEpoch; }
+function isReloadNavigation(req: Request): boolean {
+  // Reload da MESMA rota: o navegador manda Referer = própria URL em
+  // navegação document. Entrada nova (digitar URL, aba nova, favorito,
+  // link de outra rota) não tem esse referer idêntico e acorda.
+  const referer = String(req.headers.referer || req.headers.referrer || "");
+  if (!referer) return false;
+  try {
+    const ref = new URL(referer);
+    const host = String(req.headers.host || "");
+    return (!host || ref.host === host) && ref.pathname === req.path;
+  } catch { return false; }
 }
 const isMaster = (req: Request) => {
   const u: any = (req as any).user;
@@ -56,7 +74,18 @@ export const AUTO_HIBERNATE_MS = Math.max(60_000,
 // da subida nem antes de alguém conseguir usar.
 let lastActivityAt = Date.now();
 let autoTimer: NodeJS.Timeout | null = null;
-export function noteRealActivity() { lastActivityAt = Date.now(); } export function wakeOnEntry() { noteRealActivity(); if (isHibernating()) void setHibernating(false, "wake-on-entry").catch((e: any) => console.error("[hibernation] wake-on-entry falhou:", e?.message || e)); } // LEI Victor: acessar a URL acorda sozinha, sem botao/overlay bloqueando
+export function noteRealActivity() { lastActivityAt = Date.now(); }
+export function wakeOnEntry(req?: Request, res?: Response): boolean {
+  noteRealActivity();
+  if (!isHibernating()) return false;
+  // BUG 18/12: HIBERNAR recarregava a página e o wake-on-entry acordava
+  // no mesmo instante. Reload da mesma sessão/rota NÃO é entrada nova:
+  // mantém hibernando (overlay). Só entrada nova pela URL acorda.
+  if (req && isReloadNavigation(req)) return false;
+  res?.setHeader("Set-Cookie", `${HIBERNATE_HOLD_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`);
+  void setHibernating(false, "wake-on-entry").catch((e: any) => console.error("[hibernation] wake-on-entry falhou:", e?.message || e));
+  return true;
+}
 
 function startAutoHibernate() {
   if (autoTimer) return;
@@ -78,6 +107,7 @@ export function registerHibernation(app: Express) {
   startAutoHibernate();
   app.get("/api/hibernation", (_req, res) => res.json({
     hibernating: isHibernating(),
+    epoch: hibernationEpoch(),
     autoHibernateMs: AUTO_HIBERNATE_MS,
     idleMs: Math.max(0, Date.now() - lastActivityAt),
   }));
@@ -88,20 +118,43 @@ export function registerHibernation(app: Express) {
     noteRealActivity();
     res.json({ ok: true, autoHibernateMs: AUTO_HIBERNATE_MS });
   });
+  // Shell PWA/cache pode abrir sem GET HTML no servidor: entrada nova
+  // (navigationType != reload, sem marcador da sessão) acorda igual à URL.
+  // Reload nunca acorda por aqui. Equivale ao wake-on-entry público da URL.
+  let wakeEntryHits: number[] = [];
+  app.post("/api/hibernation/wake-entry", async (req: Request, res: Response) => {
+    if (String((req.body as any)?.navigationType || "") === "reload") {
+      return res.json({ ok: true, hibernating: isHibernating(), epoch: hibernationEpoch(), woke: false });
+    }
+    const now = Date.now();
+    wakeEntryHits = wakeEntryHits.filter((t) => now - t < 60_000);
+    if (wakeEntryHits.length >= 20) return res.status(429).json({ ok: false, error: "Muitas tentativas de acordar." });
+    wakeEntryHits.push(now);
+    const woke = isHibernating();
+    if (woke) { await setHibernating(false, "wake-entry"); noteRealActivity(); }
+    res.setHeader("Set-Cookie", `${HIBERNATE_HOLD_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`);
+    res.json({ ok: true, hibernating: false, epoch: hibernationEpoch(), woke });
+  });
   app.post("/api/hibernation", async (req: Request, res: Response) => {
     if (!isMaster(req)) return res.status(403).json({ ok: false, error: "Somente a conta mestre pode hibernar/acordar." });
     const value = Boolean((req.body as any)?.hibernating);
     try {
       await setHibernating(value, String((req as any).user.username || "master"));
       if (!value) noteRealActivity(); // acordou: janela nova de 5 min
-      res.json({ ok: true, hibernating: value });
+      // Cookie de sessão da aba que hibernou: reload dela não acorda.
+      res.setHeader("Set-Cookie", value
+        ? `${HIBERNATE_HOLD_COOKIE}=${encodeURIComponent(hibernationEpoch())}; Path=/; SameSite=Lax; HttpOnly`
+        : `${HIBERNATE_HOLD_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`);
+      res.json({ ok: true, hibernating: value, epoch: hibernationEpoch() });
     } catch (e: any) {
       res.status(503).json({ ok: false, error: "Checkpoint não confirmado; estado não aplicado com segurança.", detail: e?.message });
     }
   });
   // Gate: hibernando, API responde 503 curto (sem segurar conexão/polling/SSE),
   // exceto rotas liberadas. Background checa isHibernating() e pula ciclos.
-  app.use((req: Request, _res: Response, next: NextFunction) => { const accept = String(req.headers.accept || ""); if (req.method === "GET" && accept.includes("text/html") && !req.path.startsWith("/api") && !/\.[a-z0-9]+$/i.test(req.path)) wakeOnEntry(); next(); }); app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  // Wake-on-entry fica só em app.ts (antes do estático), com decisão
+  // reload × entrada nova. Aqui só o gate da API.
+  app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     if (!isHibernating()) return next();
     if (ALLOWED.some((r) => r.test(req.path))) return next();
     res.setHeader("Retry-After", "3600");

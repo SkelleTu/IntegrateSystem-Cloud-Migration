@@ -3,6 +3,13 @@ import { Moon, Sun } from "lucide-react";
 import { useUser } from "@/hooks/use-auth";
 
 const AUTO_HIBERNATE_MS = 5 * 60_000;
+const HOLD_KEY = "aura-hibernate-hold";
+const EVENT = "aura:hibernation";
+type HibDetail = { hibernating: boolean; epoch?: string };
+function emit(detail: HibDetail) { window.dispatchEvent(new CustomEvent<HibDetail>(EVENT, { detail })); }
+function navigationType(): string {
+  try { return performance.getEntriesByType("navigation")[0]?.type || "navigate"; } catch { return "navigate"; }
+}
 
 export function useHibernating() {
   const [hibernating, setHibernating] = useState(false);
@@ -10,6 +17,9 @@ export function useHibernating() {
     // Uma consulta só, sem polling: hibernando não pode acordar a instância.
     fetch("/api/hibernation").then((r) => r.json())
       .then((d) => setHibernating(Boolean(d.hibernating))).catch(() => {});
+    const onEvent = (e: Event) => setHibernating(Boolean((e as CustomEvent<HibDetail>).detail?.hibernating));
+    window.addEventListener(EVENT, onEvent);
+    return () => window.removeEventListener(EVENT, onEvent);
   }, []);
   return hibernating;
 }
@@ -19,18 +29,43 @@ export async function setHibernation(value: boolean) {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ hibernating: value }),
   });
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Falha ao alternar hibernação");
-  window.location.reload();
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "Falha ao alternar hibernação");
+  if (value) {
+    // BUG 18/12: reload aqui disparava wake-on-entry e acordava na hora.
+    // Hibernar mostra o overlay na mesma página, sem reload; o marcador
+    // da sessão impede auto-wake num reload posterior desta aba.
+    try { sessionStorage.setItem(HOLD_KEY, String(data.epoch || "1")); } catch {}
+    emit({ hibernating: true, epoch: data.epoch });
+    return;
+  }
+  try { sessionStorage.removeItem(HOLD_KEY); } catch {}
+  emit({ hibernating: false, epoch: data.epoch });
+  window.location.reload(); // acordar recarrega p/ restaurar dados/queries
+}
+async function wakeOnNewEntry(): Promise<boolean> {
+  const r = await fetch("/api/hibernation/wake-entry", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ navigationType: navigationType() }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || data.hibernating) return false;
+  try { sessionStorage.removeItem(HOLD_KEY); } catch {}
+  emit({ hibernating: false, epoch: data.epoch });
+  if (data.woke) window.location.reload();
+  return true;
 }
 
 export function HibernationButton() {
   const { data: user } = useUser();
   const hibernating = useHibernating();
+  const [pending, setPending] = useState(false);
   const isMaster = String((user as any)?.role || "").toLowerCase() === "owner" ||
     String((user as any)?.username || "").toLowerCase() === "skelletu";
   if (!isMaster) return null;
   return (
-    <button type="button" onClick={() => void setHibernation(!hibernating)}
+    <button type="button" disabled={pending}
+      onClick={() => { setPending(true); void setHibernation(!hibernating).catch(() => {}).finally(() => setPending(false)); }}
       className="flex items-center gap-2 px-3 py-2 font-bold uppercase text-[10px] tracking-widest">
       {hibernating ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       {hibernating ? "ACORDAR" : "HIBERNAR"}
@@ -85,9 +120,37 @@ export function HibernationOverlay() {
   const [dismissed, setDismissed] = useState(false); // AUDITORIA 18/12: overlay nunca tranca o login
   const check = (attempt = 99, autoWake = false) => {
     fetch("/api/hibernation").then((r) => r.json())
-      .then((d) => { const h = Boolean(d.hibernating); if (h && autoWake) { void setHibernation(false).catch(() => setHibernating(true)); } else setHibernating(h); /* auto-wake; ACORDAR fallback */ if (!h && attempt < 10) window.setTimeout(() => check(attempt + 1, autoWake), 20_000); }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1, autoWake), 20_000); });
+      .then((d) => {
+        const h = Boolean(d.hibernating);
+        if (h) {
+          let hold = "";
+          try { hold = sessionStorage.getItem(HOLD_KEY) || ""; } catch {}
+          // Reload da mesma sessão/aba ou marcador presente: NÃO acorda.
+          // Entrada nova (sem marcador, navigation != reload): acorda.
+          const isReload = navigationType() === "reload";
+          if (autoWake && !isReload && !hold) {
+            void wakeOnNewEntry().then((ok) => { if (!ok) setHibernating(true); });
+          } else {
+            try { sessionStorage.setItem(HOLD_KEY, String(d.epoch || hold || "1")); } catch {}
+            setHibernating(true);
+          }
+          return;
+        }
+        setHibernating(false);
+        if (attempt < 10) window.setTimeout(() => check(attempt + 1, autoWake), 20_000);
+      }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1, autoWake), 20_000); });
   };
-  useEffect(() => check(99, true), []);
+  useEffect(() => {
+    check(99, true);
+    const onEvent = (e: Event) => {
+      const detail = (e as CustomEvent<HibDetail>).detail;
+      setHibernating(Boolean(detail?.hibernating));
+      if (detail?.hibernating) setDismissed(false);
+    };
+    window.addEventListener(EVENT, onEvent);
+    return () => window.removeEventListener(EVENT, onEvent);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useRealActivity(() => check(0)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s
   if (!hibernating || dismissed) return null;
   // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
