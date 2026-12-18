@@ -1151,6 +1151,13 @@ async function executeSignal(
   },
 ): Promise<ExecuteSignalResult> {
   const asset = signal.asset;
+  if (!asset) {
+    // Signal.asset é opcional no tipo; sem ativo não há execução (guard
+    // de tipagem, comportamento idêntico: nunca executar sinal sem ativo).
+    const reason = "execução abortada: sinal sem ativo — nenhuma ordem enviada";
+    await log(userId, "desconhecido", "error", reason);
+    return notExecuted(reason);
+  }
   const testStrategy = options?.testStrategy === true;
   const copyTest = options?.copyTest === true;
   // Trava final do override (só Bit Action BTC/ETH, nunca cópia/teste/
