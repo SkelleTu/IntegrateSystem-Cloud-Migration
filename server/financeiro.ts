@@ -178,11 +178,12 @@ function periodMs(req: Request) {
   };
 }
 /**
- * Escopo de empresa. Lançamentos legados sem enterprise_id entram (senão o
- * DRE zera o histórico); carimbar esses registros é migração pendente —
- * ver PR.md. Vendas legadas resolvem pela empresa do vendedor.
+ * Escopo de empresa fail-closed (P1 PR #70): lançamento sem enterprise_id
+ * NÃO entra em relatório de tenant nenhum — antes o NULL vazava p/ todas as
+ * empresas. Legado sem dono só volta a contar depois de carimbado pelo
+ * master. Vendas legadas resolvem pela empresa do vendedor (escopado).
  */
-const txScope = "(t.enterprise_id=? OR t.enterprise_id IS NULL)";
+const txScope = "t.enterprise_id=?";
 const saleScope = "COALESCE(s.enterprise_id, u.enterprise_id)=?";
 
 function entryView(e: any) {
@@ -320,18 +321,27 @@ function computeDre(enterpriseId: number, fromMs: number | null, toMs: number | 
     resultCents: grossProfit + totalOtherIncome - totalExpenses,
     salesCount: Number(salesRow.cnt || 0),
     cmvUntrackedItems: Number(cmvRow.untracked || 0),
-    inventoryValueCents: inventoryValue(),
+    inventoryValueCents: inventoryValue(enterpriseId),
   };
 }
-function inventoryValue(): number {
+function inventoryValue(enterpriseId: number): number {
+  // Base gramas (P1 PR #70): quantity de produto kg está em GRAMAS e
+  // cost_price é por kg (ou por pacote de package_quantity kg/un) — sem
+  // ÷1000 o valor inflava 1000×. Escopado por empresa (NULL fora).
   let v = 0;
   try {
-    v += scalar(`SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(cost_price_unit,'unit'))='package'
-      THEN quantity*cost_price/MAX(COALESCE(package_quantity,1),0.000001)
-      ELSE quantity*cost_price END),0) FROM batches WHERE quantity>0`);
-  } catch { /* batches pode não existir */ }
-  try { v += scalar("SELECT COALESCE(SUM(quantity*cost_price),0) FROM inventory WHERE quantity>0"); }
-  catch { /* idem */ }
+    v += scalar(`SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(b.cost_price_unit,'unit'))='package'
+      THEN b.quantity*b.cost_price/MAX(COALESCE(b.package_quantity,1),0.000001)/(CASE WHEN lower(p.unit)='kg' THEN 1000 ELSE 1 END)
+      WHEN lower(p.unit)='kg' THEN b.quantity*b.cost_price/1000
+      ELSE b.quantity*b.cost_price END),0)
+      FROM batches b JOIN products p ON p.id=b.product_id
+      WHERE b.quantity>0 AND b.enterprise_id=?`, [enterpriseId]);
+  } catch { /* batches/products pode não existir */ }
+  try {
+    v += scalar(`SELECT COALESCE(SUM(CASE WHEN lower(unit)='kg'
+      THEN quantity*cost_price/1000 ELSE quantity*cost_price END),0)
+      FROM inventory WHERE quantity>0 AND enterprise_id=?`, [enterpriseId]);
+  } catch { /* idem */ }
   return Math.round(v);
 }
 function computeCashflow(enterpriseId: number, p: ReturnType<typeof periodMs>) {

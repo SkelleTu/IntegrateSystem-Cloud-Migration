@@ -3175,9 +3175,16 @@ export async function registerRoutes(
             _productId: prod.id,
             _batchId: batch.id,
             name,
-            price: batch.salePriceUnit === "package" && prod.unit === "kg" && Number(batch.packageQuantity) > 0
-              ? Math.round((batch.salePrice ?? prod.salePrice ?? 0) / Number(batch.packageQuantity))
-              : (batch.salePrice ?? prod.salePrice ?? 0),
+            // Preço exibido = por kg/unidade, igual ao checkout (P2 PR #70):
+            // pacote divide pelo conteúdo em qualquer unidade, com a mesma
+            // origem (lote ou produto) que o checkout usa.
+            price: (() => {
+              const raw = batch.salePrice ?? prod.salePrice ?? 0;
+              const priceUnit = String(batch.salePrice != null
+                ? (batch.salePriceUnit || "unit") : (prod.salePriceUnit || "unit")).toLowerCase();
+              const pkgQty = Number(batch.packageQuantity ?? prod.packageQuantity ?? 1);
+              return priceUnit === "package" && pkgQty > 0 ? Math.round(raw / pkgQty) : raw;
+            })(),
             packagePrice: batch.salePrice ?? prod.salePrice ?? 0,
             priceUnit: batch.salePriceUnit ?? prod.salePriceUnit ?? "unit",
             packageQuantity: batch.packageQuantity ?? prod.packageQuantity ?? 1,
@@ -3319,6 +3326,23 @@ export async function registerRoutes(
       };
       if (!inEnterpriseScope(existing, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
       delete (data as any).enterpriseId; delete (data as any).id;
+      // Troca de unidade (P2 PR #70): quantity/min_stock estão na base da
+      // unidade antiga (gramas p/ kg) — trocar kg<->unidade com estoque
+      // reinterpretava o saldo 1000×. Com saldo em lote: 409. Sem saldo:
+      // rebase do minStock (base antiga -> valor -> base nova).
+      if (req.body.unit !== undefined &&
+          String(unit).trim().toLowerCase() !== String(existing.unit || "").trim().toLowerCase()) {
+        const stockBase = Number(localRows(
+          "SELECT COALESCE(SUM(quantity),0) q FROM batches WHERE product_id=?", [id])[0]?.q || 0);
+        if (stockBase !== 0)
+          return res.status(409).json({
+            message: "Não é possível trocar a unidade com estoque em lote; zere o estoque antes.",
+            code: "UNIT_CHANGE_WITH_STOCK",
+          });
+        if (data.minStock === undefined)
+          data.minStock = toBaseQuantity(
+            fromBaseQuantity(existing.minStock ?? 0, existing.unit), unit, true);
+      }
       if (data.packageQuantity !== undefined && !(data.packageQuantity > 0))
         return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
       await assertDurableWritable();
@@ -4152,6 +4176,7 @@ export async function registerRoutes(
       if (!Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isSafeInteger(itemId) || itemId <= 0 || !itemType)
         return res.status(400).json({ message: `Item ${index + 1} inválido.` });
       let unitPrice: number | null = null; let unitType = "unit";
+      let exactTotal: number | null = null; // pacote: total sem arredondar antes
       if (itemType === "product" && itemId >= 500000) {
         const row = localRows("SELECT b.*, p.unit AS product_unit, p.sale_price AS product_sale_price, p.sale_price_unit AS product_sale_price_unit, p.package_quantity AS product_package_quantity FROM batches b JOIN products p ON p.id=b.product_id WHERE b.id=? LIMIT 1", [itemId - 500000])[0];
         if (!row || !rowInScope(row)) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
@@ -4161,6 +4186,11 @@ export async function registerRoutes(
         const rawPrice = row.sale_price ?? row.product_sale_price;
         const priceUnit = String(row.sale_price != null ? (row.sale_price_unit || "unit") : (row.product_sale_price_unit || "unit")).toLowerCase();
         unitPrice = rawPrice == null ? null : Math.round(Number(rawPrice) / (priceUnit === "package" ? pkgQty : 1));
+        // Total exato (P2 PR #70): preço do pacote × fração vendida, sem
+        // passar pelo unitPrice arredondado (ex.: R$10/3un × 3 = R$10,00,
+        // não 3×R$3,33). quantity em gramas p/ kg, unidades p/ unit.
+        if (rawPrice != null && priceUnit === "package")
+          exactTotal = Math.round(Number(rawPrice) * quantity / (pkgQty * (unitType === "kg" ? 1000 : 1)));
       } else if (itemId >= 10000 && itemId < 500000) {
         const row = localRows("SELECT * FROM inventory WHERE id=? LIMIT 1", [itemId - 10000])[0];
         if (!row || !rowInScope(row)) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
@@ -4182,7 +4212,7 @@ export async function registerRoutes(
         return res.status(400).json({ message: `Item ${index + 1} sem preço de venda cadastrado.` });
       // Unidade canônica: kg trafega em GRAMAS (quantity) e preço é por kg;
       // estoque em kg decimal é convertido na baixa (storage), nunca 1000×.
-      const totalPrice = unitType === "kg" ? Math.round((quantity * unitPrice) / 1000) : quantity * unitPrice;
+      const totalPrice = exactTotal ?? (unitType === "kg" ? Math.round((quantity * unitPrice) / 1000) : quantity * unitPrice);
       items.push({ itemType, itemId, quantity, unitPrice, totalPrice, unitType, discountAmount: 0 });
     }
     const itemsTotal = items.reduce((sum: number, item: any) => sum + item.totalPrice, 0);

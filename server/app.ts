@@ -316,6 +316,11 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // de caixa/venda/platform_state já commitados no Neon (18/12).
     const { ensureCashierSchema } = await import("./cashier-schema");
     ensureCashierSchema();
+    // Tabelas financeiras ANTES do merge durável (P1 PR #70): sem elas o
+    // restoreDurableMerge pulava financial_entries/settlements (PRAGMA
+    // vazio) e conta/baixa commitada no Neon sumia no boot seguinte.
+    const { ensureFinanceiroSchema } = await import("./financeiro");
+    ensureFinanceiroSchema();
     const { restoreDurableMerge, migrateStockUnitsToGramsOnce } = await import("./durability");
     await restoreDurableMerge();
     // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)
