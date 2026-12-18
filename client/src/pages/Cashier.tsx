@@ -458,6 +458,7 @@ export default function Cashier() {
     mutationFn: async (data: any) => {
       const res = await apiRequest("POST", "/api/sales", data);
       const sale = await res.json();
+      if (sale?.idempotentReplay) return { sale }; // replay: não reemitir fiscal
       
       try {
         const fiscalRes = await apiRequest("POST", `/api/fiscal/emitir/${sale.id}`);
@@ -507,6 +508,7 @@ export default function Cashier() {
         queryClient.invalidateQueries({ queryKey: ["/api/credit-internal/cashier/customers"] }),
       ]);
 
+      sessionStorage.removeItem("aura-sale-idempotency-key");
       patchDraft({ cart: [], payments: [], discount: null, activeSuspendedId: null,
         customer: { name: "", taxId: "", email: "" }, showFiscalFields: false });
       setPaymentModalOpen(false);
@@ -726,6 +728,23 @@ export default function Cashier() {
         customerName: customerInfo.name || null,
         customerTaxId: customerInfo.taxId || null,
         customerEmail: customerInfo.email || null,
+        // Idempotência por conteúdo: retry sem editar reusa a chave; editar
+        // o carrinho/pagamento gera chave nova (nunca reutiliza em outra venda).
+        idempotencyKey: (() => {
+          const fingerprint = JSON.stringify({
+            cart: cart.map((i: any) => [i.item.id, i.quantity]),
+            total, discountCents, suspended: draft.activeSuspendedId,
+            payments: payments.map((p: any) => [p.method, p.amountCents ?? p.amount, p.creditCustomerId ?? null]),
+            simulation: isSimulation,
+          });
+          try {
+            const saved = JSON.parse(sessionStorage.getItem("aura-sale-idempotency-key") || "null");
+            if (saved?.key && saved?.fingerprint === fingerprint) return saved.key;
+          } catch {}
+          const key = crypto.randomUUID();
+          sessionStorage.setItem("aura-sale-idempotency-key", JSON.stringify({ key, fingerprint }));
+          return key;
+        })(),
         fiscalStatus: isSimulation ? "simulated" : "pending",
         status: isSimulation ? "simulation" : "completed",
         creditCustomerId: (!isSimulation && payments.some((p: any) => p.method === "credit_internal"))
@@ -1525,7 +1544,8 @@ function CashierContent({
       <SuspendSaleDialog open={option === "suspend"} onOpenChange={(o) => !o && setOption(null)}
         onSuspend={async (label) => {
           await cashierApi.suspendSale(label, { ...draft, registerId: register?.id ?? null });
-          patchDraft({ cart: [], payments: [], discount: null, activeSuspendedId: null,
+          sessionStorage.removeItem("aura-sale-idempotency-key");
+      patchDraft({ cart: [], payments: [], discount: null, activeSuspendedId: null,
             customer: { name: "", taxId: "", email: "" } });
           queryClient.invalidateQueries({ queryKey: ["/api/cash-register/suspended-sales"] });
         }} />

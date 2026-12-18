@@ -82,6 +82,12 @@ export const menuItems = pgTable("menu_items", {
   cfop: text("cfop"), // Código Fiscal de Operações e Prestações
   icmsOrigem: integer("icms_origem").default(0), // 0-Nacional, 1-Estrangeira, etc
   icmsSituacaoTributaria: text("icms_st"), // CSOSN ou CST
+  cest: text("cest"),
+  icmsAliquota: real("icms_aliquota"), // % — configurável, sem padrão no código
+  pisCst: text("pis_cst"), pisAliquota: real("pis_aliquota"),
+  cofinsCst: text("cofins_cst"), cofinsAliquota: real("cofins_aliquota"),
+  ipiCst: text("ipi_cst"), ipiAliquota: real("ipi_aliquota"),
+  fcpAliquota: real("fcp_aliquota"),
   unitType: text("unit_type").default("unit").notNull(), // "unit" or "kg"
   rotation: integer("rotation").default(0).notNull(),
   imageScale: integer("image_scale").default(100).notNull(),
@@ -131,6 +137,8 @@ export const sales = pgTable("sales", {
   discountAmount: integer("discount_amount").notNull().default(0),
   discountReason: text("discount_reason"),
   discountAuthorizedBy: integer("discount_authorized_by"),
+  idempotencyKey: text("idempotency_key"),
+  idempotencyRequestHash: text("idempotency_request_hash"),
   createdAt: integer("created_at", { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
 });
 
@@ -227,10 +235,11 @@ export const settings = pgTable("settings", {
 
 export const inventory = pgTable("inventory", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   itemId: integer("item_id"), // Can be null for custom items
   itemType: text("item_type").notNull(), // "product", "service", or "custom"
   customName: text("custom_name"), // Name for custom items
-  quantity: integer("quantity").notNull().default(0),
+  quantity: integer("quantity").notNull().default(0), // unidade-base: un, ou GRAMAS se unit=kg
   unit: text("unit").notNull(), 
   itemsPerUnit: integer("items_per_unit").notNull().default(1),
   costPrice: integer("cost_price").notNull().default(0), // in cents
@@ -247,6 +256,7 @@ export const inventory = pgTable("inventory", {
 
 export const inventoryLogs = pgTable("inventory_logs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   inventoryId: integer("inventory_id").notNull(),
   type: text("type").notNull(), // "in" or "out"
   quantity: integer("quantity").notNull(),
@@ -257,6 +267,7 @@ export const inventoryLogs = pgTable("inventory_logs", {
 
 export const inventoryRestocks = pgTable("inventory_restocks", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   inventoryId: integer("inventory_id").notNull(),
   quantity: integer("quantity").notNull(),
   unit: text("unit").notNull(),
@@ -270,6 +281,7 @@ export const inventoryRestocks = pgTable("inventory_restocks", {
 
 export const products = pgTable("products", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   name: text("name").notNull(),
   brand: text("brand"),
   category: text("category"),
@@ -278,13 +290,21 @@ export const products = pgTable("products", {
   weight: text("weight"), // ex: "500g", "1L", "2kg"
   description: text("description"),
   imageUrl: text("image_url"),
-  minStock: integer("min_stock").notNull().default(5),
+  minStock: integer("min_stock").notNull().default(5), // unidade-base: un, ou GRAMAS se unit=kg
   salePrice: integer("sale_price"), // in cents
   salePriceUnit: text("sale_price_unit").notNull().default("unit"), // "unit" or "package"
   packageQuantity: real("package_quantity").default(1), // quantity contained in one package when applicable
   emLiquidacao: integer("em_liquidacao", { mode: "boolean" }).default(false),
   ncm: text("ncm"),
   cfop: text("cfop"),
+  icmsOrigem: integer("icms_origem").default(0),
+  icmsSituacaoTributaria: text("icms_st"),
+  cest: text("cest"),
+  icmsAliquota: real("icms_aliquota"), // % — configurável, sem padrão no código
+  pisCst: text("pis_cst"), pisAliquota: real("pis_aliquota"),
+  cofinsCst: text("cofins_cst"), cofinsAliquota: real("cofins_aliquota"),
+  ipiCst: text("ipi_cst"), ipiAliquota: real("ipi_aliquota"),
+  fcpAliquota: real("fcp_aliquota"),
   codigoBalanca: text("codigo_balanca"),
   codigoProduto: text("codigo_produto"), // Código interno do produto
   createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
@@ -293,6 +313,7 @@ export const products = pgTable("products", {
 
 export const batches = pgTable("batches", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   productId: integer("product_id").notNull(),
   // ── Identidade da variante (obrigatório por regra de negócio ERP/PDV) ────────
   sku: text("sku"),                       // Código interno/SKU exclusivo por variante
@@ -307,17 +328,18 @@ export const batches = pgTable("batches", {
   expiryDate: integer("expiry_date", { mode: 'timestamp' }),
   entryDate: integer("entry_date", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
   // ── Estoque e preços ─────────────────────────────────────────────────────────
-  quantity: integer("quantity").notNull().default(0),
-  costPrice: integer("cost_price").notNull().default(0), // in cents
+  quantity: integer("quantity").notNull().default(0), // unidade-base: un, ou GRAMAS se produto kg
+  costPrice: integer("cost_price").notNull().default(0), // in cents (por kg se produto kg e unit)
   costPriceUnit: text("cost_price_unit").notNull().default("unit"), // "unit" or "package"
   salePrice: integer("sale_price"),                      // Preço de venda em centavos por variante (sobrepõe produto)
   salePriceUnit: text("sale_price_unit").notNull().default("unit"), // "unit" or "package"
-  packageQuantity: integer("package_quantity").default(1), // quantity contained in one package when applicable
+  packageQuantity: real("package_quantity").default(1), // conteúdo da embalagem na unidade do produto (kg decimal ou un)
   createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
 });
 
 export const batchLogs = pgTable("batch_logs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   productId: integer("product_id").notNull(),
   batchId: integer("batch_id"),
   type: text("type").notNull(), // "in","out","adjust","loss","cancel"
@@ -329,6 +351,7 @@ export const batchLogs = pgTable("batch_logs", {
 
 export const stockSnapshots = pgTable("stock_snapshots", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
   createdBy: text("created_by").notNull(),
   productsJson: text("products_json").notNull(),
@@ -350,20 +373,20 @@ export const insertProductSchema = createInsertSchema(products, {
   name: z.string().trim().min(1, "Nome do produto é obrigatório"),
   unit: z.string().trim().min(1, "Unidade é obrigatória"),
   minStock: z.number().int().min(0, "Estoque mínimo não pode ser negativo"),
-}).omit({ id: true, createdAt: true, updatedAt: true });
+}).omit({ id: true, createdAt: true, updatedAt: true, enterpriseId: true });
 
 export const insertBatchSchema = createInsertSchema(batches, {
-  quantity: z.number().positive("Quantidade deve ser maior que zero"),
+  quantity: z.number().int().positive("Quantidade deve ser maior que zero (unidade-base: un ou gramas)"),
   costPrice: z.number().int().min(0, "Custo não pode ser negativo"),
-}).omit({ id: true, createdAt: true });
-export const insertBatchLogSchema = createInsertSchema(batchLogs).omit({ id: true, createdAt: true });
+}).omit({ id: true, createdAt: true, enterpriseId: true });
+export const insertBatchLogSchema = createInsertSchema(batchLogs).omit({ id: true, createdAt: true, enterpriseId: true });
 
 export type Product       = typeof products.$inferSelect;
 export type Batch         = typeof batches.$inferSelect;
 export type BatchLog      = typeof batchLogs.$inferSelect;
-export type InsertProduct = z.infer<typeof insertProductSchema>;
-export type InsertBatch   = z.infer<typeof insertBatchSchema>;
-export type InsertBatchLog = z.infer<typeof insertBatchLogSchema>;
+export type InsertProduct = z.infer<typeof insertProductSchema> & { enterpriseId?: number | null };
+export type InsertBatch   = z.infer<typeof insertBatchSchema> & { enterpriseId?: number | null };
+export type InsertBatchLog = z.infer<typeof insertBatchLogSchema> & { enterpriseId?: number | null };
 
 // ─── Fim do sistema Produto → Lotes ───────────────────────────────────────────
 
@@ -391,11 +414,19 @@ export const fiscalSettings = pgTable("fiscal_settings", {
   simulacaoReal: integer("simulacao_real", { mode: 'boolean' }).default(false).notNull(),
   certificadoA1: text("certificado_a1"), // Base64 or path
   certificadoSenha: text("certificado_senha"),
+  serieContingencia: integer("serie_contingencia"), // série própria p/ contingência offline (recomendado por terminal)
+  serieNfe: integer("serie_nfe").notNull().default(1),
+  ultimoNumeroNfe: integer("ultimo_numero_nfe").notNull().default(0),
+  taxConfig: text("tax_config"), // JSON tributos/endpoints (Fiscal > Tributos)
+  certificadoTitular: text("certificado_titular"),
+  certificadoValidade: text("certificado_validade"),
+  certificadoSerial: text("certificado_serial"),
   printerWidth: text("printer_width").default("58mm").notNull(), // "58mm" or "80mm"
 });
 
 export const nfce = pgTable("nfce", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"),
   saleId: integer("sale_id").notNull(),
   numero: integer("numero").notNull(),
   serie: integer("serie").notNull(),
@@ -406,12 +437,31 @@ export const nfce = pgTable("nfce", {
   status: text("status").notNull(), // authorized, rejected, contingency
   motivo: text("motivo"),
   dataEmissao: integer("data_emissao", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  modelo: text("modelo").default("65"),
+  tpEmis: text("tp_emis").default("1"),
+  cStat: text("c_stat"), recibo: text("recibo"),
+  dhCont: text("dh_cont"), xJust: text("x_just"),
+  allocationSource: text("allocation_source"),
+  cancelProtocolo: text("cancel_protocolo"),
+  qrCode: text("qr_code"), ambiente: text("ambiente"),
   valorTotal: integer("valor_total").notNull(),
 });
 
-export const insertNfceSchema = createInsertSchema(nfce);
+export const fiscalEvents = pgTable("fiscal_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  enterpriseId: integer("enterprise_id"), nfceId: integer("nfce_id"), saleId: integer("sale_id"),
+  chaveAcesso: text("chave_acesso"), tipo: text("tipo").notNull(),
+  sequencia: integer("sequencia").default(1), protocolo: text("protocolo"),
+  cStat: text("c_stat"), motivo: text("motivo"), justificativa: text("justificativa"),
+  xml: text("xml"), xmlRetorno: text("xml_retorno"),
+  status: text("status").notNull().default("registered"),
+  createdAt: integer("created_at").notNull().$defaultFn(() => Date.now()),
+});
+
+// enterpriseId nunca vem do cliente: quem grava é o servidor (sessão).
+export const insertNfceSchema = createInsertSchema(nfce).omit({ enterpriseId: true });
 export type Nfce = typeof nfce.$inferSelect;
-export type InsertNfce = z.infer<typeof insertNfceSchema>;
+export type InsertNfce = z.infer<typeof insertNfceSchema> & { enterpriseId?: number | null };
 
 export const insertFiscalSettingsSchema = createInsertSchema(fiscalSettings);
 export type FiscalSettings = typeof fiscalSettings.$inferSelect;
@@ -446,9 +496,11 @@ export const insertInventorySchema = createInsertSchema(inventory, {
   costPrice: z.number().transform(v => Math.round(v * 100)),
   salePrice: z.number().transform(v => Math.round(v * 100)).optional(),
   codigoBalanca: z.string().optional().nullable(),
-}).omit({ id: true, updatedAt: true });
-export const insertInventoryLogSchema = createInsertSchema(inventoryLogs).omit({ id: true, createdAt: true });
-export const insertInventoryRestockSchema = createInsertSchema(inventoryRestocks).omit({ id: true, createdAt: true });
+}).omit({ id: true, updatedAt: true, enterpriseId: true });
+export const insertInventoryLogSchema = createInsertSchema(inventoryLogs, {
+  quantity: z.number().int().positive("Quantidade deve ser maior que zero (unidade-base: un ou gramas)"),
+}).omit({ id: true, createdAt: true, enterpriseId: true });
+export const insertInventoryRestockSchema = createInsertSchema(inventoryRestocks).omit({ id: true, createdAt: true, enterpriseId: true });
 
 export type User = typeof users.$inferSelect;
 export type Service = typeof services.$inferSelect;
@@ -482,9 +534,9 @@ export type InsertTransaction = z.infer<typeof insertTransactionSchema>;
 export type InsertTimeClock = z.infer<typeof insertTimeClockSchema>;
 export type InsertEnterprise = z.infer<typeof insertEnterpriseSchema>;
 export type InsertSettings = z.infer<typeof insertSettingsSchema>;
-export type InsertInventory = z.infer<typeof insertInventorySchema>;
-export type InsertInventoryLog = z.infer<typeof insertInventoryLogSchema>;
-export type InsertInventoryRestock = z.infer<typeof insertInventoryRestockSchema>;
+export type InsertInventory = z.infer<typeof insertInventorySchema> & { enterpriseId?: number | null };
+export type InsertInventoryLog = z.infer<typeof insertInventoryLogSchema> & { enterpriseId?: number | null };
+export type InsertInventoryRestock = z.infer<typeof insertInventoryRestockSchema> & { enterpriseId?: number | null };
 export type UserSession = typeof userSessions.$inferSelect;
 export type CreateServiceRequest = Omit<InsertService, "id">;
 export type UpdateServiceRequest = Partial<CreateServiceRequest>;

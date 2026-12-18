@@ -266,6 +266,80 @@ export default function FiscalConfig() {
   };
 
   const handleSave = () => mutation.mutate(formData);
+  // ── Certificado A1 / tributos / ações fiscais (lote fiscal 18/12) ──
+  const [certFile, setCertFile] = useState<File | null>(null);
+  const [certSenha, setCertSenha] = useState("");
+  const [certLoading, setCertLoading] = useState(false);
+  const [inut, setInut] = useState<any>({ modelo: "65", serie: "", numeroInicial: "", numeroFinal: "", justificativa: "" });
+  const { data: contingencias = [] } = useQuery<any[]>({ queryKey: ["/api/fiscal/contingencia"] });
+  const taxCfg = (() => { try { return JSON.parse(formData?.taxConfig || "{}"); } catch { return {}; } })();
+  const setTax = (path: string, value: any) => {
+    const cfg = JSON.parse(JSON.stringify(taxCfg));
+    const parts = path.split("."); let cur = cfg;
+    for (const part of parts.slice(0, -1)) cur = cur[part] = cur[part] || {};
+    const last = parts[parts.length - 1];
+    if (value === "" || value === null) delete cur[last]; else cur[last] = value;
+    set("taxConfig", JSON.stringify(cfg));
+  };
+  const taxNum = (path: string) => {
+    let cur: any = taxCfg; for (const part of path.split(".")) cur = cur?.[part];
+    return cur ?? "";
+  };
+  const uploadCertificado = async () => {
+    if (!certFile || !certSenha) { toast({ title: "Certificado", description: "Escolha o arquivo .pfx/.p12 e informe a senha.", variant: "destructive" }); return; }
+    setCertLoading(true);
+    try {
+      const fd = new FormData(); fd.append("certificado", certFile); fd.append("senha", certSenha);
+      const res = await fetch("/api/fiscal/certificado", { method: "POST", body: fd, credentials: "include" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || "Falha no upload do certificado");
+      queryClient.setQueryData(["/api/fiscal/settings"], data);
+      setFormData((prev: any) => ({ ...prev, ...data }));
+      setCertFile(null); setCertSenha("");
+      toast({ title: "Certificado A1 salvo", description: `Titular: ${data.certificado?.titular || ""} · válido até ${data.certificado?.validoAte?.slice(0, 10) || ""}` });
+    } catch (e: any) { toast({ title: "Certificado recusado", description: e.message, variant: "destructive" }); }
+    finally { setCertLoading(false); }
+  };
+  const removerCertificado = async () => {
+    if (!window.confirm("Remover o certificado A1 salvo? A emissão real para até enviar outro.")) return;
+    const res = await apiRequest("DELETE", "/api/fiscal/certificado");
+    const data = await res.json();
+    queryClient.setQueryData(["/api/fiscal/settings"], data);
+    setFormData((prev: any) => ({ ...prev, ...data }));
+    toast({ title: "Certificado removido" });
+  };
+  const fiscalAction = async (label: string, fn: () => Promise<any>) => {
+    try {
+      const data = await fn();
+      toast({ title: label, description: data?.xMotivo || data?.message || "Concluído." });
+      queryClient.invalidateQueries({ queryKey: ["/api/fiscal/history"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/fiscal/contingencia"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/fiscal/logs"] });
+    } catch (e: any) { toast({ title: label, description: e.message, variant: "destructive" }); }
+  };
+  const consultarDoc = (doc: any) => fiscalAction("Consulta SEFAZ", async () => {
+    const res = await apiRequest("GET", `/api/fiscal/nfce/${doc.id}/consulta`); return res.json();
+  });
+  const cancelarDoc = (doc: any) => {
+    const justificativa = window.prompt(`Cancelar NFC-e ${doc.serie}/${doc.numero}. Justificativa (15 a 255 caracteres):`) || "";
+    if (justificativa.trim().length < 15) { toast({ title: "Cancelamento", description: "Justificativa precisa de pelo menos 15 caracteres.", variant: "destructive" }); return; }
+    fiscalAction("Cancelamento", async () => {
+      const res = await apiRequest("POST", `/api/fiscal/nfce/${doc.id}/cancelar`, { justificativa }); return res.json();
+    });
+  };
+  const transmitirContingencias = () => fiscalAction("Contingências", async () => {
+    const res = await apiRequest("POST", "/api/fiscal/contingencia/transmitir", {});
+    const data = await res.json();
+    return { ...data, xMotivo: `${data.total} pendente(s) processada(s).` };
+  });
+  const inutilizarFaixa = () => fiscalAction("Inutilização", async () => {
+    const res = await apiRequest("POST", "/api/fiscal/inutilizar", {
+      modelo: inut.modelo, serie: inut.serie ? Number(inut.serie) : undefined,
+      numeroInicial: Number(inut.numeroInicial), numeroFinal: Number(inut.numeroFinal || inut.numeroInicial),
+      justificativa: inut.justificativa,
+    }); return res.json();
+  });
+
 
   const handleFillFakeData = () => {
     const fakeData = {
@@ -680,8 +754,8 @@ export default function FiscalConfig() {
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                <ManualField label="CSC Token" value={formData?.cscToken || ""} onChange={v => set("cscToken", v)}
-                  placeholder="Ex: 0123456789ABCDEF"
+                <ManualField label="CSC Token" type="password" value={formData?.cscToken === "***" ? "" : (formData?.cscToken || "")} onChange={v => set("cscToken", v)}
+                  placeholder={formData?.hasCscToken ? "•••••••• (salvo — digite só para trocar)" : "Ex: 0123456789ABCDEF"}
                   help='Gerado no portal da SEFAZ do seu estado ao credenciar o CNPJ para NFC-e. Pesquise: "credenciamento CSC NFC-e [seu estado]" ou acesse o portal nacional:'
                   link="https://www.nfe.fazenda.gov.br/portal/principal.aspx"
                   linkLabel="Portal NF-e Nacional" />
@@ -689,6 +763,76 @@ export default function FiscalConfig() {
                   placeholder="Ex: 000001"
                   help="Número sequencial gerado junto com o CSC Token no portal da SEFAZ. Geralmente é 000001 para o primeiro credenciamento." />
               </div>
+            </CardContent>
+          </Card>
+
+          {/* ── Seção 4B: Certificado A1 ── */}
+          <Card className="panel-translucent border-white/10">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-white font-black uppercase italic tracking-tighter text-xl flex items-center gap-3">
+                <ShieldCheck className="w-5 h-5 text-emerald-400" /> Certificado Digital A1
+              </CardTitle>
+              <CardDescription className="text-white/30 text-[10px] font-bold uppercase tracking-widest">
+                Arquivo .pfx/.p12 + senha — validado no servidor, nunca exibido de volta
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {formData?.hasCertificadoA1 ? (
+                <div className={`p-4 rounded-xl border text-xs font-bold ${formData.certificadoExpirado ? "border-red-500/30 bg-red-500/5 text-red-300" : (formData.certificadoDiasRestantes ?? 99) < 30 ? "border-yellow-500/30 bg-yellow-500/5 text-yellow-200" : "border-emerald-500/20 bg-emerald-500/5 text-emerald-300"}`}>
+                  Certificado salvo{formData.certificadoTitular ? `: ${formData.certificadoTitular}` : ""}
+                  {formData.certificadoValidade ? ` · válido até ${String(formData.certificadoValidade).slice(0, 10)} (${formData.certificadoDiasRestantes} dias)` : ""}
+                  {formData.certificadoExpirado ? " · EXPIRADO — renove e envie o novo" : ""}
+                </div>
+              ) : (
+                <div className="p-4 rounded-xl border border-yellow-500/20 bg-yellow-500/5 text-xs font-bold text-yellow-200">
+                  Nenhum certificado A1 salvo — emissão real e contingência offline ficam bloqueadas.
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="space-y-1.5">
+                  <Label className="text-white/60 uppercase font-black text-[10px] tracking-widest">Arquivo .pfx / .p12</Label>
+                  <Input type="file" accept=".pfx,.p12" onChange={e => setCertFile(e.target.files?.[0] || null)}
+                    className="bg-black/40 border-white/20 text-white font-bold h-12 rounded-xl" />
+                </div>
+                <ManualField label="Senha do certificado" type="password" value={certSenha} onChange={setCertSenha}
+                  placeholder="Senha do A1" help="Usada só para abrir e validar o arquivo; fica guardada no servidor e nunca volta para a tela." />
+              </div>
+              <div className="flex gap-3">
+                <Button type="button" onClick={uploadCertificado} disabled={certLoading} className="h-11 px-6 bg-emerald-500 text-black font-black uppercase tracking-widest rounded-xl">
+                  {certLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Enviar e validar certificado"}
+                </Button>
+                {formData?.hasCertificadoA1 && (
+                  <Button type="button" variant="outline" onClick={removerCertificado} className="h-11 px-6 border-red-500/40 text-red-300 font-black uppercase tracking-widest rounded-xl">Remover</Button>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* ── Seção 4C: Tributos configuráveis ── */}
+          <Card className="panel-translucent border-white/10">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-white font-black uppercase italic tracking-tighter text-xl flex items-center gap-3">
+                <Settings2 className="w-5 h-5 text-violet-400" /> Tributos (padrão da empresa)
+              </CardTitle>
+              <CardDescription className="text-white/30 text-[10px] font-bold uppercase tracking-widest">
+                Definidos com o contador — o sistema não inventa alíquota. Produto pode sobrescrever.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <ManualField label="CSOSN (Simples)" value={taxNum("icms.csosn")} onChange={v => setTax("icms.csosn", v)} placeholder="Ex: 102, 400, 500" help="Código de situação do ICMS no Simples Nacional." />
+                <ManualField label="CST ICMS (Regime Normal)" value={taxNum("icms.cst")} onChange={v => setTax("icms.cst", v)} placeholder="Ex: 00, 20, 40, 60" help="Só para CRT 3." />
+                <ManualField label="Alíquota ICMS %" type="number" value={taxNum("icms.aliquota")} onChange={v => setTax("icms.aliquota", v === "" ? "" : Number(v))} placeholder="Ex: 18" help="Percentual, quando o CST/CSOSN tributa." />
+                <ManualField label="CST PIS" value={taxNum("pis.cst")} onChange={v => setTax("pis.cst", v)} placeholder="Ex: 49" help="Conforme orientação do contador." />
+                <ManualField label="Alíquota PIS %" type="number" value={taxNum("pis.aliquota")} onChange={v => setTax("pis.aliquota", v === "" ? "" : Number(v))} placeholder="Ex: 0" help="Zero só se for o caso — explícito." />
+                <ManualField label="CST COFINS" value={taxNum("cofins.cst")} onChange={v => setTax("cofins.cst", v)} placeholder="Ex: 49" help="Conforme orientação do contador." />
+                <ManualField label="Alíquota COFINS %" type="number" value={taxNum("cofins.aliquota")} onChange={v => setTax("cofins.aliquota", v === "" ? "" : Number(v))} placeholder="Ex: 0" help="Zero só se for o caso — explícito." />
+                <ManualField label="Alíquota FCP %" type="number" value={taxNum("icms.fcpAliquota")} onChange={v => setTax("icms.fcpAliquota", v === "" ? "" : Number(v))} placeholder="Se houver" help="Fundo de Combate à Pobreza, quando aplicável." />
+                <ManualField label="Tributos aprox. % (Lei 12.741)" type="number" value={taxNum("totTrib.federal")} onChange={v => setTax("totTrib.federal", v === "" ? "" : Number(v))} placeholder="Tabela IBPT" help="Percentual aproximado p/ vTotTrib/infCpl. Sem preencher, não sai no XML." />
+                <ManualField label="Série de contingência" type="number" value={formData?.serieContingencia ?? ""} onChange={v => set("serieContingencia", v === "" ? null : Number(v))} placeholder="Ex: 2" help="Série própria p/ contingência offline (recomendado por terminal)." />
+                <ManualField label="Série NF-e 55" type="number" value={formData?.serieNfe ?? 1} onChange={v => set("serieNfe", Number(v))} placeholder="1" help="Numeração da NF-e modelo 55 é separada da NFC-e." />
+              </div>
+              <p className="text-[10px] text-white/30 mt-4">Salve com o botão abaixo. NCM/CFOP/CEST e alíquotas por produto ficam no cadastro do produto.</p>
             </CardContent>
           </Card>
 
@@ -850,7 +994,23 @@ export default function FiscalConfig() {
               </CardTitle>
               <CardDescription className="text-white/40 uppercase font-bold text-[10px] tracking-widest">Lista de todas as NFC-e emitidas</CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
+              {contingencias.length > 0 && (
+                <div className="flex flex-wrap items-center gap-3 p-4 rounded-xl border border-yellow-500/30 bg-yellow-500/5">
+                  <span className="text-xs font-black text-yellow-200 uppercase tracking-widest">
+                    {contingencias.length} NFC-e em contingência aguardando transmissão
+                  </span>
+                  <Button type="button" onClick={transmitirContingencias} className="h-9 px-4 bg-yellow-400 text-black font-black uppercase tracking-widest rounded-lg">Transmitir agora</Button>
+                </div>
+              )}
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-3 p-4 rounded-xl border border-white/10">
+                <Input placeholder="Modelo (65/55)" value={inut.modelo} onChange={e => setInut({ ...inut, modelo: e.target.value })} className="bg-black/40 border-white/20 text-white h-10 rounded-lg" />
+                <Input placeholder="Série" type="number" value={inut.serie} onChange={e => setInut({ ...inut, serie: e.target.value })} className="bg-black/40 border-white/20 text-white h-10 rounded-lg" />
+                <Input placeholder="Nº inicial" type="number" value={inut.numeroInicial} onChange={e => setInut({ ...inut, numeroInicial: e.target.value })} className="bg-black/40 border-white/20 text-white h-10 rounded-lg" />
+                <Input placeholder="Nº final" type="number" value={inut.numeroFinal} onChange={e => setInut({ ...inut, numeroFinal: e.target.value })} className="bg-black/40 border-white/20 text-white h-10 rounded-lg" />
+                <Input placeholder="Justificativa (15+ caracteres)" value={inut.justificativa} onChange={e => setInut({ ...inut, justificativa: e.target.value })} className="bg-black/40 border-white/20 text-white h-10 rounded-lg md:col-span-1" />
+                <Button type="button" variant="outline" onClick={inutilizarFaixa} className="h-10 border-orange-500/40 text-orange-300 font-black uppercase tracking-widest rounded-lg">Inutilizar faixa</Button>
+              </div>
               {isLoadingHistory ? (
                 <div className="flex justify-center p-12"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
               ) : (
@@ -878,17 +1038,24 @@ export default function FiscalConfig() {
                           <TableCell>
                             <Badge className={
                               doc.status === "authorized" ? "bg-primary/20 text-primary border-primary/20" :
+                              doc.status === "contingency_pending" ? "bg-yellow-500/20 text-yellow-300 border-yellow-500/20" :
                               (doc.status === "simulated" || doc.status === "simulation") ? "bg-blue-500/20 text-blue-400 border-blue-500/20" :
                               "bg-red-500/20 text-red-500 border-red-500/20"
                             }>
                               {doc.status === "authorized" ? "AUTORIZADO" :
+                               doc.status === "contingency_pending" ? "CONTINGÊNCIA" :
+                               doc.status === "cancelled" ? "CANCELADO" :
+                               doc.status === "denied" ? "DENEGADO" :
+                               doc.status === "pending_consulta" ? "CONSULTAR" :
                                (doc.status === "simulated" || doc.status === "simulation") ? "SIMULADO" : "REJEITADO"}
                             </Badge>
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex justify-end gap-2">
-                              <Button size="icon" variant="outline" className="h-8 w-8 border-white/10 hover:bg-primary hover:text-black"><Eye className="w-4 h-4" /></Button>
-                              <Button size="icon" variant="outline" className="h-8 w-8 border-white/10 hover:bg-primary hover:text-black"><Download className="w-4 h-4" /></Button>
+                              <Button size="sm" variant="outline" title="Consultar protocolo na SEFAZ" onClick={() => consultarDoc(doc)} className="h-8 border-white/10 hover:bg-primary hover:text-black text-[10px] font-black uppercase">Consultar</Button>
+                              {doc.status === "authorized" && (
+                                <Button size="sm" variant="outline" title="Cancelar por evento SEFAZ" onClick={() => cancelarDoc(doc)} className="h-8 border-red-500/40 text-red-300 hover:bg-red-500 hover:text-white text-[10px] font-black uppercase">Cancelar</Button>
+                              )}
                             </div>
                           </TableCell>
                         </TableRow>

@@ -1,7 +1,7 @@
 import { mcpResourceUrl } from "./cloud-run-url.js";
 import type { Express } from "express";
 import { createServer, type Server } from "http";
-import { DatabaseStorage, storage } from "./storage";
+import { DatabaseStorage, storage, isStockExpired } from "./storage";
 import { api } from "../shared/routes";
 import { z } from "zod";
 import { 
@@ -22,7 +22,7 @@ const MemoryStore = createMemoryStore(session);
 import { WebSocketServer, WebSocket } from "ws";
 import passport from "passport";
 import { Strategy as LocalStrategy } from "passport-local";
-import { scrypt, randomBytes, timingSafeEqual } from "crypto";
+import { scrypt, randomBytes, timingSafeEqual, createHash } from "crypto";
 import { promisify } from "util";
 import multer from "multer";
 import path from "path";
@@ -36,6 +36,7 @@ import { registerTerminalRoutes } from "./terminal/index.js";
 import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
 import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
 import { registerCashierRoutes, validateSaleAgainstConfig } from "./cashier-sqlite";
+import { registerFinanceiroRoutes } from "./financeiro";
 
 const uploadStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: any) => {
@@ -113,14 +114,29 @@ function hasAdminRole(user: any): boolean {
 }
 
 function hasOwnerRole(user: any): boolean {
-  return normalizeRole(user) === "owner" || user?.__masterAccessAuthorized === true;
+  return isMasterAccount(user) || user?.__masterAccessAuthorized === true;
 }
 
+// AUDITORIA 18/12 lote-seguranca: "owner" é papel DO TENANT (dono da própria
+// empresa), nunca dono do sistema. Só usernames-raiz configurados são master;
+// sem isso qualquer tenant hibernava/apagava empresa alheia e furava o RBAC.
+const SYSTEM_OWNER_USERNAMES = new Set(
+  String(process.env.AURA_SYSTEM_OWNER_USERNAMES || "skelletu,orquideas")
+    .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+);
 function isMasterAccount(user: any): boolean {
-  return (
-    normalizeRole(user) === "owner" ||
-    String(user?.username || "").trim().toLowerCase() === "skelletu"
-  );
+  return SYSTEM_OWNER_USERNAMES.has(String(user?.username || "").trim().toLowerCase());
+}
+function enterpriseScope(user: any): number | null {
+  if (isMasterAccount(user) || user?.__masterAccessAuthorized === true) return null; // null = todas (só sistema)
+  const id = Number(user?.enterpriseId || 0);
+  return Number.isSafeInteger(id) && id > 0 ? id : -1; // -1 = sem empresa: nada
+}
+function inEnterpriseScope(row: any, scope: number | null): boolean {
+  if (scope === null) return true;
+  const rowEnterprise = row?.enterpriseId ?? row?.enterprise_id;
+  // Legado sem enterprise_id é fail-closed p/ tenant (só sistema enxerga até backfill).
+  return rowEnterprise != null && Number(rowEnterprise) === scope;
 }
 
 const ACCOUNT_MODULE_KEYS = ["dashboard","cashier","finance","reports","inventory","fiscal","labels","monitoring","timeclock","master","account_branches","settings","marketing","variable_income"];
@@ -129,7 +145,9 @@ function defaultSqlitePermissions(role: string): Record<string, Record<string, b
   const permissions: any = Object.fromEntries(ACCOUNT_MODULE_KEYS.map((module) => [module,Object.fromEntries(ACCOUNT_ACTION_KEYS.map((action) => [action,false]))]));
   const normalized = String(role || "").toLowerCase();
   if (normalized === "owner") {
-    for (const module of ACCOUNT_MODULE_KEYS) permissions[module] = Object.fromEntries(ACCOUNT_ACTION_KEYS.map((action) => [action,true]));
+    // Owner do tenant: tudo na PRÓPRIA empresa, exceto master/ramificação.
+    for (const module of ACCOUNT_MODULE_KEYS.filter((m) => !["master","account_branches"].includes(m)))
+      permissions[module] = Object.fromEntries(ACCOUNT_ACTION_KEYS.map((action) => [action,true]));
   } else if (normalized === "admin") {
     for (const module of ACCOUNT_MODULE_KEYS.filter((module) => !["master","account_branches"].includes(module))) {
       permissions[module] = {view:true,create:true,edit:true,delete:true,approve:true,administer:false};
@@ -152,9 +170,24 @@ function parseSqlitePermissions(value: any, role: string): Record<string, any> {
   } catch {}
   return defaultSqlitePermissions(role);
 }
-function moduleForApiPath(pathname: string): string | null {
+function moduleForApiPath(pathname: string, method = "GET"): string | null {
   const p = String(pathname || "").split("?")[0];
-  if (p === "/api/auth/me" || p === "/api/auth/logout") return null;
+  const m = String(method || "GET").toUpperCase();
+  // Self-service explícito (sessão, sem módulo): nunca prefixo genérico.
+  if (p === "/api/user" || p === "/api/auth/me" || p === "/api/auth/logout" ||
+      p === "/api/auth/login" || p === "/api/auth/change-password" ||
+      p === "/api/auth/authorize-master" || p === "/api/auth/sessions" ||
+      /^\/api\/auth\/sessions\/[^/]+$/.test(p) ||
+      p === "/api/platform-state" || p === "/api/hibernation" ||
+      p === "/api/hibernation/activity" ||
+      (m === "POST" && p === "/api/runtime/event") ||
+      (m === "GET" && p === "/api/my-enterprises") ||
+      (m === "PUT" && /^\/api\/my-enterprises\/\d+\/select$/.test(p))) return null;
+  if (p === "/api/my-enterprises") return "master"; // criar empresa: só sistema
+  if (p.startsWith("/api/diag") || p.startsWith("/api/universal")) return "monitoring";
+  if (p.startsWith("/api/mcp/compatibility")) return "master";
+  if (p.startsWith("/api/windows")) return "settings";
+  if (p.startsWith("/api/menu/search") || p.startsWith("/api/menu")) return "cashier";
   if (p.startsWith("/api/admin/account-branches")) return "account_branches";
   if (p.startsWith("/api/admin/monitoring")) return "monitoring";
   if (p.startsWith("/api/marketing")) return "marketing";
@@ -174,13 +207,18 @@ function moduleForApiPath(pathname: string): string | null {
   if (p.startsWith("/api/database") || p.startsWith("/api/db") || p.startsWith("/api/backup") || p.startsWith("/api/google-drive")) return "master";
   if (p.startsWith("/api/runtime") || p.startsWith("/api/observability") || p.startsWith("/api/audit")) return "monitoring";
   if (p.startsWith("/api/admin")) return "master";
-  return null;
+  // AUDITORIA 18/12: fail-closed. Rota /api não mapeada NÃO é pública p/
+  // autenticado comum; allowlist explícita abaixo, resto exige master.
+  if (p === "/api/health" || p === "/api/ready" || p === "/api/runtime/status" ||
+      p.startsWith("/api/public/") || p === "/api/download/app" ||
+      p === "/api/login" || p === "/api/logout") return null;
+  return "__unmapped__";
 }
 function actionForApiRequest(method: string, pathname: string): string {
   const p = String(pathname || "").toLowerCase();
   if (method === "DELETE" && p.includes("/suspended-sales/")) return "edit";
   if (/\/(cancel|cancelar)(\/|$)/.test(p)) return "administer";
-  if (/(approve|review|authorize|emitir|emit-fiscal|suspend|reactivate|restore)/.test(p)) return "approve";
+  if (/(approve|review|authorize|emitir|emit-fiscal|suspend|reactivate|restore|settle|reverse)/.test(p)) return "approve";
   if (method === "GET" || method === "HEAD") return "view";
   if (method === "DELETE") return "delete";
   if (method === "POST") return "create";
@@ -265,7 +303,56 @@ import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";
 import { db, dbLocal, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
 import { insertFiscalSettingsSchema } from "../shared/schema";
 import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive, requestDurableCheckpoint } from "./googleDriveBackup";
-import { queueDurableRow, queueDurableRows, flushDurableRows, getDurabilityStatus } from "./durability";
+import { queueDurableRow, queueDurableRows, flushDurableRows, getDurabilityStatus, assertDurableWritable } from "./durability";
+
+// ─── Estoque: unidade canônica e durabilidade ───────────────────────────────
+// Banco: quantity/min_stock em unidade-base inteira (un, ou GRAMAS p/ kg —
+// igual ao item de venda). API/tela: kg decimal (3 casas) ou unidades.
+// Toda mutação de estoque: assertDurableWritable (fail-closed) -> muta ->
+// queue linhas+histórico -> flushDurableRows (commit Neon) -> só então 200.
+const isKgUnit = (unit: any) => String(unit || "").trim().toLowerCase() === "kg";
+function toBaseQuantity(value: any, unit: any, allowZero = false): number {
+  const n = Number(String(value).replace(",", "."));
+  const base = isKgUnit(unit) ? Math.round(n * 1000) : n;
+  if (!Number.isFinite(n) || !Number.isSafeInteger(base) || base < 0 || (!allowZero && base === 0))
+    throw Object.assign(new Error(isKgUnit(unit)
+      ? "Quantidade inválida: informe kg com até 3 casas (gramas), maior que zero."
+      : "Quantidade inválida: informe unidades inteiras, maior que zero."), { status: 400, code: "STOCK_INVALID" });
+  return base;
+}
+const fromBaseQuantity = (value: any, unit: any) =>
+  value == null ? value : isKgUnit(unit) ? Math.round(Number(value)) / 1000 : Number(value);
+const presentProduct = (prod: any) => !prod ? prod : {
+  ...prod,
+  minStock: fromBaseQuantity(prod.minStock, prod.unit),
+  ...(prod.totalQuantity !== undefined ? { totalQuantity: fromBaseQuantity(prod.totalQuantity, prod.unit) } : {}),
+  ...(prod.availableQuantity !== undefined ? { availableQuantity: fromBaseQuantity(prod.availableQuantity, prod.unit) } : {}),
+  ...(prod.expiredQuantity !== undefined ? { expiredQuantity: fromBaseQuantity(prod.expiredQuantity, prod.unit) } : {}),
+  ...(prod.matchedBatch ? { matchedBatch: presentBatch(prod.matchedBatch, prod.unit) } : {}),
+};
+const presentBatch = (batch: any, unit: any) => !batch ? batch : {
+  ...batch, quantity: fromBaseQuantity(batch.quantity, unit), expired: isStockExpired(batch.expiryDate),
+};
+const presentInventory = (item: any) => !item ? item : {
+  ...item, quantity: fromBaseQuantity(item.quantity, item.unit),
+  minStock: fromBaseQuantity(item.minStock, item.unit), expired: isStockExpired(item.expiryDate),
+};
+const presentStockLog = (log: any, unit: any) => ({ ...log, quantity: fromBaseQuantity(log.quantity, unit) });
+function queueLatestStockLog(table: "batch_logs" | "inventory_logs", whereSql: string, params: any[]) {
+  queueDurableRows(table, `id=(SELECT MAX(id) FROM ${table} WHERE ${whereSql})`, params);
+}
+async function confirmStockDurable(reason: string) {
+  await flushDurableRows(); // 503 via catch se Neon não confirmar
+  requestDurableCheckpoint(reason);
+}
+const stockErrStatus = (err: any, fallback = 500) =>
+  err?.code === "DURABILITY_NOT_CONFIRMED" || /\[DURABILITY\]/.test(String(err?.message || "")) ? 503 : (err?.status || fallback);
+const PRODUCT_FIELDS = ["name","brand","category","flavor","unit","weight","description","imageUrl","salePriceUnit","emLiquidacao","ncm","cfop","codigoBalanca","codigoProduto"];
+const BATCH_FIELDS = ["sku","variantName","barcode","batchNumber","supplierCode","supplier","costPriceUnit","salePriceUnit"];
+const INVENTORY_FIELDS = ["itemId","itemType","customName","unit","itemsPerUnit","barcode","codigoBalanca","imageUrl","rotation","imageScale","ncm","cfop"];
+const pickFields = (body: any, fields: string[]) =>
+  Object.fromEntries(fields.filter((f) => body?.[f] !== undefined).map((f) => [f, body[f]]));
+
 import {
   tickets, users, fiscalSettings,
   products, batches, batchLogs, cashRegisters, sales, saleItems, payments, transactions
@@ -421,6 +508,41 @@ export class TursoSessionStore extends session.Store {
       args: [JSON.stringify(sess), this.expiry(sess), sid],
     }).then(() => callback?.(null)).catch((error: any) => callback?.(error));
   }
+}
+
+// AUDITORIA 18/12 lote-seguranca: migração idempotente enterprise_id +
+// idempotency_key no SQLite autoritativo. Backfill só quando inequívoco
+// (empresa única) ou por relação (lote→produto, log→lote/estoque); legado
+// ambíguo fica NULL e fail-closed p/ tenant até atribuição manual do master.
+function ensureSecuritySchema() {
+  const cols = (table: string) => (localSqlite.exec(`PRAGMA table_info("${table}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
+  const addCol = (table: string, col: string, ddl: string) => {
+    try { if (cols(table).length && !cols(table).includes(col)) localSqlite.run(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`); } catch (e:any) { console.error("[SECURITY-SCHEMA]", table, col, e?.message); }
+  };
+  for (const table of ["products","batches","inventory","inventory_logs","inventory_restocks","batch_logs","stock_snapshots","nfce"])
+    addCol(table, "enterprise_id", "enterprise_id INTEGER");
+  addCol("sales", "idempotency_key", "idempotency_key TEXT");
+  addCol("sales", "idempotency_request_hash", "idempotency_request_hash TEXT");
+  try { localSqlite.run("DROP INDEX IF EXISTS sales_idempotency_key_unique"); } catch {}
+  try { localSqlite.run("CREATE UNIQUE INDEX IF NOT EXISTS sales_enterprise_idempotency_unique ON sales(enterprise_id,idempotency_key) WHERE idempotency_key IS NOT NULL"); } catch {}
+  try {
+    const ents = localSqlite.exec("SELECT id FROM enterprises")[0]?.values ?? [];
+    if (ents.length === 1) {
+      const only = Number(ents[0][0]);
+      for (const table of ["products","batches","inventory","inventory_logs","inventory_restocks","batch_logs","stock_snapshots"])
+        try { localSqlite.run(`UPDATE "${table}" SET enterprise_id=? WHERE enterprise_id IS NULL`, [only]); } catch {}
+    }
+    try { localSqlite.run("UPDATE batches SET enterprise_id=(SELECT enterprise_id FROM products WHERE products.id=batches.product_id) WHERE enterprise_id IS NULL"); } catch {}
+    try { localSqlite.run("UPDATE batch_logs SET enterprise_id=(SELECT enterprise_id FROM batches WHERE batches.id=batch_logs.batch_id) WHERE enterprise_id IS NULL"); } catch {}
+    try { localSqlite.run("UPDATE inventory_logs SET enterprise_id=(SELECT enterprise_id FROM inventory WHERE inventory.id=inventory_logs.inventory_id) WHERE enterprise_id IS NULL"); } catch {}
+    try { localSqlite.run("UPDATE inventory_restocks SET enterprise_id=(SELECT enterprise_id FROM inventory WHERE inventory.id=inventory_restocks.inventory_id) WHERE enterprise_id IS NULL"); } catch {}
+    try { localSqlite.run("UPDATE nfce SET enterprise_id=(SELECT enterprise_id FROM sales WHERE sales.id=nfce.sale_id) WHERE enterprise_id IS NULL"); } catch {}
+    // Inferência inequívoca por uso real: lote/estoque só entra se TODAS as
+    // vendas/logs apontam para uma única empresa; ambíguo continua NULL.
+    try { localSqlite.run(`UPDATE batches SET enterprise_id=(SELECT MIN(s.enterprise_id) FROM sale_items si JOIN sales s ON s.id=si.sale_id WHERE si.item_id=500000+batches.id AND s.enterprise_id IS NOT NULL) WHERE enterprise_id IS NULL AND (SELECT COUNT(DISTINCT s.enterprise_id) FROM sale_items si JOIN sales s ON s.id=si.sale_id WHERE si.item_id=500000+batches.id AND s.enterprise_id IS NOT NULL)=1`); } catch {}
+    try { localSqlite.run(`UPDATE inventory SET enterprise_id=(SELECT MIN(s.enterprise_id) FROM sale_items si JOIN sales s ON s.id=si.sale_id WHERE si.item_id=10000+inventory.id AND s.enterprise_id IS NOT NULL) WHERE enterprise_id IS NULL AND (SELECT COUNT(DISTINCT s.enterprise_id) FROM sale_items si JOIN sales s ON s.id=si.sale_id WHERE si.item_id=10000+inventory.id AND s.enterprise_id IS NOT NULL)=1`); } catch {}
+    try { localSqlite.run("UPDATE products SET enterprise_id=(SELECT MIN(enterprise_id) FROM batches WHERE batches.product_id=products.id AND enterprise_id IS NOT NULL) WHERE enterprise_id IS NULL AND (SELECT COUNT(DISTINCT enterprise_id) FROM batches WHERE batches.product_id=products.id AND enterprise_id IS NOT NULL)=1"); } catch {}
+  } catch (e:any) { console.error("[SECURITY-SCHEMA] backfill", e?.message); }
 }
 
 export async function registerRoutes(
@@ -590,10 +712,23 @@ export async function registerRoutes(
   });
 
   // SQLite is the source of truth for account status and module permissions.
+  ensureSecuritySchema();
   localSqlite.exec("CREATE TABLE IF NOT EXISTS aura_account_controls(user_id INTEGER PRIMARY KEY,status TEXT NOT NULL DEFAULT 'active',permissions TEXT NOT NULL DEFAULT '{}',updated_by INTEGER,updated_at INTEGER NOT NULL DEFAULT 0)");
   app.use((req: any, res: any, next: any) => {
-    if (!req.isAuthenticated?.() || !req.user) return next();
+    const method = String(req.method || "GET").toUpperCase();
+    const pathOnly = String(req.path || "");
+    // Fail-closed também p/ anônimo: só allowlist pública explícita passa sem
+    // sessão (cardápio/fila do cliente, login, health, download, hibernação).
+    const publicApi =
+      (method === "GET" && ["/api/health","/api/ready","/api/runtime/status","/api/download/app","/api/hibernation","/api/services","/api/queue/state","/api/categories","/api/menu-items"].includes(pathOnly)) ||
+      (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
+    if (pathOnly.startsWith("/api/") && publicApi) return next();
+    if (!req.user) {
+      if (pathOnly.startsWith("/api/")) return res.status(401).json({code:"UNAUTHENTICATED",message:"Unauthorized"});
+      return next();
+    }
     const user = req.user as any;
+    if (req.auroraOperator || req.mcpClaims) { user.__scopedAdminAuthorized = true; user.__rbacChecked = `${method} ${pathOnly}`; return next(); }
     if (isMasterAccount(user)) {
       user.accountStatus = "active";
       return next();
@@ -604,19 +739,35 @@ export async function registerRoutes(
       const permissions = parseSqlitePermissions(row?.[1], normalizeRole(user));
       user.accountStatus = status;
       user.permissions = permissions;
-      if (status === "suspended" && req.path !== "/api/auth/me" && req.path !== "/api/auth/logout") {
+      if (status === "suspended" && !["/api/user","/api/auth/me","/api/auth/logout"].includes(req.path)) {
         return res.status(403).json({code:"ACCOUNT_SUSPENDED",message:"Conta suspensa. Procure a conta master."});
       }
       if (user.__masterAccessAuthorized === true) return next();
-      const module = moduleForApiPath(req.path);
+      const module = moduleForApiPath(req.path, method);
       if (!module) return next();
-      if (/\/(cancel|cancelar)(\/|$)/i.test(req.path) && !isMasterAccount(user)) {
-        return res.status(403).json({code:"MASTER_PASSWORD_REQUIRED",requiresMasterAuthorization:true,message:"Esta ação exige autorização temporária da Conta Mestre."});
+      if (module === "__unmapped__" || module === "master" || module === "account_branches") {
+        // Master/ramificação/unmapped: só dono do SISTEMA, owner de tenant não.
+        return res.status(403).json({code:"SYSTEM_OWNER_REQUIRED",module,message:"Esta operação é exclusiva da conta master do sistema."});
       }
-      const action = actionForApiRequest(String(req.method || "GET").toUpperCase(), req.path);
+      const action = actionForApiRequest(method, req.path);
+      // Cancelar venda da PRÓPRIA empresa: admin/owner do tenant ou grant
+      // approve/administer do módulo — não exige dono do sistema.
+      if (/\/(cancel|cancelar)(\/|$)/i.test(req.path)) {
+        const grant = permissions?.[module] || {};
+        if (!(hasAdminRole(user) || grant.approve === true || grant.administer === true || grant.access === "full")) {
+          return res.status(403).json({code:"MASTER_PASSWORD_REQUIRED",requiresMasterAuthorization:true,message:"Cancelar exige administrador da empresa ou autorização temporária da Conta Mestre."});
+        }
+        user.__scopedAdminAuthorized = true;
+        user.__rbacChecked = `${method} ${pathOnly}`;
+        return next();
+      }
       if (!sqlitePermissionAllows(permissions, module, action)) {
         return res.status(403).json({code:"MODULE_PERMISSION_DENIED",module,action,message:"Sua conta não possui permissão para esta operação."});
       }
+      // Scoped-admin só p/ approve/administer: view/create não vira admin.
+      user.__scopedAdminAuthorized = action === "approve" || action === "administer" ||
+        permissions?.[module]?.administer === true || permissions?.[module]?.access === "full";
+      user.__rbacChecked = `${method} ${pathOnly}`;
       return next();
     } catch (error: any) {
       console.error("[ACCOUNT-CONTROL] SQLite permission validation failed:", error?.message || error);
@@ -628,6 +779,7 @@ export async function registerRoutes(
   registerAccountBranchesSqliteRoutes(app);
   registerMarketingSqliteRoutes(app);
   registerCashierRoutes(app);
+  registerFinanceiroRoutes(app, isAuthenticated); // contas/DRE/fluxo/CSV (server/financeiro.ts)
 
   passport.use(
     new LocalStrategy(async (username, password, done) => {
@@ -705,7 +857,7 @@ export async function registerRoutes(
   app.post("/api/labels/print", async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     const user = req.user as any;
-    if (!isSystemOwner(user) && !(isIsolatedQaRuntime && hasAdminRole(user))) {
+    if (!hasAdminRole(user) && !sqlitePermissionAllows(user.permissions || {}, "labels", "create")) {
       return res.status(403).json({ error: "Acesso negado" });
     }
 
@@ -724,7 +876,7 @@ export async function registerRoutes(
   app.get("/api/labels/status", async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     const user = req.user as any;
-    if (!isSystemOwner(user)) {
+    if (!hasAdminRole(user) && !sqlitePermissionAllows(user.permissions || {}, "labels", "view")) {
       return res.status(403).json({ error: "Acesso negado" });
     }
 
@@ -747,9 +899,9 @@ export async function registerRoutes(
     to: end ? Math.floor(Date.parse(end + "T23:59:59.999-03:00") / 1000) : null,
   });
   app.get("/api/financial/cogs", isAuthenticated, async (req: any, res: any) => {
-    const user=req.user as any; if(!hasAdminRole(user)) return res.status(403).json({message:"Acesso restrito à gestão."});
+    const user=req.user as any; // gate = RBAC finance:view (middleware); admin não é requisito
     const { from, to } = dayBoundsSec(String(req.query.start||""), String(req.query.end||""));
-    const where=["s.status='completed'"]; const params:any[]=[];
+    const where=["s.status='completed'"]; const params:any[]=[]; const cogsScope=enterpriseScope(user); if(cogsScope!==null){where.push("s.enterprise_id=?");params.push(cogsScope);}
     // created_at pode estar em segundos (drizzle timestamp) ou ms (legado):
     // normaliza dividindo por 1000 quando o valor é grande demais p/ segundos.
     const norm="(CASE WHEN typeof(s.created_at)='text' THEN CAST(strftime('%s',s.created_at) AS INTEGER) WHEN s.created_at > 100000000000 THEN s.created_at/1000 ELSE s.created_at END)";
@@ -757,18 +909,20 @@ export async function registerRoutes(
     if(to){params.push(to);where.push(norm+" <= ?");}
     try{
       const row=localRows("SELECT (SELECT COALESCE(SUM(s.total_amount),0) FROM sales s WHERE "+where.join(" AND ")+") revenue,(SELECT COALESCE(SUM(si.cost_total),0) FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND ")+") cogs,(SELECT COUNT(*) FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND ")+") tracked_items",[...params,...params,...params])[0]||{};
-      const stock=localRows("SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(cost_price_unit,'unit'))='package' THEN quantity*cost_price/MAX(COALESCE(package_quantity,1),0.000001) ELSE quantity*cost_price END),0) v FROM batches WHERE quantity>0")[0]||{};
-      const legacy=localRows("SELECT COALESCE(SUM(quantity*cost_price),0) v FROM inventory WHERE quantity>0")[0]||{};
+      const stock=localRows("SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(b.cost_price_unit,'unit'))='package' THEN b.quantity*b.cost_price/MAX(COALESCE(b.package_quantity,1),0.000001)/(CASE WHEN lower(p.unit)='kg' THEN 1000 ELSE 1 END) WHEN lower(p.unit)='kg' THEN b.quantity*b.cost_price/1000 ELSE b.quantity*b.cost_price END),0) v FROM batches b JOIN products p ON p.id=b.product_id WHERE b.quantity>0"+(cogsScope!==null?" AND b.enterprise_id="+Number(cogsScope):""))[0]||{};
+      const legacy=localRows("SELECT COALESCE(SUM(CASE WHEN lower(unit)='kg' THEN quantity*cost_price/1000 ELSE quantity*cost_price END),0) v FROM inventory WHERE quantity>0"+(cogsScope!==null?" AND enterprise_id="+Number(cogsScope):""))[0]||{};
       return res.json({revenue:Number(row.revenue||0),salesGross:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0),inventoryValue:Math.round(Number(stock.v||0)+Number(legacy.v||0)),source:"sqlite-local"});
     }catch(e:any){console.error("[COGS]",e?.message||e);return res.status(500).json({message:"Falha ao calcular lucro bruto."});}
   });
   app.get("/api/audit/events", isAuthenticated, async (req: any, res: any) => {
     const user = req.user as any;
-    if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito à gestão." });
+    // gate = RBAC monitoring:view (middleware); escopo de empresa abaixo.
+    const auditScope = enterpriseScope(user);
     // Auditoria local: audit_events do SQLite (occurred_at em ms; registros
     // legados em segundos são normalizados). Sem Neon no caminho de leitura.
     try { localSqlite.exec("CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, enterprise_id INTEGER, actor_user_id INTEGER, action TEXT NOT NULL, module TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, status TEXT NOT NULL DEFAULT 'active', occurred_at INTEGER NOT NULL, details TEXT, old_data TEXT, new_data TEXT, ip_address TEXT, user_agent TEXT)"); } catch {}
     const params:any[]=[]; const where:string[]=[];
+    if (auditScope !== null) { where.push("enterprise_id=?"); params.push(auditScope); }
     const occ="(CASE WHEN occurred_at < 100000000000 THEN occurred_at*1000 ELSE occurred_at END)";
     const add=(part:string,value:any)=>{params.push(value);where.push(part);};
     if(req.query.start) add(occ+" >= ?", Date.parse(String(req.query.start)+"T00:00:00-03:00"));
@@ -789,7 +943,8 @@ export async function registerRoutes(
       // real (vendas/transações/estoque), sintetiza eventos legados em vez
       // de mostrar "nenhum evento" com a plataforma cheia de registros.
       if(rows.length===0 && !q){
-        const legacy=localRows("SELECT 'sales' entityType, id entityId, 'legacy_create' action, 'caixa' module, status, (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) occurredAt FROM sales UNION ALL SELECT 'transactions', id, 'legacy_create', 'financeiro', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM transactions UNION ALL SELECT 'products', id, 'legacy_create', 'estoque', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM products ORDER BY occurredAt DESC LIMIT "+limit);
+        const legacyWhere = auditScope !== null ? " WHERE enterprise_id=" + Number(auditScope) : "";
+        const legacy=localRows("SELECT 'sales' entityType, id entityId, 'legacy_create' action, 'caixa' module, status, (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) occurredAt FROM sales"+legacyWhere+" UNION ALL SELECT 'transactions', id, 'legacy_create', 'financeiro', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM transactions"+legacyWhere+" UNION ALL SELECT 'products', id, 'legacy_create', 'estoque', 'active', (CASE WHEN created_at < 100000000000 THEN created_at*1000 ELSE created_at END) FROM products"+legacyWhere+" ORDER BY occurredAt DESC LIMIT "+limit);
         rows=legacy.map((r:any,i:number)=>({id:-(i+1),enterpriseId:null,actorUserId:null,details:"Registro operacional (auditoria legada)",oldData:null,newData:null,ipAddress:null,userAgent:null,...r}));
         const mod=String(req.query.module||"").trim();
         if(mod) rows=rows.filter((r:any)=>r.module===mod);
@@ -2196,78 +2351,40 @@ export async function registerRoutes(
   });
 
   async function isAuthenticated(req: any, res: any, next: any) {
-    if (!req.isAuthenticated()) return res.status(401).json({ message: "Unauthorized" });
+    if (!req.isAuthenticated() && !req.user) return res.status(401).json({ message: "Unauthorized" });
     const user = req.user as any;
-    // This flag is request-scoped. It allows legacy route-level admin guards to
-    // coexist with the granular Neon RBAC check below without granting global
-    // administrator privileges to subordinate accounts.
-    user.__scopedAdminAuthorized = false;
-    if (isSystemOwner(user)) {
+    if (!user) return res.status(401).json({ message: "Unauthorized" });
+    if (isSystemOwner(user) || user.__masterAccessAuthorized === true || req.auroraOperator || req.mcpClaims) {
       if (req.method !== "GET" && typeof auditAccountAction === "function") await auditAccountAction(req, Number(user.id), "module.master.mutation", { path:String(req.path || "") });
       return next();
     }
-    // A valid master password temporarily elevates only this authenticated session.
-    // Keep account suspension checks in the earlier global middleware.
-    if (user.__masterAccessAuthorized === true) {
-      if (req.method !== "GET" && typeof auditAccountAction === "function") {
-        await auditAccountAction(req, Number(user.id), "module.master_override.mutation", { path:String(req.path || "") });
-      }
-      return next();
-    }
-
     const path = String(req.path || "");
     const method = String(req.method || "GET").toUpperCase();
-    const module = path.startsWith("/api/renda-variavel") ? "variable_income"
-      : path.startsWith("/api/admin/monitoring") ? "monitoring"
-      : path.startsWith("/api/admin/account-branches") || path.startsWith("/api/admin/register-barber") ? "account_branches"
-      : path.startsWith("/api/admin/time-clock") || path.startsWith("/api/time-clock") || path.startsWith("/api/auth/register-fingerprint") ? "timeclock"
-      : path.startsWith("/api/fiscal") ? "fiscal"
-      : path.startsWith("/api/inventory") || path.startsWith("/api/products") || path.startsWith("/api/batches") ? "inventory"
-      : path.startsWith("/api/cash-register") || path.startsWith("/api/sales") ? "cashier"
-      : path.startsWith("/api/transactions") ? "finance"
-      : path.startsWith("/api/marketing") ? "marketing"
-      : path.startsWith("/api/labels") ? "labels"
-      : path.startsWith("/api/my-enterprises") || path.startsWith("/api/settings") || path.startsWith("/api/backup") || path.startsWith("/api/windows") ? "settings"
-      : path.startsWith("/api/services") || path.startsWith("/api/queue") ? "dashboard"
-      : null;
+    // Middleware global (SQLite autoritativo) já validou este request:
+    // não revalidar no Neon (réplica fora não pode derrubar grant válido).
+    if (user.__rbacChecked === `${method} ${path}`) return next();
+    const module = moduleForApiPath(path, method);
     if (!module) return next();
-    if (!neonPool || !neonOperational) return process.env.NODE_ENV === "production" && !isIsolatedQaRuntime ? res.status(503).json({ message: "Validação de permissões indisponível; acesso bloqueado por segurança." }) : next();
-
-    const isApprovalAction = ["/cancel", "/emit-fiscal", "/emitir", "/approve", "/restore"].some((part) => path.includes(part));
-    const isPostEditAction = ["/close", "/adjust", "/deduct", "/restock", "/swap-codigo", "/zero-quantities", "/settings"].some((part) => path.includes(part));
-    const action = method === "GET" ? "view" : method === "DELETE" ? "delete" : isApprovalAction ? "approve" : method === "POST" && isPostEditAction ? "edit" : method === "POST" ? "create" : "edit";
-    try {
-      const result = await neonPool.query("SELECT status,permissions FROM aura_account_controls WHERE user_id=$1",[Number(user.id)]);
-      const control = result.rows[0];
-      if (control?.status === "suspended") return res.status(403).json({ message: "Conta suspensa. Procure o administrador." });
-      let allowed = false;
-      if (control?.permissions) {
-        const grant = control.permissions[module] || {};
-        if (grant.access === "none") allowed = false;
-        else if (grant.access === "view") allowed = action === "view";
-        else if (grant.access === "full") allowed = true;
-        else allowed = grant.administer === true || grant[action] === true;
-      } else {
-        const role = String(user.role || "").toLowerCase();
-        if (role === "admin") allowed = !["master","account_branches"].includes(module);
-        else if (role === "barber") allowed = (module === "dashboard" && action === "view") || (module === "cashier" && ["view","create"].includes(action)) || (module === "timeclock" && ["view","create"].includes(action));
-      }
-      if (!allowed) return res.status(403).json({
-        code: "MASTER_PASSWORD_REQUIRED",
-        message: "Esta ação não está liberada para esta conta. Informe a senha da conta master para autorizar temporariamente.",
-        module,
-        action,
-      });
-      // Downstream handlers historically use hasAdminRole() for the same
-      // administrative endpoints. Mark only this already-authorized request so
-      // those guards do not accidentally block a valid scoped subordinate.
-      user.__scopedAdminAuthorized = true;
-      if (method !== "GET") await auditAccountAction(req, Number(user.id), `module.${module}.${action}`, { path });
-      return next();
-    } catch (error: any) {
-      console.error("[RBAC] permission check failed:", error?.message || error);
-      return res.status(503).json({ message: "Não foi possível validar as permissões da conta." });
+    if (module === "__unmapped__" || module === "master" || module === "account_branches") {
+      return res.status(403).json({ code:"SYSTEM_OWNER_REQUIRED", module, message:"Esta operação é exclusiva da conta master do sistema." });
     }
+    const action = actionForApiRequest(method, path);
+    const permissions = user.permissions || defaultSqlitePermissions(normalizeRole(user));
+    if (/\/(cancel|cancelar)(\/|$)/i.test(path)) {
+      const grant = permissions?.[module] || {};
+      if (hasAdminRole(user) || grant.approve === true || grant.administer === true || grant.access === "full") {
+        user.__scopedAdminAuthorized = true;
+        return next();
+      }
+      return res.status(403).json({ code:"MASTER_PASSWORD_REQUIRED", requiresMasterAuthorization:true, message:"Cancelar exige administrador da empresa ou autorização temporária da Conta Mestre.", module, action });
+    }
+    if (!sqlitePermissionAllows(permissions, module, action)) {
+      return res.status(403).json({ code:"MODULE_PERMISSION_DENIED", message:"Sua conta não possui permissão para esta operação.", module, action });
+    }
+    user.__scopedAdminAuthorized = action === "approve" || action === "administer" ||
+      permissions?.[module]?.administer === true || permissions?.[module]?.access === "full";
+    if (method !== "GET" && typeof auditAccountAction === "function") await auditAccountAction(req, Number(user.id), `module.${module}.${action}`, { path });
+    return next();
   }
 
   // Renda Variável: terminal nativo (server/terminal) substituiu o iframe
@@ -2293,47 +2410,64 @@ export async function registerRoutes(
     res.send("<html><body style='background:black;color:white;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;'>Conectando ao stream do Windows...</body></html>");
   });
 
-  // AUDITORIA 18/12 P0 (main 178e301): nunca devolver segredo fiscal (PFX/senha/CSC).
-  const maskFiscalSecrets = (v: any) => v ? { ...v, certificadoA1: v.certificadoA1 ? "***" : v.certificadoA1, certificadoSenha: v.certificadoSenha ? "***" : v.certificadoSenha, cscToken: v.cscToken ? "***" : v.cscToken, hasCertificadoA1: Boolean(v.certificadoA1), hasCscToken: Boolean(v.cscToken) } : v;
-  app.get("/api/fiscal/settings", isAuthenticated, async (req, res) => {
+  // ─── Fiscal (lote fiscal 18/12/2026, main 29c0e3a) ────────────────────────
+  // Segredo fiscal (PFX/senha/CSC) nunca volta p/ o cliente: só máscara +
+  // metadados do certificado. Upload do A1 é rota própria com validação.
+  const maskFiscalSecrets = (v: any) => v ? {
+    ...v,
+    certificadoA1: v.certificadoA1 ? "***" : v.certificadoA1,
+    certificadoSenha: v.certificadoSenha ? "***" : v.certificadoSenha,
+    cscToken: v.cscToken ? "***" : v.cscToken,
+    hasCertificadoA1: Boolean(v.certificadoA1), hasCscToken: Boolean(v.cscToken),
+    certificadoExpirado: v.certificadoValidade ? new Date(v.certificadoValidade).getTime() < Date.now() : false,
+    certificadoDiasRestantes: v.certificadoValidade
+      ? Math.floor((new Date(v.certificadoValidade).getTime() - Date.now()) / 86400000) : null,
+  } : v;
+  const fiscalFail = (res: any, err: any) => {
+    const code = err?.code || "FISCAL_ERROR";
+    const status = code === "FISCAL_NUMBERING_UNAVAILABLE" ? 503
+      : code === "FISCAL_SEFAZ_TIMEOUT" ? 504
+      : code === "FISCAL_SEFAZ_HTTP" ? 502
+      : /NOT_CONFIGURED|CERT_|JUST|TOTAL_MISMATCH|NO_ITEMS|ENDPOINT|CSC|PROTOCOL|CONFIG_INVALID|TAX_/.test(code) ? 422
+      : 500;
+    console.error("[FISCAL]", code, err?.message);
+    return res.status(status).json({ message: err?.message || "Erro fiscal", code, cStat: err?.cStat });
+  };
+  const fiscalAdmin = (req: any, res: any) => {
     const user = req.user as any;
-    if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito" });
+    if (!hasAdminRole(user)) { res.status(403).json({ message: "Acesso restrito a administradores." }); return null; }
+    if (!Number.isSafeInteger(Number(user.enterpriseId)) || Number(user.enterpriseId) <= 0) {
+      res.status(409).json({ message: "Conta sem estabelecimento vinculado." }); return null;
+    }
+    return user;
+  };
+  const updateSaleFiscalDurable = async (saleId: number, patch: any) => {
+    await storage.updateSaleFiscal(saleId, patch);
+    queueDurableRow("sales", saleId);
+    await flushDurableRows();
+  };
+
+  app.get("/api/fiscal/settings", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
     const settings = await storage.getFiscalSettings(user.enterpriseId);
     if (!settings) {
-      // Pré-preenche com os dados já cadastrados no estabelecimento
       const enterprise = await storage.getEnterprise(user.enterpriseId);
-      const defaultSettings = {
+      const created = await storage.upsertFiscalSettings({
         enterpriseId: user.enterpriseId,
-        razaoSocial: enterprise?.name ?? "",
-        nomeFantasia: enterprise?.name ?? "",
-        cnpj: enterprise?.taxId ?? "",
-        inscricaoEstadual: "",
-        logradouro: enterprise?.address ?? "",
-        numero: "",
-        bairro: "",
-        municipio: enterprise?.city ?? "",
-        codigoIbge: "",
-        uf: enterprise?.state ?? "SP",
-        cep: "",
-        regimeTributario: "1",
-        ambiente: "homologacao",
-        simulacaoReal: false
-      };
-      const created = await storage.upsertFiscalSettings(defaultSettings as any);
+        razaoSocial: enterprise?.name ?? "", nomeFantasia: enterprise?.name ?? "",
+        cnpj: enterprise?.taxId ?? "", inscricaoEstadual: "",
+        logradouro: enterprise?.address ?? "", numero: "", bairro: "",
+        municipio: enterprise?.city ?? "", codigoIbge: "",
+        uf: enterprise?.state ?? "SP", cep: "",
+        regimeTributario: "1", ambiente: "homologacao", simulacaoReal: false,
+      } as any);
       return res.json(maskFiscalSecrets(created));
     }
-    // Se já existe mas campos estão vazios, sincroniza com dados do estabelecimento
-    // Verifica cada campo individualmente para não sobrescrever dados que o usuário preencheu manualmente
     const enterprise = await storage.getEnterprise(user.enterpriseId);
     if (enterprise) {
-      const needsSync =
-        (!settings.cnpj && enterprise.taxId) ||
-        (!settings.razaoSocial && enterprise.name) ||
-        (!settings.nomeFantasia && enterprise.name) ||
-        (!settings.logradouro && enterprise.address) ||
-        (!settings.municipio && enterprise.city) ||
-        (!settings.uf && enterprise.state);
-
+      const needsSync = (!settings.cnpj && enterprise.taxId) || (!settings.razaoSocial && enterprise.name)
+        || (!settings.nomeFantasia && enterprise.name) || (!settings.logradouro && enterprise.address)
+        || (!settings.municipio && enterprise.city) || (!settings.uf && enterprise.state);
       if (needsSync) {
         const updated = await storage.upsertFiscalSettings({
           ...settings,
@@ -2351,189 +2485,404 @@ export async function registerRoutes(
   });
 
   app.post("/api/fiscal/settings", isAuthenticated, async (req, res) => {
-    const user = req.user as any;
-    if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito" });
+    const user = fiscalAdmin(req, res); if (!user) return;
     try {
-      const enterpriseId = user.enterpriseId || 1;
-      const currentSettings = await storage.getFiscalSettings(enterpriseId);
-      
+      const enterpriseId = Number(user.enterpriseId);
+      if (!Number.isSafeInteger(enterpriseId) || enterpriseId <= 0) return res.status(409).json({ message: "Conta sem estabelecimento vinculado." });
+      const currentSettings: any = await storage.getFiscalSettings(enterpriseId);
       const incoming = { ...(req.body || {}) };
-      for (const k of ["certificadoA1","certificadoSenha","cscToken"]) if (incoming[k] === "***") delete incoming[k];
-      const dataToParse = { 
-        ...currentSettings,
-        ...incoming, 
-        enterpriseId: enterpriseId
-      };
-      
-      // Ensure specific fields have correct types for Zod
-      if (dataToParse.ultimoNumeroNfce !== undefined) dataToParse.ultimoNumeroNfce = Number(dataToParse.ultimoNumeroNfce);
-      if (dataToParse.serieNfce !== undefined) dataToParse.serieNfce = Number(dataToParse.serieNfce);
+      for (const k of ["certificadoA1", "certificadoSenha", "cscToken", "hasCertificadoA1", "hasCscToken", "certificadoExpirado", "certificadoDiasRestantes", "certificadoTitular", "certificadoValidade", "certificadoSerial"])
+        if (incoming[k] === "***" || k.startsWith("has") || k.startsWith("certificadoE") || k.startsWith("certificadoD")) delete incoming[k];
+      if (incoming.certificadoA1 || incoming.certificadoSenha)
+        return res.status(422).json({ message: "Certificado A1 só entra pela rota de upload (Fiscal > Certificado), com validação.", code: "FISCAL_CERT_UPLOAD_REQUIRED" });
+      const dataToParse: any = { ...currentSettings, ...incoming, enterpriseId };
+      for (const k of ["ultimoNumeroNfce", "serieNfce", "serieContingencia", "serieNfe", "ultimoNumeroNfe"])
+        if (dataToParse[k] !== undefined && dataToParse[k] !== null && dataToParse[k] !== "") dataToParse[k] = Number(dataToParse[k]);
+        else if (dataToParse[k] === "") dataToParse[k] = null;
       if (dataToParse.simulacaoReal !== undefined) dataToParse.simulacaoReal = !!dataToParse.simulacaoReal;
-
+      // Numeração nunca regride pela tela (reuso de número é o erro que evitamos).
+      if (currentSettings) {
+        dataToParse.ultimoNumeroNfce = Math.max(Number(currentSettings.ultimoNumeroNfce || 0), Number(dataToParse.ultimoNumeroNfce || 0));
+        dataToParse.ultimoNumeroNfe = Math.max(Number(currentSettings.ultimoNumeroNfe || 0), Number(dataToParse.ultimoNumeroNfe || 0));
+      }
+      if (dataToParse.ambiente && !["homologacao", "producao"].includes(dataToParse.ambiente))
+        return res.status(422).json({ message: "Ambiente fiscal inválido.", code: "FISCAL_CONFIG_INVALID" });
+      if (dataToParse.regimeTributario && !["1", "2", "3"].includes(String(dataToParse.regimeTributario)))
+        return res.status(422).json({ message: "Regime tributário (CRT) inválido: use 1, 2 ou 3.", code: "FISCAL_CONFIG_INVALID" });
+      if (dataToParse.taxConfig !== undefined && dataToParse.taxConfig !== null && dataToParse.taxConfig !== "") {
+        const { parseTaxConfig } = await import("./fiscal/nfce");
+        const cfg = typeof dataToParse.taxConfig === "string" ? parseTaxConfig(dataToParse) : dataToParse.taxConfig;
+        const checkAliq = (v: any, label: string) => {
+          if (v !== undefined && v !== null && (Number.isNaN(Number(v)) || Number(v) < 0 || Number(v) > 100))
+            throw Object.assign(new Error(`${label} inválida (0 a 100%).`), { code: "FISCAL_TAX_CONFIG_INVALID" });
+        };
+        checkAliq(cfg.icms?.aliquota, "Alíquota ICMS"); checkAliq(cfg.icms?.pCredSN, "pCredSN");
+        checkAliq(cfg.pis?.aliquota, "Alíquota PIS"); checkAliq(cfg.cofins?.aliquota, "Alíquota COFINS");
+        checkAliq(cfg.ipi?.aliquota, "Alíquota IPI"); checkAliq(cfg.icms?.fcpAliquota, "Alíquota FCP");
+        dataToParse.taxConfig = JSON.stringify(cfg);
+      }
       const data = insertFiscalSettingsSchema.parse(dataToParse);
       const settings = await storage.upsertFiscalSettings(data);
       res.json(maskFiscalSecrets(settings));
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code) return fiscalFail(res, err);
       console.error("Erro ao salvar configurações fiscais:", err);
       res.status(400).json({ message: "Dados fiscais inválidos" });
     }
   });
 
-  app.get("/api/fiscal/logs", isAuthenticated, async (req, res) => {
-    const user = req.user as any;
-    if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito" });
-    const logs = await storage.getLogsFiscais(user.enterpriseId);
-    res.json(logs);
+  // Upload do certificado A1 (.pfx/.p12) + senha: valida abertura, validade e
+  // CNPJ do titular; guarda base64+senha e devolve só metadados mascarados.
+  const certUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1 } });
+  app.post("/api/fiscal/certificado", isAuthenticated, (req: any, res: any) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    certUpload.single("certificado")(req, res, async (error: any) => {
+      try {
+        if (error) return res.status(422).json({ message: error.message, code: "FISCAL_CERT_INVALID" });
+        if (!req.file) return res.status(422).json({ message: "Envie o arquivo do certificado A1 (.pfx/.p12).", code: "FISCAL_CERT_REQUIRED" });
+        if (!/\.(pfx|p12)$/i.test(req.file.originalname || ""))
+          return res.status(422).json({ message: "Arquivo deve ser .pfx ou .p12 (certificado A1).", code: "FISCAL_CERT_INVALID" });
+        const senha = String(req.body?.senha || "");
+        if (!senha) return res.status(422).json({ message: "Informe a senha do certificado.", code: "FISCAL_CERT_REQUIRED" });
+        const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+        if (!settings) return res.status(422).json({ message: "Salve as configurações fiscais antes do certificado.", code: "FISCAL_CONFIG_INVALID" });
+        const { inspectCertificateA1 } = await import("./fiscal/nfce");
+        const base64 = req.file.buffer.toString("base64");
+        const info = await inspectCertificateA1(base64, senha);
+        if (info.expirado)
+          return res.status(422).json({ message: `Certificado expirado em ${info.validoAte}. Renove antes de enviar.`, code: "FISCAL_CERT_EXPIRED", certificado: info });
+        const cnpjSettings = String(settings.cnpj || "").replace(/\D/g, "");
+        if (info.cnpjTitular && cnpjSettings && info.cnpjTitular !== cnpjSettings)
+          return res.status(422).json({ message: `CNPJ do certificado (${info.cnpjTitular}) difere do CNPJ fiscal configurado (${cnpjSettings}).`, code: "FISCAL_CERT_CNPJ_MISMATCH", certificado: info });
+        const updated = await storage.upsertFiscalSettings({
+          ...settings, certificadoA1: base64, certificadoSenha: senha,
+          certificadoTitular: info.titular, certificadoValidade: info.validoAte, certificadoSerial: info.serial,
+        } as any);
+        res.json({ ...maskFiscalSecrets(updated), certificado: info });
+      } catch (err: any) { return fiscalFail(res, err); }
+    });
+  });
+  app.delete("/api/fiscal/certificado", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+    if (!settings) return res.status(404).json({ message: "Configurações fiscais não encontradas" });
+    const updated = await storage.upsertFiscalSettings({
+      ...settings, certificadoA1: null, certificadoSenha: null,
+      certificadoTitular: null, certificadoValidade: null, certificadoSerial: null,
+    } as any);
+    res.json(maskFiscalSecrets(updated));
   });
 
-  app.post("/api/fiscal/emitir/:saleId", isAuthenticated, async (req, res) => {
-    const user = req.user as any;
-    const saleId = Number(req.params.saleId);
-    
+  app.get("/api/fiscal/logs", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    res.json(await storage.getLogsFiscais(user.enterpriseId));
+  });
+  app.get("/api/fiscal/history", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    res.json(await storage.getNfceHistory(user.enterpriseId));
+  });
+  app.get("/api/fiscal/status-servico", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
     try {
-      if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito a administradores." });
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      if (!settings) return res.status(422).json({ message: "Configurações fiscais não encontradas" });
+      const { consultStatusServico } = await import("./fiscal/nfce");
+      res.json(await consultStatusServico(settings));
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+
+  // Emissão NFC-e 65 (normal, contingência offline tpEmis=9, simulado).
+  app.post("/api/fiscal/emitir/:saleId", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    const saleId = Number(req.params.saleId);
+    let saleInScope = false;
+    try {
       const sale = await storage.getSale(saleId);
-      if (!sale) return res.status(404).json({ message: "Venda não encontrada" });
-      if (!isSystemOwner(user)) {
-        const saleOwner = sale.userId ? await storage.getUser(Number(sale.userId)) : undefined;
-        if (!saleOwner || Number(saleOwner.enterpriseId) !== Number(user.enterpriseId)) {
-          return res.status(404).json({ message: "Venda não encontrada" });
-        }
-      }
-      
-      if (sale.status === "simulation") {
-        const nfceData = await storage.createNfce({
-          saleId,
-          numero: Math.floor(Math.random() * 1000000),
-          serie: 1,
-          chaveAcesso: "SIMULACAO" + Math.random().toString(36).substring(7).toUpperCase(),
-          status: "simulated",
-          valorTotal: sale.totalAmount,
-          dataEmissao: new Date(),
+      // Escopo direto pela empresa DA VENDA (nem master emite com fiscal de
+      // outra empresa; trocar de empresa é via my-enterprises/select).
+      // Venda legada sem enterprise_id = fail-closed até backfill.
+      if (!sale || Number((sale as any).enterpriseId) !== Number(user.enterpriseId))
+        return res.status(404).json({ message: "Venda não encontrada" });
+      saleInScope = true;
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      if (!settings) return res.status(422).json({ message: "Configurações fiscais não encontradas" });
+
+      if (sale.status === "simulation" || settings.simulacaoReal) {
+        // Simulação NÃO aloca número real (não queima numeração).
+        const nfceData = await store.recordFiscalDocument({
+          enterpriseId: user.enterpriseId, saleId, numero: 0, serie: Number(settings.serieNfce || 1),
+          modelo: "65", chaveAcesso: "SIMULACAO" + Math.random().toString(36).substring(2, 10).toUpperCase(),
+          status: "simulated", motivo: "Simulação — sem transmissão SEFAZ", valorTotal: sale.totalAmount,
+          ambiente: settings.ambiente,
         });
-
-        // Update sale to reflected simulated status if not already
-        if (sale.fiscalStatus !== "simulated") {
-          await storage.updateSaleFiscal(saleId, {
-            fiscalStatus: "simulated",
-            fiscalKey: nfceData.chaveAcesso,
-            fiscalType: "NFCe"
-          });
-        }
-
-        return res.json({ success: true, key: nfceData.chaveAcesso, nfce: nfceData, simulado: true });
+        await updateSaleFiscalDurable(saleId, { fiscalStatus: "simulated", fiscalKey: nfceData.chave_acesso, fiscalType: "NFCe" });
+        return res.json({ success: true, simulado: true, key: nfceData.chave_acesso, nfce: store.normalizeFiscalDocument(nfceData) });
       }
+      const existing = store.getFiscalDocumentBySale(saleId);
+      if (existing && ["authorized", "cancelled", "contingency_pending"].includes(existing.status))
+        return res.status(409).json({ message: `Venda já possui documento fiscal (${existing.status}).`, code: "FISCAL_ALREADY_ISSUED", nfce: store.normalizeFiscalDocument(existing) });
 
-      if (sale.fiscalStatus === "authorized") {
-        return res.status(400).json({ message: "NFC-e já emitida para esta venda" });
-      }
-
-      const [enrichedItems, salePayments, settings] = await Promise.all([
-        storage.getSaleItemsWithNames(saleId),
-        storage.getPayments(saleId),
-        storage.getFiscalSettings(user.enterpriseId)
+      const [enrichedItems, salePayments] = await Promise.all([
+        storage.getSaleItemsWithNames(saleId), storage.getPayments(saleId),
       ]);
-      
-      if (!settings) {
-        return res.status(400).json({ message: "Configurações fiscais não encontradas" });
-      }
-
-      // Add payments to sale object for XML generation
       const saleWithPayments = { ...sale, payments: salePayments };
-
-      // 1. Validar NCM/CFOP (aviso, não bloqueia — usa fallback no XML)
-      for (const item of enrichedItems) {
-        if (!item.ncm || !item.cfop) {
-          console.warn(`[FISCAL] Item ${item.itemId} (${item.name}) sem NCM/CFOP — usando fallback 00000000/5102`);
-        }
+      const contingencia = Boolean(req.body?.contingencia);
+      const xJust = String(req.body?.justificativa || "Falha de comunicacao com a SEFAZ; emissao em contingencia offline.").trim();
+      const serie = contingencia && settings.serieContingencia ? Number(settings.serieContingencia) : Number(settings.serieNfce || 1);
+      if (contingencia && !settings.certificadoA1)
+        return res.status(422).json({ message: "Contingência offline exige certificado A1 (DANFE offline é assinado).", code: "FISCAL_CERT_REQUIRED" });
+      // Pré-valida tributos/NCM/CFOP/endpoint ANTES de alocar número.
+      nfceMod.sefazEndpoint(settings, "autorizacao", "65");
+      const draftChave = nfceMod.generateChaveAcesso(settings, 1, { serie, tpEmis: contingencia ? "9" : "1" });
+      nfceMod.generateNFCeXML(saleWithPayments, enrichedItems, settings, 1, draftChave,
+        { serie, tpEmis: contingencia ? "9" : "1", xJust });
+      nfceMod.generateQRCode(draftChave, settings, { tpEmis: contingencia ? "9" : "1", vNFCents: sale.totalAmount, xmlSigned: "<DigestValue>draft</DigestValue>" });
+      if (settings.certificadoA1) {
+        const info = await nfceMod.inspectCertificateA1(settings.certificadoA1, settings.certificadoSenha);
+        if (info.expirado) return res.status(422).json({ message: `Certificado A1 expirado em ${info.validoAte}.`, code: "FISCAL_CERT_EXPIRED" });
       }
 
-      const { generateNFCeXML, signXML, transmitToSefaz, generateChaveAcesso, generateQRCode } = await import("./fiscal/nfce");
-      
-      // 2. Gerar número sequencial
-      const nNF = await storage.getNextNfceNumber(user.enterpriseId);
-      
-      // 3. Gerar Chave de Acesso
-      const chave = generateChaveAcesso(settings, nNF);
-
-      // 4. Gerar XML com itens enriquecidos (nome, NCM, CFOP)
-      const xml = generateNFCeXML(saleWithPayments, enrichedItems, settings, nNF, chave);
-      
-      // 5. Assinar XML (real se tiver certificado, simulado se não tiver)
-      const xmlSigned = await signXML(xml, settings);
-      
-      // 6. Transmitir — simulacaoReal força bypass mesmo com certificado
-      let result;
-      if (settings.simulacaoReal) {
-        console.log("[FISCAL] simulacaoReal=true — bypass SEFAZ, protocolo local");
-        result = {
-          success: true,
-          protocol: "SIM" + Math.floor(Math.random() * 1000000000),
-          key: chave,
-          cStat: "100",
-          xMotivo: "Simulação Real Autorizada (configuração ativa)"
-        };
-      } else {
-        result = await transmitToSefaz(xmlSigned, settings);
-      }
-      
-      if (result.success) {
-        const qrCode = generateQRCode(chave, settings);
-        const fiscalStatus = (settings.simulacaoReal || result.simulado) ? "simulated" : "authorized";
-        
-        const nfceData = await storage.createNfce({
-          saleId,
-          numero: nNF,
-          serie: settings.serieNfce,
-          chaveAcesso: chave,
-          xmlEnviado: xml,
-          xmlAutorizado: xmlSigned,
-          protocolo: result.protocol,
-          status: fiscalStatus,
-          valorTotal: sale.totalAmount,
-          dataEmissao: new Date(),
-        });
-
-        await storage.updateSaleFiscal(saleId, {
-          fiscalStatus,
-          fiscalKey: chave,
-          fiscalXml: xmlSigned,
-          fiscalType: "NFCe"
-        });
-
-        // Retorna dados completos para impressão do DANFE
-        const saleData = {
-          ...sale,
-          items: enrichedItems,
-          payments: salePayments,
-          customerName: sale.customerName,
-          customerTaxId: sale.customerTaxId,
-        };
-
-        res.json({ success: true, key: chave, nfce: { ...nfceData, qrCode }, qrCode, saleData });
-      } else {
-        await storage.updateSaleFiscal(saleId, {
-          fiscalStatus: "rejected",
-          fiscalError: result.xMotivo
-        });
-        res.status(400).json({ message: result.xMotivo, cStat: result.cStat });
-      }
-    } catch (err: any) {
-      console.error("Erro na emissão fiscal:", err);
-      await storage.updateSaleFiscal(saleId, {
-        fiscalStatus: "error",
-        fiscalError: err.message
+      const alloc = await store.allocateFiscalNumber({
+        enterpriseId: user.enterpriseId, modelo: "65", serie, settings, allowOffline: contingencia,
       });
-      res.status(500).json({ message: err.message || "Erro na emissão fiscal" });
+      const nNF = alloc.numero;
+      const buildSigned = async (tpEmis: string) => {
+        const dhEmi = new Date();
+        const chave = nfceMod.generateChaveAcesso(settings, nNF, { serie, tpEmis, dhEmi });
+        const xml = nfceMod.generateNFCeXML(saleWithPayments, enrichedItems, settings, nNF, chave,
+          { serie, tpEmis, dhEmi, dhCont: dhEmi, xJust });
+        const xmlSigned = await nfceMod.signXML(xml, settings);
+        const qrCode = nfceMod.generateQRCode(chave, settings, { tpEmis, dhEmi, vNFCents: sale.totalAmount, xmlSigned });
+        return { chave, xml, xmlSigned, qrCode, dhEmi };
+      };
+      const recordAndRespond = async (built: any, status: string, extra: any = {}) => {
+        const doc = await store.recordFiscalDocument({
+          enterpriseId: user.enterpriseId, saleId, numero: nNF, serie, modelo: "65",
+          chaveAcesso: built.chave, xmlEnviado: built.xml, xmlAutorizado: built.xmlSigned,
+          status, valorTotal: sale.totalAmount, tpEmis: extra.tpEmis || "1",
+          protocolo: extra.protocolo, recibo: extra.recibo, cStat: extra.cStat, motivo: extra.xMotivo,
+          dhCont: extra.tpEmis === "9" ? nfceMod.formatDhSP(built.dhEmi) : undefined,
+          xJust: extra.tpEmis === "9" ? xJust : undefined,
+          allocationSource: alloc.source, qrCode: built.qrCode, ambiente: settings.ambiente,
+          durable: status === "contingency_pending" ? "best-effort" : "required",
+        });
+        await updateSaleFiscalDurable(saleId, {
+          fiscalStatus: status === "authorized" ? "authorized" : status === "contingency_pending" ? "contingency" : status === "pending_consulta" ? "pending" : status,
+          fiscalKey: built.chave, fiscalXml: built.xmlSigned, fiscalType: "NFCe",
+          fiscalError: status === "authorized" || status === "contingency_pending" ? null : (extra.xMotivo || null),
+        } as any);
+        return res.status(status === "rejected" ? 400 : status === "pending_consulta" ? 504 : 200).json({
+          success: status !== "rejected" && status !== "pending_consulta", contingencia: status === "contingency_pending",
+          key: built.chave, qrCode: built.qrCode, cStat: extra.cStat, xMotivo: extra.xMotivo,
+          nfce: store.normalizeFiscalDocument(doc),
+          saleData: { ...sale, items: enrichedItems, payments: salePayments },
+        });
+      };
+
+      if (contingencia) {
+        const built = await buildSigned("9");
+        await store.recordFiscalEvent({ enterpriseId: user.enterpriseId, saleId, chaveAcesso: built.chave, tipo: "contingencia_offline", justificativa: xJust, status: "registered", durable: "best-effort" });
+        return recordAndRespond(built, "contingency_pending", { tpEmis: "9", xMotivo: "Emitida em contingência offline; transmitir quando a SEFAZ voltar." });
+      }
+      const built = await buildSigned("1");
+      let result: any;
+      try {
+        result = await nfceMod.transmitToSefaz(built.xmlSigned, settings, "65");
+      } catch (err: any) {
+        if (nfceMod.isSefazConnectionError(err) && settings.certificadoA1) {
+          // SEFAZ fora do ar: mesmo número/série, nova chave tpEmis=9.
+          const offline = await buildSigned("9");
+          await store.recordFiscalEvent({ enterpriseId: user.enterpriseId, saleId, chaveAcesso: offline.chave, tipo: "contingencia_offline", justificativa: xJust, motivo: `Chave online não transmitida: ${built.chave}; erro: ${err.message}`, status: "registered", durable: "best-effort" });
+          return recordAndRespond(offline, "contingency_pending", { tpEmis: "9", xMotivo: "SEFAZ inacessível; emitida em contingência offline." });
+        }
+        if (err?.code === "FISCAL_SEFAZ_TIMEOUT") {
+          await recordAndRespond(built, "pending_consulta", { xMotivo: err.message });
+          return; // resposta já enviada com status pending_consulta
+        }
+        throw err;
+      }
+      if (result.success)
+        return recordAndRespond(built, result.simulado ? "simulated" : "authorized",
+          { protocolo: result.protocol, recibo: result.recibo, cStat: result.cStat, xMotivo: result.xMotivo });
+      await recordAndRespond(built, "rejected", { recibo: result.recibo, cStat: result.cStat, xMotivo: result.xMotivo });
+      return;
+    } catch (err: any) {
+      if (saleInScope && !res.headersSent) {
+        try { await updateSaleFiscalDurable(saleId, { fiscalStatus: "error", fiscalError: err?.message } as any); } catch {}
+      }
+      if (res.headersSent) return;
+      return fiscalFail(res, err);
     }
   });
 
-  app.get("/api/fiscal/history", isAuthenticated, async (req, res) => {
-    const user = req.user as any;
-    if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito" });
-    const history = await storage.getNfceHistory(user.enterpriseId);
-    res.json(history);
+  // Transmite contingências pendentes (consulta antes: idempotente).
+  app.get("/api/fiscal/contingencia", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    const store = await import("./fiscal/fiscal-store");
+    res.json(store.listPendingContingency(user.enterpriseId).map(store.normalizeFiscalDocument));
   });
+  app.post("/api/fiscal/contingencia/transmitir", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    try {
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      if (!settings) return res.status(422).json({ message: "Configurações fiscais não encontradas" });
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const pending = store.listPendingContingency(user.enterpriseId);
+      const results: any[] = [];
+      for (const doc of pending) {
+        try {
+          const consulta = await nfceMod.consultProtocol(settings, doc.chave_acesso, "65").catch(() => null);
+          if (consulta && ["100", "150"].includes(consulta.cStat)) {
+            await store.updateFiscalDocument(doc.id, { status: "authorized", protocolo: consulta.protocolo, c_stat: consulta.cStat, motivo: consulta.xMotivo });
+            await updateSaleFiscalDurable(doc.sale_id, { fiscalStatus: "authorized", fiscalKey: doc.chave_acesso, fiscalType: "NFCe" } as any);
+            results.push({ id: doc.id, numero: doc.numero, status: "authorized", via: "consulta", cStat: consulta.cStat });
+            continue;
+          }
+          const result = await nfceMod.transmitToSefaz(doc.xml_autorizado, settings, "65");
+          const status = result.success ? "authorized" : "rejected";
+          await store.updateFiscalDocument(doc.id, { status, protocolo: result.protocol || null, recibo: result.recibo || null, c_stat: result.cStat, motivo: result.xMotivo });
+          await updateSaleFiscalDurable(doc.sale_id, { fiscalStatus: status, fiscalKey: doc.chave_acesso, fiscalType: "NFCe", fiscalError: result.success ? null : result.xMotivo } as any);
+          await store.recordFiscalEvent({ enterpriseId: user.enterpriseId, nfceId: doc.id, saleId: doc.sale_id, chaveAcesso: doc.chave_acesso, tipo: "contingencia_transmitida", protocolo: result.protocol, cStat: result.cStat, motivo: result.xMotivo, status: result.success ? "registered" : "rejected" });
+          results.push({ id: doc.id, numero: doc.numero, status, cStat: result.cStat, xMotivo: result.xMotivo });
+        } catch (err: any) {
+          results.push({ id: doc.id, numero: doc.numero, status: "contingency_pending", erro: err?.message, code: err?.code });
+        }
+      }
+      res.json({ total: pending.length, results });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+
+  // Cancelamento (evento 110111), consulta protocolo/recibo, inutilização.
+  app.post("/api/fiscal/nfce/:id/cancelar", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    try {
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const doc = store.getFiscalDocument(Number(req.params.id));
+      if (!doc || Number(doc.enterprise_id) !== Number(user.enterpriseId))
+        return res.status(404).json({ message: "Documento fiscal não encontrado" });
+      if (doc.status !== "authorized")
+        return res.status(409).json({ message: `Só cancela documento autorizado (atual: ${doc.status}). Contingência pendente se resolve transmitindo/consultando.`, code: "FISCAL_NOT_AUTHORIZED" });
+      const justificativa = String(req.body?.justificativa || "");
+      const sequencia = store.nextEventSequence(doc.chave_acesso, "cancelamento");
+      const result = await nfceMod.cancelNfceEvento(settings, doc.chave_acesso, doc.protocolo, justificativa, sequencia, doc.modelo || "65");
+      await store.recordFiscalEvent({
+        enterpriseId: user.enterpriseId, nfceId: doc.id, saleId: doc.sale_id, chaveAcesso: doc.chave_acesso,
+        tipo: "cancelamento", sequencia, protocolo: result.protocolo, cStat: result.cStat,
+        motivo: result.xMotivo, justificativa, xml: result.xmlEvento, xmlRetorno: result.xmlRetorno,
+        status: result.success ? "registered" : "rejected",
+      });
+      if (!result.success)
+        return res.status(400).json({ message: result.xMotivo || "SEFAZ recusou o cancelamento", cStat: result.cStat, code: "FISCAL_CANCEL_REJECTED" });
+      const updated = await store.updateFiscalDocument(doc.id, { status: "cancelled", cancel_protocolo: result.protocolo, c_stat: result.cStat, motivo: result.xMotivo });
+      await updateSaleFiscalDurable(doc.sale_id, { fiscalStatus: "cancelled", fiscalKey: doc.chave_acesso, fiscalType: doc.modelo === "55" ? "NFe" : "NFCe" } as any);
+      res.json({ success: true, cStat: result.cStat, protocolo: result.protocolo, nfce: store.normalizeFiscalDocument(updated) });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+  app.get("/api/fiscal/nfce/:id/consulta", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    try {
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const doc = store.getFiscalDocument(Number(req.params.id));
+      if (!doc || Number(doc.enterprise_id) !== Number(user.enterpriseId))
+        return res.status(404).json({ message: "Documento fiscal não encontrado" });
+      const consulta = await nfceMod.consultProtocol(settings, doc.chave_acesso, doc.modelo || "65");
+      const mapped = ["100", "150"].includes(consulta.cStat) ? "authorized"
+        : consulta.cStat === "101" ? "cancelled"
+        : ["110", "301", "302"].includes(consulta.cStat) ? "denied" : null;
+      let updated = doc;
+      if (mapped && mapped !== doc.status) {
+        updated = await store.updateFiscalDocument(doc.id, { status: mapped, protocolo: consulta.protocolo || doc.protocolo, c_stat: consulta.cStat, motivo: consulta.xMotivo });
+        await updateSaleFiscalDurable(doc.sale_id, { fiscalStatus: mapped, fiscalKey: doc.chave_acesso, fiscalType: doc.modelo === "55" ? "NFe" : "NFCe" } as any);
+      }
+      await store.recordFiscalEvent({ enterpriseId: user.enterpriseId, nfceId: doc.id, saleId: doc.sale_id, chaveAcesso: doc.chave_acesso, tipo: "consulta_protocolo", protocolo: consulta.protocolo, cStat: consulta.cStat, motivo: consulta.xMotivo, xmlRetorno: consulta.xml, status: "registered" });
+      res.json({ ...consulta, xml: undefined, nfce: store.normalizeFiscalDocument(updated) });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+  app.post("/api/fiscal/consulta-recibo", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    try {
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      const nfceMod = await import("./fiscal/nfce");
+      const consulta = await nfceMod.consultReceipt(settings, String(req.body?.recibo || ""), req.body?.modelo === "55" ? "55" : "65");
+      res.json({ ...consulta, xml: undefined });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+  app.post("/api/fiscal/inutilizar", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    try {
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      if (!settings) return res.status(422).json({ message: "Configurações fiscais não encontradas" });
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const modelo = req.body?.modelo === "55" ? "55" : "65";
+      const serie = Number(req.body?.serie ?? (modelo === "55" ? settings.serieNfe : settings.serieNfce) ?? 1);
+      const numeroInicial = Number(req.body?.numeroInicial);
+      const numeroFinal = Number(req.body?.numeroFinal ?? numeroInicial);
+      const inUse = store.authorizedInRange(user.enterpriseId, modelo, serie, numeroInicial, numeroFinal);
+      if (inUse.length)
+        return res.status(409).json({ message: "Faixa contém documento autorizado/pendente — não pode inutilizar.", code: "FISCAL_RANGE_IN_USE", documentos: inUse });
+      const result = await nfceMod.inutilizeRange(settings, {
+        modelo, serie, numeroInicial, numeroFinal,
+        justificativa: String(req.body?.justificativa || ""), ano: req.body?.ano ? Number(req.body.ano) : undefined,
+      });
+      await store.recordFiscalEvent({
+        enterpriseId: user.enterpriseId, tipo: "inutilizacao", protocolo: result.protocolo,
+        cStat: result.cStat, motivo: `${modelo} série ${serie} ${numeroInicial}-${numeroFinal}: ${result.xMotivo}`,
+        justificativa: String(req.body?.justificativa || ""), xml: result.xmlInutilizacao, xmlRetorno: result.xmlRetorno,
+        status: result.success ? "registered" : "rejected",
+      });
+      if (!result.success)
+        return res.status(400).json({ message: result.xMotivo || "SEFAZ recusou a inutilização (algumas UFs desativaram o serviço — confira a vigência na UF).", cStat: result.cStat, code: "FISCAL_INUTILIZATION_REJECTED" });
+      res.status(201).json({ success: true, cStat: result.cStat, protocolo: result.protocolo, modelo, serie, numeroInicial, numeroFinal });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+
+  // NF-e modelo 55 — desenho mínimo real (sem DANFE/transporte/CC-e: lacuna
+  // documentada). Endpoint fora de SP exige taxConfig.nfeEndpoints.
+  app.post("/api/fiscal/nfe/emitir/:saleId", isAuthenticated, async (req, res) => {
+    const user = fiscalAdmin(req, res); if (!user) return;
+    const saleId = Number(req.params.saleId);
+    try {
+      const sale = await storage.getSale(saleId);
+      if (!sale || Number((sale as any).enterpriseId) !== Number(user.enterpriseId))
+        return res.status(404).json({ message: "Venda não encontrada" });
+      const settings: any = await storage.getFiscalSettings(user.enterpriseId);
+      if (!settings) return res.status(422).json({ message: "Configurações fiscais não encontradas" });
+      const store = await import("./fiscal/fiscal-store");
+      const nfceMod = await import("./fiscal/nfce");
+      const existing = store.getFiscalDocumentBySale(saleId);
+      if (existing && existing.modelo === "55" && ["authorized", "cancelled"].includes(existing.status))
+        return res.status(409).json({ message: "Venda já possui NF-e 55.", code: "FISCAL_ALREADY_ISSUED", nfce: store.normalizeFiscalDocument(existing) });
+      const [enrichedItems, salePayments] = await Promise.all([storage.getSaleItemsWithNames(saleId), storage.getPayments(saleId)]);
+      const saleWithPayments = { ...sale, payments: salePayments };
+      const serie = Number(settings.serieNfe || 1);
+      nfceMod.sefazEndpoint(settings, "autorizacao", "55"); // antes de alocar número
+      nfceMod.generateNFe55XML(saleWithPayments, enrichedItems, settings, 1,
+        nfceMod.generateChaveAcesso(settings, 1, { modelo: "55", serie }), { serie });
+      const alloc = await store.allocateFiscalNumber({ enterpriseId: user.enterpriseId, modelo: "55", serie, settings });
+      const chave = nfceMod.generateChaveAcesso(settings, alloc.numero, { modelo: "55", serie });
+      const xml = nfceMod.generateNFe55XML(saleWithPayments, enrichedItems, settings, alloc.numero, chave, { serie });
+      const xmlSigned = await nfceMod.signXML(xml, settings);
+      const result = await nfceMod.transmitToSefaz(xmlSigned, settings, "55");
+      const status = result.success ? (result.simulado ? "simulated" : "authorized") : "rejected";
+      const doc = await store.recordFiscalDocument({
+        enterpriseId: user.enterpriseId, saleId, numero: alloc.numero, serie, modelo: "55",
+        chaveAcesso: chave, xmlEnviado: xml, xmlAutorizado: xmlSigned, protocolo: result.protocol,
+        recibo: result.recibo, status, cStat: result.cStat, motivo: result.xMotivo,
+        valorTotal: sale.totalAmount, allocationSource: alloc.source, ambiente: settings.ambiente,
+      });
+      await updateSaleFiscalDurable(saleId, { fiscalStatus: status, fiscalKey: chave, fiscalXml: xmlSigned, fiscalType: "NFe", fiscalError: result.success ? null : result.xMotivo } as any);
+      res.status(result.success ? 200 : 400).json({ success: result.success, key: chave, cStat: result.cStat, xMotivo: result.xMotivo, nfce: store.normalizeFiscalDocument(doc) });
+    } catch (err: any) { return fiscalFail(res, err); }
+  });
+
 
   // Services Routes
   app.get(api.services.list.path, async (req, res) => {
@@ -2636,50 +2985,57 @@ export async function registerRoutes(
     res.json(categoriesList);
   });
 
-  // Inventory API
+  // Inventory API (legado) — quantity na API: kg decimal ou unidades;
+  // no banco: unidade-base inteira (gramas/un). Mutação só responde após
+  // commit durável no Neon (fail-closed, igual caixa).
   app.post("/api/inventory", isAuthenticated, async (req, res) => {
     try {
-      const body = { ...req.body };
-      // Trata a conversão de string de data para objeto Date se necessário
-      if (body.expiryDate && typeof body.expiryDate === 'string') {
-        body.expiryDate = new Date(body.expiryDate);
-      }
-      
-      // Se costPrice ou salePrice vierem como string com vírgula ou ponto decimal, tratamos aqui
-      if (typeof body.costPrice === 'string') {
-        body.costPrice = Math.round(Number(body.costPrice.replace(',', '.')) * 100);
-      }
-      if (typeof body.salePrice === 'string') {
-        body.salePrice = Math.round(Number(body.salePrice.replace(',', '.')) * 100);
-      }
-
-      const item = await storage.upsertInventory(body);
-      res.json(item);
-    } catch (err) {
+      const user = req.user as any;
+      const body: any = pickFields(req.body, INVENTORY_FIELDS);
+      if (req.body.id !== undefined) body.id = Number(req.body.id);
+      const existing = body.id ? await storage.getInventoryItem(body.id) : undefined;
+      if (existing && !inEnterpriseScope(existing, enterpriseScope(user)))
+        return res.status(404).json({ message: "Item de inventário não encontrado" });
+      const unit = body.unit || existing?.unit || "Unidade";
+      body.unit = unit;
+      if (req.body.quantity !== undefined) body.quantity = toBaseQuantity(req.body.quantity, unit, true);
+      if (req.body.minStock !== undefined) body.minStock = toBaseQuantity(req.body.minStock, unit, true);
+      if (req.body.expiryDate) body.expiryDate = new Date(req.body.expiryDate);
+      if (typeof req.body.costPrice === 'string') body.costPrice = Math.round(Number(req.body.costPrice.replace(',', '.')) * 100);
+      else if (req.body.costPrice !== undefined) body.costPrice = Math.round(Number(req.body.costPrice));
+      if (typeof req.body.salePrice === 'string') body.salePrice = Math.round(Number(req.body.salePrice.replace(',', '.')) * 100);
+      else if (req.body.salePrice !== undefined) body.salePrice = req.body.salePrice === null ? null : Math.round(Number(req.body.salePrice));
+      // Empresa vem da sessão (cliente nunca escolhe); ajuste de quantidade
+      // exige motivo e grava log (storage valida __adjustReason).
+      body.enterpriseId = (existing as any)?.enterpriseId ?? (Number(user.enterpriseId || 0) || null);
+      body.__actorUserId = user.id;
+      body.__adjustReason = req.body.adjustReason || req.body.reason;
+      await assertDurableWritable();
+      const item = await storage.upsertInventory(body, user.id);
+      queueDurableRow("inventory", item.id);
+      queueLatestStockLog("inventory_logs", "inventory_id=?", [item.id]);
+      await confirmStockDurable("inventory-upsert");
+      res.json(presentInventory(item));
+    } catch (err: any) {
       console.error("Erro no upsert de inventário:", err);
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ message: err.issues[0].message });
-      } else {
-        res.status(500).json({ message: "Erro ao atualizar estoque" });
-      }
+      if (err instanceof z.ZodError) return res.status(400).json({ message: err.issues[0].message });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao atualizar estoque", code: err.code });
     }
   });
 
   app.get("/api/inventory", isAuthenticated, async (req, res) => {
-    const items = await storage.getInventory();
-    // Garantir que o campo imageUrl esteja preenchido corretamente no retorno
-    const normalizedItems = items.map(item => ({
-      ...item,
-      imageUrl: item.imageUrl || (item as any).image_url || null
-    }));
-    res.json(normalizedItems);
+    const scope = enterpriseScope(req.user as any);
+    const items = (await storage.getInventory()).filter((i: any) => inEnterpriseScope(i, scope));
+    res.json(items.map((item: any) => presentInventory({
+      ...item, imageUrl: item.imageUrl || item.image_url || null,
+    })));
   });
 
   app.get("/api/inventory/barcode/:barcode", isAuthenticated, async (req, res) => {
     try {
       const item = await storage.getInventoryItemByBarcode(req.params.barcode);
-      if (!item) return res.status(404).json({ message: "Produto não encontrado" });
-      res.json(item);
+      if (!item || !inEnterpriseScope(item, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
+      res.json(presentInventory(item));
     } catch (err) {
       res.status(500).json({ message: "Erro ao buscar produto" });
     }
@@ -2687,56 +3043,77 @@ export async function registerRoutes(
 
   app.delete("/api/inventory/:id", isAuthenticated, async (req, res) => {
     try {
-      await storage.deleteInventoryItem(Number(req.params.id));
+      const user = req.user as any; const id = Number(req.params.id);
+      const existing = await storage.getInventoryItem(id);
+      if (!existing || !inEnterpriseScope(existing, enterpriseScope(user))) return res.status(404).json({ message: "Item não encontrado" });
+      await assertDurableWritable();
+      await storage.deleteInventoryItem(id, user.id);
+      queueDurableRow("inventory", id); // tombstone no merge
+      queueLatestStockLog("inventory_logs", "inventory_id=?", [id]);
+      await confirmStockDurable("inventory-delete");
       res.status(204).send();
-    } catch (err) {
+    } catch (err: any) {
       console.error("Erro ao deletar item do estoque:", err);
-      res.status(500).json({ message: "Erro ao deletar item do estoque" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao deletar item do estoque", code: err.code });
     }
   });
 
   app.post("/api/inventory/:id/restock", isAuthenticated, async (req, res) => {
     try {
-      const id = Number(req.params.id);
-      const { quantity, unit, itemsPerUnit, costPrice, expiryDate } = req.body;
-
-      if (!quantity || quantity <= 0) {
-        return res.status(400).json({ message: "Quantidade deve ser maior que zero" });
-      }
-
+      const user = req.user as any; const id = Number(req.params.id);
+      const existing = await storage.getInventoryItem(id);
+      if (!existing || !inEnterpriseScope(existing, enterpriseScope(user))) return res.status(404).json({ message: "Item de inventário não encontrado" });
+      const { quantity, unit, itemsPerUnit, costPrice, expiryDate, reason } = req.body;
       const restockData = {
-        quantity: parseInt(quantity),
+        quantity: toBaseQuantity(quantity, existing.unit),
         unit: unit || undefined,
         itemsPerUnit: itemsPerUnit ? parseInt(itemsPerUnit) : undefined,
         costPrice: costPrice ? Math.round(Number(String(costPrice).replace(',', '.')) * 100) : undefined,
-        expiryDate: expiryDate ? new Date(expiryDate) : undefined
+        expiryDate: expiryDate ? new Date(expiryDate) : undefined,
+        reason,
       };
-
-      const item = await storage.restockInventory(id, restockData);
-      res.json(item);
+      await assertDurableWritable();
+      const item = await storage.restockInventory(id, { ...restockData, enterpriseId: enterpriseScope(user), __actorUserId: user.id, reason }, user.id);
+      queueDurableRow("inventory", id);
+      queueDurableRows("inventory_restocks", "id=(SELECT MAX(id) FROM inventory_restocks WHERE inventory_id=?)", [id]);
+      queueLatestStockLog("inventory_logs", "inventory_id=?", [id]);
+      await confirmStockDurable("inventory-restock");
+      res.json(presentInventory(item));
     } catch (err: any) {
       console.error("Erro na reposição de estoque:", err);
-      res.status(500).json({ message: err.message || "Erro ao fazer reposição de estoque" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao fazer reposição de estoque", code: err.code });
     }
   });
 
   app.get("/api/inventory/:id/restocks", isAuthenticated, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      const existing = await storage.getInventoryItem(id);
+      if (!existing || !inEnterpriseScope(existing, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Item não encontrado" });
       const restocks = await storage.getInventoryRestocks(id);
-      res.json(restocks);
+      res.json(restocks.map((r: any) => ({ ...r, quantity: fromBaseQuantity(r.quantity, existing.unit) })));
     } catch (err: any) {
-      console.error("Erro ao buscar reposições:", err);
       res.status(500).json({ message: err.message || "Erro ao buscar reposições" });
+    }
+  });
+
+  app.get("/api/inventory/:id/logs", isAuthenticated, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const item: any = await storage.getInventoryItem(id);
+      if (!item || !inEnterpriseScope(item, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Item de inventário não encontrado" });
+      const logs = await storage.getInventoryLogs(id);
+      res.json(logs.map((l: any) => presentStockLog(l, item.unit)));
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Erro ao buscar histórico de movimentação" });
     }
   });
 
   app.get("/api/inventory-restocks", isAuthenticated, async (req, res) => {
     try {
-      const restocks = await storage.getAllInventoryRestocks();
+      const restocks = await storage.getAllInventoryRestocks(enterpriseScope(req.user as any));
       res.json(restocks);
     } catch (err: any) {
-      console.error("Erro ao buscar todas as reposições:", err);
       res.status(500).json({ message: err.message || "Erro ao buscar reposições" });
     }
   });
@@ -2746,16 +3123,17 @@ export async function registerRoutes(
   app.get("/api/products", isAuthenticated, async (req, res) => {
     try {
       const { q } = req.query;
-      const items = q
+      const scope = enterpriseScope(req.user as any);
+      const items = (q
         ? await storage.searchProducts(q as string)
-        : await storage.getProducts();
+        : await storage.getProducts()).filter((i: any) => inEnterpriseScope(i, scope));
       // Estoque legado (inventory/menu) é dado real da plataforma: se a
       // tabela products está vazia mas o legado tem itens, a tela de Estoque
       // reflete o legado em vez de mostrar 0 produtos com o banco cheio.
       if (!q && items.length === 0) {
-        const legacy = await storage.getInventory();
+        const legacy = (await storage.getInventory()).filter((i: any) => inEnterpriseScope(i, scope));
         if (legacy.length > 0) {
-          return res.json(legacy.map((i: any) => ({
+          return res.json(legacy.map((i: any) => presentProduct({
             id: i.id, name: i.customName || i.name || ("Item #" + i.id),
             brand: null, category: i.category ?? null, flavor: null,
             unit: i.unit || "Unidade", weight: null, description: null,
@@ -2764,38 +3142,49 @@ export async function registerRoutes(
             salePriceUnit: "unit", packageQuantity: 1, emLiquidacao: false,
             ncm: null, cfop: null, codigoBalanca: i.codigoBalanca ?? null,
             codigoProduto: null, totalQuantity: i.quantity ?? 0,
+            availableQuantity: isStockExpired(i.expiryDate) ? 0 : (i.quantity ?? 0),
+            expiredQuantity: isStockExpired(i.expiryDate) ? (i.quantity ?? 0) : 0,
             nearestExpiry: i.expiryDate ?? null, batchSkus: i.barcode ? [i.barcode] : [],
             _source: "legacy-inventory",
           })));
         }
       }
-      res.json(items);
+      res.json(items.map(presentProduct));
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Erro ao listar produtos" });
     }
   });
 
-  // Produtos+lotes achatados para o caixa — cada lote vira um item vendável
+  // Produtos+lotes achatados para o caixa — cada lote vira um item vendável.
+  // Lote vencido NÃO entra no PDV (bloqueado); vence hoje entra (FEFO).
   app.get("/api/products/cashier-items", isAuthenticated, async (req, res) => {
     try {
-      const prods = await storage.getProducts();
+      const scope = enterpriseScope(req.user as any);
+      const prods = (await storage.getProducts()).filter((i: any) => inEnterpriseScope(i, scope));
       const result: any[] = [];
       for (const prod of prods) {
         const batchList = await storage.getProductBatches(prod.id);
-        if (batchList.length === 0) continue;
         for (const batch of batchList) {
-          if (batch.quantity <= 0) continue;
+          if (batch.quantity <= 0 || isStockExpired(batch.expiryDate)) continue; // vencido invendável, fora do PDV
+          if (!inEnterpriseScope(batch, scope)) continue;
           const variantLabel = batch.variantName || batch.batchNumber || null;
           const name = variantLabel ? `${prod.name} – ${variantLabel}` : prod.name;
           result.push({
-            id: 500000 + batch.id,          // ID único sem colisão com menu/inventory
+            id: 500000 + batch.id,
             _source: "product-batch",
             _productId: prod.id,
             _batchId: batch.id,
             name,
-            price: batch.salePriceUnit === "package" && prod.unit === "kg" && Number(batch.packageQuantity) > 0
-              ? Math.round((batch.salePrice ?? prod.salePrice ?? 0) / Number(batch.packageQuantity))
-              : (batch.salePrice ?? prod.salePrice ?? 0),
+            // Preço exibido = por kg/unidade, igual ao checkout (P2 PR #70):
+            // pacote divide pelo conteúdo em qualquer unidade, com a mesma
+            // origem (lote ou produto) que o checkout usa.
+            price: (() => {
+              const raw = batch.salePrice ?? prod.salePrice ?? 0;
+              const priceUnit = String(batch.salePrice != null
+                ? (batch.salePriceUnit || "unit") : (prod.salePriceUnit || "unit")).toLowerCase();
+              const pkgQty = Number(batch.packageQuantity ?? prod.packageQuantity ?? 1);
+              return priceUnit === "package" && pkgQty > 0 ? Math.round(raw / pkgQty) : raw;
+            })(),
             packagePrice: batch.salePrice ?? prod.salePrice ?? 0,
             priceUnit: batch.salePriceUnit ?? prod.salePriceUnit ?? "unit",
             packageQuantity: batch.packageQuantity ?? prod.packageQuantity ?? 1,
@@ -2807,7 +3196,9 @@ export async function registerRoutes(
             isAvailable: true,
             unitType: prod.unit === "kg" ? "kg" : "unit",
             unit: prod.unit,
-            quantity: batch.quantity,
+            quantity: fromBaseQuantity(batch.quantity, prod.unit),
+            quantityBase: batch.quantity,
+            expiryDate: batch.expiryDate ?? null,
           });
         }
       }
@@ -2820,19 +3211,22 @@ export async function registerRoutes(
   app.get("/api/products/barcode/:barcode", isAuthenticated, async (req, res) => {
     try {
       const product = await storage.findProductByBarcode(req.params.barcode);
-      if (!product) return res.status(404).json({ message: "Produto não encontrado" });
-      res.json(product);
+      if (!product || !inEnterpriseScope(product, enterpriseScope(req.user as any)) ||
+          ((product as any).matchedBatch && !inEnterpriseScope((product as any).matchedBatch, enterpriseScope(req.user as any))))
+        return res.status(404).json({ message: "Produto não encontrado" });
+      res.json(presentProduct(product));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
   });
 
-  // Busca produto/variante por SKU (código interno da variante)
   app.get("/api/products/sku/:sku", isAuthenticated, async (req, res) => {
     try {
       const product = await storage.findProductByVariantSku(req.params.sku);
-      if (!product) return res.status(404).json({ message: "Variante não encontrada pelo SKU informado" });
-      res.json(product);
+      if (!product || !inEnterpriseScope(product, enterpriseScope(req.user as any)) ||
+          ((product as any).matchedBatch && !inEnterpriseScope((product as any).matchedBatch, enterpriseScope(req.user as any))))
+        return res.status(404).json({ message: "Variante não encontrada pelo SKU informado" });
+      res.json(presentProduct(product));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -2842,19 +3236,18 @@ export async function registerRoutes(
     try {
       const user = req.user as any;
       if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito a administradores" });
-      const snapshot = await storage.getLatestStockSnapshot();
+      const snapshot = await storage.getLatestStockSnapshot(enterpriseScope(user));
       res.json(snapshot);
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Erro ao buscar snapshot" });
     }
   });
 
-
   app.get("/api/products/:id", isAuthenticated, async (req, res) => {
     try {
       const p = await storage.getProduct(Number(req.params.id));
-      if (!p) return res.status(404).json({ message: "Produto não encontrado" });
-      res.json(p);
+      if (!p || !inEnterpriseScope(p, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
+      res.json(presentProduct(p));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -2870,20 +3263,25 @@ export async function registerRoutes(
       if (!dbUser) return res.status(401).json({ message: "Usuário não encontrado" });
       const valid = await comparePassword(dbUser.password, password);
       if (!valid) return res.status(401).json({ message: "Senha incorreta" });
+      const displaced: any = await storage.getProduct(Number(displacedProductId));
+      if (!displaced || !inEnterpriseScope(displaced, enterpriseScope(user))) return res.status(404).json({ message: "Produto não encontrado" });
+      await assertDurableWritable();
       // Update displaced product's code
       await storage.updateProduct(Number(displacedProductId), {
         codigoProduto: displacedNewCode || null,
       });
+      queueDurableRow("products", Number(displacedProductId));
+      await confirmStockDurable("product-swap-codigo");
       res.json({ ok: true });
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao trocar código" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao trocar código", code: err.code });
     }
   });
 
   app.post("/api/products/check-duplicate", isAuthenticated, async (req, res) => {
     try {
       const dup = await storage.findDuplicateProduct(req.body);
-      res.json(dup || null);
+      res.json(dup && inEnterpriseScope(dup, enterpriseScope(req.user as any)) ? presentProduct(dup) : null);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -2891,35 +3289,69 @@ export async function registerRoutes(
 
   app.post("/api/products", isAuthenticated, async (req, res) => {
     try {
-      const { salePrice, minStock, packageQuantity, ...rest } = req.body;
+      const { salePrice, minStock, packageQuantity } = req.body;
+      const unit = req.body.unit || "Unidade";
       const data = insertProductSchema.parse({
-        ...rest,
+        ...pickFields(req.body, PRODUCT_FIELDS),
+        unit,
         salePrice: salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null,
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : 1,
-        minStock: minStock !== undefined && minStock !== "" ? Number(minStock) : 5,
+        minStock: minStock !== undefined && minStock !== "" ? toBaseQuantity(minStock, unit, true) : toBaseQuantity(5, unit, true),
       });
-      const p = await storage.createProduct(data);
-      res.status(201).json(p);
+      if (!(Number(data.packageQuantity) > 0)) return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
+      await assertDurableWritable();
+      const p = await storage.createProduct({ ...data, enterpriseId: Number((req.user as any)?.enterpriseId || 0) || null } as any);
+      queueDurableRow("products", p.id);
+      await confirmStockDurable("product-create");
+      res.status(201).json(presentProduct(p));
     } catch (err: any) {
       if (err instanceof z.ZodError) return res.status(400).json({ message: err.issues[0]?.message || "Dados do produto inválidos" });
-      res.status(500).json({ message: err.message || "Erro ao criar produto" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao criar produto", code: err.code });
     }
   });
 
   app.put("/api/products/:id", isAuthenticated, async (req, res) => {
     try {
-      const { salePrice, minStock, emLiquidacao, packageQuantity, ...rest } = req.body;
-      const data = {
-        ...rest,
-        salePrice: salePrice !== undefined ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : undefined,
+      const id = Number(req.params.id);
+      const existing = await storage.getProduct(id);
+      if (!existing) return res.status(404).json({ message: "Produto não encontrado" });
+      const { salePrice, minStock, emLiquidacao, packageQuantity } = req.body;
+      const unit = req.body.unit ?? existing.unit;
+      const data: any = {
+        ...pickFields(req.body, PRODUCT_FIELDS),
+        salePrice: salePrice !== undefined ? (salePrice === null || salePrice === "" ? null : Math.round(Number(String(salePrice).replace(",", ".")) * 100)) : undefined,
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : undefined,
-        minStock: minStock !== undefined ? Number(minStock) : undefined,
+        minStock: minStock !== undefined && minStock !== "" ? toBaseQuantity(minStock, unit, true) : undefined,
         ...(emLiquidacao !== undefined && { emLiquidacao: Boolean(emLiquidacao) }),
       };
-      const p = await storage.updateProduct(Number(req.params.id), data);
-      res.json(p);
+      if (!inEnterpriseScope(existing, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
+      delete (data as any).enterpriseId; delete (data as any).id;
+      // Troca de unidade (P2 PR #70): quantity/min_stock estão na base da
+      // unidade antiga (gramas p/ kg) — trocar kg<->unidade com estoque
+      // reinterpretava o saldo 1000×. Com saldo em lote: 409. Sem saldo:
+      // rebase do minStock (base antiga -> valor -> base nova).
+      if (req.body.unit !== undefined &&
+          String(unit).trim().toLowerCase() !== String(existing.unit || "").trim().toLowerCase()) {
+        const stockBase = Number(localRows(
+          "SELECT COALESCE(SUM(quantity),0) q FROM batches WHERE product_id=?", [id])[0]?.q || 0);
+        if (stockBase !== 0)
+          return res.status(409).json({
+            message: "Não é possível trocar a unidade com estoque em lote; zere o estoque antes.",
+            code: "UNIT_CHANGE_WITH_STOCK",
+          });
+        if (data.minStock === undefined)
+          data.minStock = toBaseQuantity(
+            fromBaseQuantity(existing.minStock ?? 0, existing.unit), unit, true);
+      }
+      if (data.packageQuantity !== undefined && !(data.packageQuantity > 0))
+        return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
+      await assertDurableWritable();
+      const p = await storage.updateProduct(id, data);
+      queueDurableRow("products", id);
+      await confirmStockDurable("product-update");
+      res.json(presentProduct(p));
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao atualizar produto" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao atualizar produto", code: err.code });
     }
   });
 
@@ -2933,10 +3365,18 @@ export async function registerRoutes(
       if (!dbUser) return res.status(401).json({ message: "Usuário não encontrado" });
       const valid = await comparePassword(dbUser.password, password);
       if (!valid) return res.status(401).json({ message: "Senha incorreta" });
-      await storage.clearAllProducts(user.username);
+      await assertDurableWritable();
+      const cleared: any = await storage.clearAllProducts(user.username, enterpriseScope(user), user.id);
+      for (const id of cleared?.productIds ?? []) queueDurableRow("products", id);
+      for (const id of cleared?.batchIds ?? []) {
+        queueDurableRow("batches", id);
+        queueLatestStockLog("batch_logs", "batch_id=?", [id]);
+      }
+      if (cleared?.snapshotId) queueDurableRow("stock_snapshots", cleared.snapshotId);
+      await confirmStockDurable("stock-clear-all");
       res.status(204).send();
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao limpar estoque" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao limpar estoque", code: err.code });
     }
   });
 
@@ -2950,10 +3390,17 @@ export async function registerRoutes(
       if (!dbUser) return res.status(401).json({ message: "Usuário não encontrado" });
       const valid = await comparePassword(dbUser.password, password);
       if (!valid) return res.status(401).json({ message: "Senha incorreta" });
-      const result = await storage.restoreStockSnapshot();
-      res.json(result);
+      await assertDurableWritable();
+      const result: any = await storage.restoreStockSnapshot(enterpriseScope(user), user.id);
+      for (const id of [...(result?.productIds ?? []), ...(result?.deletedProductIds ?? [])]) queueDurableRow("products", id);
+      for (const id of [...(result?.batchIds ?? []), ...(result?.deletedBatchIds ?? [])]) {
+        queueDurableRow("batches", id);
+        queueLatestStockLog("batch_logs", "batch_id=?", [id]);
+      }
+      await confirmStockDurable("stock-restore-snapshot");
+      res.json({ productsRestored: result?.productsRestored ?? result });
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao restaurar estoque" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao restaurar estoque", code: err.code });
     }
   });
 
@@ -2967,27 +3414,46 @@ export async function registerRoutes(
       if (!dbUser) return res.status(401).json({ message: "Usuário não encontrado" });
       const valid = await comparePassword(dbUser.password, password);
       if (!valid) return res.status(401).json({ message: "Senha incorreta" });
-      const count = await storage.zeroAllBatchQuantities(user.username);
-      res.json({ batchesZeroed: count });
+      await assertDurableWritable();
+      const result: any = await storage.zeroAllBatchQuantities(user.username, enterpriseScope(user), user.id);
+      for (const id of result?.batchIds ?? []) {
+        queueDurableRow("batches", id);
+        queueLatestStockLog("batch_logs", "batch_id=?", [id]);
+      }
+      await confirmStockDurable("stock-zero-quantities");
+      res.json({ batchesZeroed: typeof result === "number" ? result : result?.count });
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao zerar quantidades" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao zerar quantidades", code: err.code });
     }
   });
 
   app.delete("/api/products/:id", isAuthenticated, async (req, res) => {
     try {
-      await storage.deleteProduct(Number(req.params.id));
+      const user = req.user as any; const id = Number(req.params.id);
+      const existing: any = await storage.getProduct(id);
+      if (!existing || !inEnterpriseScope(existing, enterpriseScope(user))) return res.status(404).json({ message: "Produto não encontrado" });
+      await assertDurableWritable();
+      const { batchIds }: any = (await storage.deleteProduct(id, user.id)) ?? {};
+      queueDurableRow("products", id);
+      for (const batchId of batchIds ?? []) {
+        queueDurableRow("batches", batchId);
+        queueLatestStockLog("batch_logs", "batch_id=?", [batchId]);
+      }
+      await confirmStockDurable("product-delete");
       res.status(204).send();
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao excluir produto" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao excluir produto", code: err.code });
     }
   });
 
-  // Batches
+  // Batches (variantes/lotes)
   app.get("/api/products/:id/batches", isAuthenticated, async (req, res) => {
     try {
-      const b = await storage.getProductBatches(Number(req.params.id));
-      res.json(b);
+      const product: any = await storage.getProduct(Number(req.params.id));
+      if (!product || !inEnterpriseScope(product, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
+      const b = (await storage.getProductBatches(Number(req.params.id)))
+        .filter((batch: any) => inEnterpriseScope(batch, enterpriseScope(req.user as any)));
+      res.json(b.map((batch: any) => presentBatch(batch, product.unit)));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -2998,69 +3464,110 @@ export async function registerRoutes(
       const user = req.user as any;
       const productId = Number(req.params.id);
       if (!Number.isInteger(productId) || productId <= 0) return res.status(400).json({ message: "Produto inválido" });
-      const { quantity, costPrice, salePrice, packageQuantity, expiryDate, manufactureDate, entryDate, ...rest } = req.body;
+      const product: any = await storage.getProduct(productId);
+      if (!product || !inEnterpriseScope(product, enterpriseScope(user))) return res.status(404).json({ message: "Produto não encontrado" });
+      const { quantity, costPrice, salePrice, packageQuantity, expiryDate, manufactureDate, entryDate, enterpriseId: _ent, id: _bid, productId: _pid, ...rest } = req.body;
       const payload = insertBatchSchema.parse({
         productId,
-        ...rest,
+        ...pickFields(req.body, BATCH_FIELDS),
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : 1,
-        quantity: Number(quantity),
+        quantity: toBaseQuantity(quantity, product.unit),
         costPrice: costPrice ? Math.round(Number(String(costPrice).replace(",", ".")) * 100) : 0,
         salePrice: salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null,
         expiryDate: expiryDate && !Number.isNaN(Date.parse(expiryDate)) ? new Date(expiryDate) : null,
         manufactureDate: manufactureDate && !Number.isNaN(Date.parse(manufactureDate)) ? new Date(manufactureDate) : null,
         entryDate: entryDate && !Number.isNaN(Date.parse(entryDate)) ? new Date(entryDate) : new Date(),
       });
-      const b = await storage.createBatch({ ...payload, userId: user.id } as any);
-      res.status(201).json(b);
+      if (!(Number(payload.packageQuantity) > 0)) return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
+      await assertDurableWritable();
+      const b = await storage.createBatch({ ...payload, enterpriseId: product.enterpriseId ?? (Number(user.enterpriseId || 0) || null), userId: user.id } as any);
+      queueDurableRow("batches", b.id);
+      queueLatestStockLog("batch_logs", "batch_id=?", [b.id]);
+      await confirmStockDurable("batch-create");
+      res.status(201).json(presentBatch(b, product.unit));
     } catch (err: any) {
       if (err instanceof z.ZodError) return res.status(400).json({ message: err.issues[0]?.message || "Dados do lote inválidos" });
-      res.status(500).json({ message: err.message || "Erro ao criar lote" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao criar lote", code: err.code });
     }
   });
 
   app.put("/api/batches/:id", isAuthenticated, async (req, res) => {
     try {
-      const { quantity, costPrice, salePrice, packageQuantity, expiryDate, manufactureDate, entryDate, ...rest } = req.body;
-      const data: any = { ...rest };
+      const user = req.user as any; const id = Number(req.params.id);
+      const [existing] = await db.select().from(batches).where(eq(batches.id, id));
+      if (!existing) return res.status(404).json({ message: "Lote não encontrado" });
+      const product = await storage.getProduct(existing.productId);
+      const { quantity, costPrice, salePrice, packageQuantity, expiryDate, manufactureDate, entryDate } = req.body;
+      const data: any = { ...pickFields(req.body, BATCH_FIELDS) };
       if (packageQuantity !== undefined && packageQuantity !== "") data.packageQuantity = Number(packageQuantity);
-      if (quantity !== undefined) data.quantity = Number(quantity);
+      if (data.packageQuantity !== undefined && !(data.packageQuantity > 0))
+        return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
+      if (quantity !== undefined) data.quantity = toBaseQuantity(quantity, product?.unit, true);
       if (costPrice !== undefined) data.costPrice = Math.round(Number(String(costPrice).replace(",", ".")) * 100);
       if (salePrice !== undefined) data.salePrice = salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null;
-      const parseBatchDate=(v:any)=>{ if(v===undefined||v===null||v==="")return undefined; const d=new Date(v); if(Number.isNaN(d.getTime()))throw Object.assign(new Error("Data do lote inválida"),{status:400}); return d; };
+      const parseBatchDate = (v: any) => { if (v === undefined || v === null || v === "") return undefined; const d = new Date(v); if (Number.isNaN(d.getTime())) throw Object.assign(new Error("Data do lote inválida"), { status: 400 }); return d; };
       if (expiryDate !== undefined) data.expiryDate = parseBatchDate(expiryDate) ?? null;
       if (manufactureDate !== undefined) data.manufactureDate = parseBatchDate(manufactureDate) ?? null;
-      const parsedEntry=parseBatchDate(entryDate); if (parsedEntry) data.entryDate = parsedEntry;
-      const b = await storage.updateBatch(Number(req.params.id), data);
-      res.json(b);
+      const parsedEntry = parseBatchDate(entryDate); if (parsedEntry) data.entryDate = parsedEntry;
+      if (!inEnterpriseScope(existing, enterpriseScope(user))) return res.status(404).json({ message: "Lote não encontrado" });
+      await assertDurableWritable();
+      const b = await storage.updateBatch(id, { ...data, __actorUserId: user.id, __adjustReason: req.body?.adjustReason || req.body?.reason, __enterpriseScope: enterpriseScope(user) } as any, user.id);
+      queueDurableRow("batches", id);
+      queueLatestStockLog("batch_logs", "batch_id=?", [id]);
+      await confirmStockDurable("batch-update");
+      res.json(presentBatch(b, product?.unit));
     } catch (err: any) {
-      res.status(err.status||500).json({ message: err.message || "Erro ao atualizar lote" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao atualizar lote", code: err.code });
     }
   });
 
   app.delete("/api/batches/:id", isAuthenticated, async (req, res) => {
     try {
-      await storage.deleteBatch(Number(req.params.id));
+      const user = req.user as any; const batchId = Number(req.params.id);
+      const ownerRows = localRows("SELECT enterprise_id FROM batches WHERE id=? LIMIT 1", [batchId])[0];
+      if (!ownerRows || !inEnterpriseScope(ownerRows, enterpriseScope(user))) return res.status(404).json({ message: "Lote não encontrado" });
+      await assertDurableWritable();
+      await storage.deleteBatch(batchId, user.id);
+      queueDurableRow("batches", batchId);
+      queueLatestStockLog("batch_logs", "batch_id=?", [batchId]);
+      await confirmStockDurable("batch-delete");
       res.status(204).send();
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao excluir lote" });
+      res.status(stockErrStatus(err)).json({ message: err.message || "Erro ao excluir lote", code: err.code });
     }
   });
 
   app.post("/api/products/:id/deduct", isAuthenticated, async (req, res) => {
     try {
       const user = req.user as any;
-      const { quantity, reason } = req.body;
-      await storage.deductBatchesFefo(Number(req.params.id), Number(quantity), user.id, reason || "Baixa manual");
-      res.json({ ok: true });
+      const productId = Number(req.params.id);
+      const product: any = await storage.getProduct(productId);
+      if (!product || !inEnterpriseScope(product, enterpriseScope(user))) return res.status(404).json({ message: "Produto não encontrado" });
+      const reason = String(req.body.reason || "").trim();
+      if (!reason) return res.status(400).json({ message: "Baixa FEFO exige motivo para o log." });
+      const quantity = toBaseQuantity(req.body.quantity, product.unit);
+      await assertDurableWritable();
+      const allocations: any = await storage.deductBatchesFefo(productId, quantity, user.id, reason, enterpriseScope(user));
+      for (const a of allocations ?? []) {
+        queueDurableRow("batches", a.batchId);
+        if (a.logId) queueDurableRow("batch_logs", a.logId);
+      }
+      await confirmStockDurable("stock-deduct-fefo");
+      res.json({
+        ok: true,
+        allocations: (allocations ?? []).map((a: any) => ({ ...a, quantity: fromBaseQuantity(a.quantity, product.unit) })),
+      });
     } catch (err: any) {
-      res.status(500).json({ message: err.message });
+      res.status(stockErrStatus(err)).json({ message: err.message, code: err.code });
     }
   });
 
   app.get("/api/products/:id/logs", isAuthenticated, async (req, res) => {
     try {
-      const logs = await storage.getBatchLogs(Number(req.params.id));
-      res.json(logs);
+      const product: any = await storage.getProduct(Number(req.params.id));
+      if (!product || !inEnterpriseScope(product, enterpriseScope(req.user as any))) return res.status(404).json({ message: "Produto não encontrado" });
+      const logs = await storage.getBatchLogs(Number(req.params.id), enterpriseScope(req.user as any));
+      res.json(logs.map((l: any) => presentStockLog(l, product.unit)));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3088,11 +3595,14 @@ export async function registerRoutes(
       // IDs acima de 10000 representam itens do inventário no menu.
       if (id > 10000) {
         const inventoryId = id - 10000;
+        await assertDurableWritable();
         const updated = await storage.updateInventoryItem(inventoryId, {
           rotation: Number(rotation),
           imageScale: Number(imageScale)
-        });
-        return res.json(updated);
+        }, user.id);
+        queueDurableRow("inventory", inventoryId);
+        await confirmStockDurable("inventory-adjust-image");
+        return res.json(presentInventory(updated));
       }
 
       const updated = await storage.updateMenuItem(id, {
@@ -3479,6 +3989,9 @@ export async function registerRoutes(
   app.get("/api/cash-register/open", isAuthenticated, async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     const user = req.user as any;
+    if (!Number.isSafeInteger(Number(user.enterpriseId)) || Number(user.enterpriseId) <= 0) {
+      return res.status(409).json({ message: "Conta sem estabelecimento vinculado." });
+    }
     const register = await storage.getOpenCashRegister(user.id);
     if (!register) return res.status(404).json({ message: "No open register" });
     res.json(register);
@@ -3572,7 +4085,7 @@ export async function registerRoutes(
       return res.status(403).json({ message: "Acesso restrito ao proprietário" });
     }
     const { id, amount } = req.body;
-    const updated = await storage.updateCashRegisterOpeningAmount(id, amount);
+    const updated = await storage.updateCashRegisterOpeningAmount(Number(id), Number(amount), enterpriseScope(user));
     queueDurableRow("cash_register", id); await flushDurableRows();
     res.json(updated);
   });
@@ -3610,41 +4123,104 @@ export async function registerRoutes(
     const register = await storage.getOpenCashRegister(user.id);
     if (!register) return res.status(400).json({ message: "Register must be open to make a sale" });
 
-    const { sale, items, payments, ticketId } = req.body;
-
-    // Fail closed before any database write: malformed lines or payment totals must
-    // never create a sale that cannot be reconciled against stock and the cash register.
-    if (!sale || !Array.isArray(items) || items.length === 0 || !Array.isArray(payments) || payments.length === 0) {
+    const { sale, items: rawItems, payments, ticketId } = req.body;
+    // AUDITORIA 18/12 lote-seguranca: servidor precifica. Preço/status/total
+    // do cliente são ignorados; item inventado/vencido/outra empresa = 400/404.
+    if (!sale || !Array.isArray(rawItems) || rawItems.length === 0 || !Array.isArray(payments) || payments.length === 0) {
       return res.status(400).json({ message: "Venda exige dados, ao menos um item e ao menos um pagamento." });
     }
-    const totalAmount = Number(sale.totalAmount);
-    if (!Number.isSafeInteger(totalAmount) || totalAmount <= 0) {
-      return res.status(400).json({ message: "Total da venda deve ser um valor positivo em centavos." });
+    const requestedStatus = String(sale.status || "completed").toLowerCase();
+    if (!["completed","simulation"].includes(requestedStatus)) {
+      return res.status(400).json({ message: "Status de venda não permitido na criação." });
     }
-    for (const [index, item] of items.entries()) {
-      const quantity = Number(item?.quantity);
-      const unitPrice = Number(item?.unitPrice);
-      const totalPrice = Number(item?.totalPrice);
-      const unitType = String(item?.unitType || "unit").toLowerCase();
-      // Produtos vendidos por peso chegam ao backend com quantidade em gramas,
-      // enquanto unitPrice permanece em centavos por kg. O subtotal, portanto,
-      // precisa ser convertido de gramas para kg antes da validação.
-      const expectedTotalPrice = unitType === "kg"
-        ? Math.round((quantity * unitPrice) / 1000)
-        : quantity * unitPrice;
-      if (!Number.isSafeInteger(quantity) || quantity <= 0 ||
-          !Number.isSafeInteger(unitPrice) || unitPrice < 0 ||
-          !Number.isSafeInteger(totalPrice) || totalPrice < 0 ||
-          !Number.isSafeInteger(expectedTotalPrice) || totalPrice !== expectedTotalPrice) {
-        return res.status(400).json({ message: `Item ${index + 1} inválido: quantidade, preço unitário e subtotal não correspondem ao tipo de unidade informado.` });
+    const idempotencyKey = String(req.get("Idempotency-Key") || sale.idempotencyKey || "").trim() || null;
+    if (requestedStatus === "completed" && !idempotencyKey) {
+      return res.status(400).json({ message: "Informe Idempotency-Key para concluir a venda.", code: "IDEMPOTENCY_KEY_REQUIRED" });
+    }
+    if (idempotencyKey && (idempotencyKey.length < 8 || idempotencyKey.length > 200)) {
+      return res.status(400).json({ message: "Idempotency-Key inválida.", code: "IDEMPOTENCY_KEY_INVALID" });
+    }
+    // Hash do payload semântico (sem preço/total do cliente): mesma chave +
+    // mesmo carrinho = replay; mesma chave + outro carrinho = 409.
+    const idempotencyRequestHash = idempotencyKey ? createHash("sha256").update(JSON.stringify({
+      status: requestedStatus,
+      items: rawItems.map((i: any) => [String(i?.itemType || "").toLowerCase(), Number(i?.itemId), Number(i?.quantity)]),
+      payments: payments.map((p: any) => [String(p?.method || ""), Number(p?.amount), p?.creditCustomerId ?? null]),
+      discountAmount: Number(sale.discountAmount ?? sale.discount?.amountCents ?? 0),
+      creditCustomerId: sale.creditCustomerId ?? null,
+      suspendedSaleId: sale.suspendedSaleId ?? null,
+      ticketId: ticketId ?? null,
+    })).digest("hex") : null;
+    if (idempotencyKey) {
+      const existing = localRows("SELECT * FROM sales WHERE idempotency_key=? AND enterprise_id IS ? LIMIT 1",
+        [idempotencyKey, Number(user.enterpriseId || 0) || null])[0];
+      if (existing) {
+        if (existing.idempotency_request_hash && existing.idempotency_request_hash !== idempotencyRequestHash) {
+          return res.status(409).json({ message: "Idempotency-Key já usada com outro payload de venda.", code: "IDEMPOTENCY_KEY_REUSED" });
+        }
+        return res.json({ id: Number(existing.id), totalAmount: Number(existing.total_amount), status: String(existing.status), enterpriseId: existing.enterprise_id, idempotentReplay: true });
       }
     }
-    const itemsTotal = items.reduce((sum: number, item: any) => sum + Number(item.totalPrice), 0);
-    const discountAmount = Number(sale.discountAmount ?? sale.discount?.amountCents ?? (itemsTotal - totalAmount));
-    if (!Number.isSafeInteger(itemsTotal) || !Number.isSafeInteger(discountAmount) ||
-        discountAmount < 0 || itemsTotal - discountAmount !== totalAmount) {
-      return res.status(400).json({ message: "Bruto dos itens menos desconto deve corresponder ao total da venda." });
+    const scope = enterpriseScope(user);
+    const rowInScope = (row: any) => scope === null || (row?.enterprise_id != null && Number(row.enterprise_id) === scope); // legado NULL fail-closed p/ tenant
+    const notExpired = (row: any) => {
+      const exp = row?.expiry_date; if (exp == null) return true;
+      const ms = typeof exp === "number" ? (exp < 1e11 ? exp * 1000 : exp) : Date.parse(String(exp));
+      return !Number.isFinite(ms) || ms >= Date.now();
+    };
+    const items: any[] = [];
+    for (const [index, raw] of rawItems.entries()) {
+      const quantity = Number(raw?.quantity);
+      const itemId = Number(raw?.itemId);
+      const itemType = String(raw?.itemType || "").trim().toLowerCase();
+      if (!Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isSafeInteger(itemId) || itemId <= 0 || !itemType)
+        return res.status(400).json({ message: `Item ${index + 1} inválido.` });
+      let unitPrice: number | null = null; let unitType = "unit";
+      let exactTotal: number | null = null; // pacote: total sem arredondar antes
+      if (itemType === "product" && itemId >= 500000) {
+        const row = localRows("SELECT b.*, p.unit AS product_unit, p.sale_price AS product_sale_price, p.sale_price_unit AS product_sale_price_unit, p.package_quantity AS product_package_quantity FROM batches b JOIN products p ON p.id=b.product_id WHERE b.id=? LIMIT 1", [itemId - 500000])[0];
+        if (!row || !rowInScope(row)) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
+        if (!notExpired(row)) return res.status(400).json({ message: `Item ${index + 1} vencido não pode ser vendido.` });
+        unitType = String(row.product_unit || "unit").toLowerCase() === "kg" ? "kg" : "unit";
+        const pkgQty = Math.max(Number(row.package_quantity || row.product_package_quantity || 1), 0.000001);
+        const rawPrice = row.sale_price ?? row.product_sale_price;
+        const priceUnit = String(row.sale_price != null ? (row.sale_price_unit || "unit") : (row.product_sale_price_unit || "unit")).toLowerCase();
+        unitPrice = rawPrice == null ? null : Math.round(Number(rawPrice) / (priceUnit === "package" ? pkgQty : 1));
+        // Total exato (P2 PR #70): preço do pacote × fração vendida, sem
+        // passar pelo unitPrice arredondado (ex.: R$10/3un × 3 = R$10,00,
+        // não 3×R$3,33). quantity em gramas p/ kg, unidades p/ unit.
+        if (rawPrice != null && priceUnit === "package")
+          exactTotal = Math.round(Number(rawPrice) * quantity / (pkgQty * (unitType === "kg" ? 1000 : 1)));
+      } else if (itemId >= 10000 && itemId < 500000) {
+        const row = localRows("SELECT * FROM inventory WHERE id=? LIMIT 1", [itemId - 10000])[0];
+        if (!row || !rowInScope(row)) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
+        if (!notExpired(row)) return res.status(400).json({ message: `Item ${index + 1} vencido não pode ser vendido.` });
+        unitType = String(row.unit || "unit").toLowerCase() === "kg" ? "kg" : "unit";
+        unitPrice = row.sale_price != null ? Number(row.sale_price) : (row.cost_price != null ? Math.round(Number(row.cost_price) * 1.3) : null);
+      } else if (itemType === "service") {
+        const row = localRows("SELECT * FROM services WHERE id=? AND is_active=1 LIMIT 1", [itemId])[0];
+        if (!row) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
+        unitPrice = Number(row.price);
+      } else if (itemType === "menu" || itemType === "menu_item" || itemType === "product") {
+        const row = localRows("SELECT * FROM menu_items WHERE id=? AND is_available=1 LIMIT 1", [itemId])[0];
+        if (!row) return res.status(404).json({ message: `Item ${index + 1} não encontrado.` });
+        unitPrice = Number(row.price);
+      } else {
+        return res.status(400).json({ message: `Item ${index + 1}: tipo não vendável.` });
+      }
+      if (unitPrice == null || !Number.isSafeInteger(unitPrice) || unitPrice <= 0)
+        return res.status(400).json({ message: `Item ${index + 1} sem preço de venda cadastrado.` });
+      // Unidade canônica: kg trafega em GRAMAS (quantity) e preço é por kg;
+      // estoque em kg decimal é convertido na baixa (storage), nunca 1000×.
+      const totalPrice = exactTotal ?? (unitType === "kg" ? Math.round((quantity * unitPrice) / 1000) : quantity * unitPrice);
+      items.push({ itemType, itemId, quantity, unitPrice, totalPrice, unitType, discountAmount: 0 });
     }
+    const itemsTotal = items.reduce((sum: number, item: any) => sum + item.totalPrice, 0);
+    const discountAmount = Number(sale.discountAmount ?? sale.discount?.amountCents ?? 0);
+    if (!Number.isSafeInteger(itemsTotal) || itemsTotal <= 0 || !Number.isSafeInteger(discountAmount) || discountAmount < 0 || discountAmount > itemsTotal) {
+      return res.status(400).json({ message: "Desconto inválido para o total calculado pelo servidor." });
+    }
+    const totalAmount = itemsTotal - discountAmount;
     for (const [index, payment] of payments.entries()) {
       const amount = Number(payment?.amount);
       if (!String(payment?.method || "") || !Number.isSafeInteger(amount) || amount <= 0) {
@@ -3653,7 +4229,7 @@ export async function registerRoutes(
     }
     const paymentsTotal = payments.reduce((sum: number, payment: any) => sum + Number(payment.amount), 0);
     if (!Number.isSafeInteger(paymentsTotal) || paymentsTotal !== totalAmount) {
-      return res.status(400).json({ message: "A soma dos pagamentos deve corresponder exatamente ao total da venda." });
+      return res.status(400).json({ message: "A soma dos pagamentos deve corresponder ao total calculado pelo servidor." });
     }
 
     const creditPayment = payments.find((p: any) => String(p?.method) === "credit_internal");
@@ -3666,6 +4242,21 @@ export async function registerRoutes(
     if (creditPayment && payments.filter((p:any)=>String(p?.method)==="credit_internal").length > 1) {
       return res.status(400).json({ message: "A venda pode ter somente um pagamento em Crédito Interno." });
     }
+    let creditCustomer: any = null;
+    if (creditPayment && requestedStatus !== "simulation") {
+      creditCustomer = localRows("SELECT id,full_name,cpf FROM credit_internal_customers WHERE id=? AND enterprise_id=? LIMIT 1",
+        [creditCustomerId, Number(user.enterpriseId || 0)])[0];
+      if (!creditCustomer) return res.status(400).json({ message: "Cliente de Crédito Interno não encontrado para este estabelecimento.", code: "CREDIT_CUSTOMER_NOT_FOUND" });
+    }
+    if (sale.suspendedSaleId) {
+      const suspended = localRows("SELECT status FROM suspended_sales WHERE id=? AND enterprise_id=? LIMIT 1",
+        [Number(sale.suspendedSaleId), Number(user.enterpriseId || 0)])[0];
+      if (!suspended) return res.status(400).json({ message: "Venda suspensa não encontrada para este estabelecimento." });
+    }
+    if (ticketId) {
+      const ticket = localRows("SELECT id FROM tickets WHERE id=? LIMIT 1", [Number(ticketId)])[0];
+      if (!ticket) return res.status(400).json({ message: "Comanda não encontrada." });
+    }
     // Validação contra a configuração do caixa (desconto/CPF/métodos/taxas/
     // estoque). Simulação não passa: não baixa estoque nem lança financeiro
     // (storage.createSale isola status=simulation), só confere os totais acima.
@@ -3674,32 +4265,56 @@ export async function registerRoutes(
       try {
         cashierValidation = validateSaleAgainstConfig({
           enterpriseId: Number(user.enterpriseId || 0),
-          terminalId: sale.terminalId ? Number(sale.terminalId) : (register as any).terminalId ?? null,
+          terminalId: (register as any).terminalId ?? null,
           user,
-          sale: { ...sale, discountAmount, discountReason: sale.discountReason ?? sale.discount?.reason ?? null },
+          sale: { ...sale, customerName: creditCustomer?.full_name ?? sale.customerName, customerTaxId: creditCustomer?.cpf ?? sale.customerTaxId, discountAmount, discountReason: sale.discountReason ?? sale.discount?.reason ?? null },
           items, payments,
         });
       } catch (err: any) {
         return res.status(err.status || 400).json({ message: err.message, code: err.code });
       }
     }
-    const { discount: _discountDraft, subtotalAmount: _subtotalAmount, suspendedSaleId: _suspendedSaleId, ...saleFields } = sale;
+    // Whitelist estrita: id/fiscal*/status/total/terminal do body nunca entram.
+    const cleanText = (v: any, max: number) => { const t = String(v ?? "").trim().slice(0, max); return t || null; };
     const parsedSale = insertSaleSchema.parse({
-      ...saleFields,
+      customerName: cleanText(creditCustomer?.full_name ?? sale.customerName, 200),
+      customerTaxId: cleanText(creditCustomer?.cpf ?? sale.customerTaxId, 20),
+      customerEmail: cleanText(sale.customerEmail, 200),
+      customerAddress: cleanText(sale.customerAddress, 300),
+      customerCity: cleanText(sale.customerCity, 120),
+      customerState: cleanText(sale.customerState, 2),
+      customerZip: cleanText(sale.customerZip, 12),
+      status: requestedStatus,
+      totalAmount,
+      idempotencyKey,
+      idempotencyRequestHash,
       cashRegisterId: register.id,
       userId: user.id,
       enterpriseId: Number(user.enterpriseId || 0) || null,
-      terminalId: sale.terminalId ? Number(sale.terminalId) : (register as any).terminalId ?? null,
+      terminalId: (register as any).terminalId ?? null,
       grossAmount: cashierValidation?.grossCents ?? itemsTotal,
       discountAmount: cashierValidation?.discountCents ?? discountAmount,
-      discountReason: sale.discountReason ?? sale.discount?.reason ?? null,
+      discountReason: cleanText(sale.discountReason ?? sale.discount?.reason, 500),
       discountAuthorizedBy: discountAmount > 0 ? user.id : null,
-      fiscalStatus: sale.customerTaxId ? "pending" : "none",
+      fiscalStatus: requestedStatus === "simulation" ? "none" : ((creditCustomer?.cpf || sale.customerTaxId) ? "pending" : "none"),
+      fiscalType: "NFCe",
       createdAt: new Date()
     });
     const parsedItems = items.map((item: any) => insertSaleItemSchema.parse(item));
     const parsedPayments = (cashierValidation?.payments ?? payments).map((p: any) =>
-      insertPaymentSchema.parse({ ...p, enterpriseId: Number(user.enterpriseId || 0) || null }));
+      insertPaymentSchema.parse({
+        method: String(p.method), amount: Number(p.amount),
+        brand: p.brand ?? null, installments: Number(p.installments || 1),
+        authorizationCode: p.authorizationCode ?? p.authCode ?? null,
+        nsu: p.nsu ?? null,
+        tenderedAmount: p.tenderedAmount ?? p.tenderedCents ?? null,
+        changeAmount: Number(p.changeAmount || 0),
+        cardKind: p.cardKind ?? null, pixTxid: p.pixTxid ?? null,
+        creditCustomerId: creditCustomer ? Number(creditCustomer.id) : (p.creditCustomerId ?? null),
+        feeAmount: Number(p.feeAmount || 0),
+        netAmount: p.netAmount ?? null,
+        enterpriseId: Number(user.enterpriseId || 0) || null,
+      }));
 
     const newSale = await storage.createSale(
       parsedSale,
@@ -3708,21 +4323,22 @@ export async function registerRoutes(
       creditPayment ? { customerId: creditCustomerId!, enterpriseId: Number(user.enterpriseId || 0) } : undefined
     );
 
-    if (sale.suspendedSaleId) {
+    const replay = (newSale as any).idempotentReplay === true;
+    if (!replay && sale.suspendedSaleId) {
       try {
         localSqlite.run(
           "UPDATE suspended_sales SET status='completed', completed_sale_id=?, updated_at=? WHERE id=? AND enterprise_id=?",
           [newSale.id, Date.now(), Number(sale.suspendedSaleId), Number(user.enterpriseId || 0)]);
       } catch (err) { console.error("[SALE] Falha ao concluir venda suspensa:", err); }
     }
-    if (ticketId) {
+    if (!replay && ticketId) {
       // Mark ticket as completed when sale is finalized
       await db.update(tickets).set({ status: "completed" }).where(eq(tickets.id, ticketId));
     }
 
     // Notificação Webhook Simples (Ex: para o dono receber via celular)
     const WEBHOOK_URL = process.env.NOTIFICATION_WEBHOOK_URL;
-    if (WEBHOOK_URL) {
+    if (!replay && WEBHOOK_URL) {
       fetch(WEBHOOK_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3744,14 +4360,23 @@ export async function registerRoutes(
       if (String(item.itemType).toLowerCase() === "product" && iid >= 500000) queueDurableRow("batches", iid - 500000);
       else if (iid >= 10000 && iid < 500000) queueDurableRow("inventory", iid - 10000);
     }
+    queueDurableRows("batch_logs", "reason=?", [`Venda #${newSale.id}`]);
+    queueDurableRows("inventory_logs", "reason=?", [`Venda #${newSale.id}`]);
     await flushDurableRows(); // venda só confirma após commit Neon verificado
     requestDurableCheckpoint("sale-create");
     return res.json(newSale);
     } catch (err: any) {
+      // Corrida de retry simultâneo: índice único barrou a segunda inserção.
+      const key = String(req.get("Idempotency-Key") || req.body?.sale?.idempotencyKey || "").trim();
+      if (key && /unique|constraint/i.test(String(err?.message || ""))) {
+        const existing = localRows("SELECT id,total_amount,status,enterprise_id FROM sales WHERE idempotency_key=? AND enterprise_id IS ? LIMIT 1",
+          [key, Number((req.user as any)?.enterpriseId || 0) || null])[0];
+        if (existing) return res.json({ id: Number(existing.id), totalAmount: Number(existing.total_amount), status: String(existing.status), enterpriseId: existing.enterprise_id, idempotentReplay: true });
+      }
       console.error("[SALE_CREATE] Falha ao registrar venda:", err);
-      return res.status(500).json({
-        message: "Não foi possível concluir a venda. Consulte vendas, estoque e financeiro antes de repetir a operação.",
-        code: "SALE_CREATE_FAILED"
+      return res.status(err?.status || 500).json({
+        message: err?.status ? err.message : "Não foi possível concluir a venda. Consulte vendas, estoque e financeiro antes de repetir a operação.",
+        code: err?.code || "SALE_CREATE_FAILED"
       });
     }
   });
@@ -3775,11 +4400,11 @@ export async function registerRoutes(
       const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 200);
       const offset = Math.max(Number(req.query.offset || 0), 0);
 
-      const registers = (await storage.getCashRegisters(filters)).slice(offset, offset + limit);
+      const registers = (await storage.getCashRegisters({ ...filters, enterpriseId: enterpriseScope(req.user as any) })).slice(offset, offset + limit);
       
       // For each register, fetch its sales with items
       const enrichedRegisters = await Promise.all(registers.map(async (reg) => {
-        const regSales = await storage.getSalesByRegisterId(reg.id);
+        const regSales = await storage.getSalesByRegisterId(reg.id, enterpriseScope(req.user as any));
         const enrichedSales = await Promise.all(regSales.map(async (sale) => {
           const items = await storage.getSaleItems(sale.id);
           const payments = await storage.getPayments(sale.id);
@@ -3814,7 +4439,7 @@ export async function registerRoutes(
     }
 
     const filters = { startDate, endDate };
-    const salesList = await storage.getSales(filters);
+    const salesList = await storage.getSales({ ...filters, enterpriseId: enterpriseScope(req.user as any) });
     res.json(salesList);
   });
 
@@ -3830,8 +4455,16 @@ export async function registerRoutes(
         return res.status(400).json({ message: "ID de venda inválido" });
       }
 
-      const cancelledSale = await storage.cancelSale(id);
-      queueDurableRow("sales", id); queueDurableRows("transactions", "source_id=?", [id]); await flushDurableRows();
+      const cancelledSale = await storage.cancelSale(id, enterpriseScope(user));
+      queueDurableRow("sales", id); queueDurableRows("transactions", "source_id=?", [id]);
+      for (const item of await storage.getSaleItems(id)) {
+        const iid = Number((item as any).itemId);
+        if (String((item as any).itemType).toLowerCase() === "product" && iid >= 500000) queueDurableRow("batches", iid - 500000);
+        else if (iid >= 10000 && iid < 500000) queueDurableRow("inventory", iid - 10000);
+      }
+      queueDurableRows("batch_logs", "reason=?", [`Estorno Venda Cancelada #${id}`]);
+      queueDurableRows("inventory_logs", "reason=?", [`Estorno Venda Cancelada #${id}`]);
+      await flushDurableRows();
       res.json(cancelledSale);
     } catch (err: any) {
       console.error(`Erro ao cancelar venda #${req.params.id}:`, err);
@@ -3873,7 +4506,7 @@ export async function registerRoutes(
       }
 
       const filters = { startDate, endDate };
-      const list = await storage.getTransactions(filters);
+      const list = await storage.getTransactions({ ...filters, enterpriseId: enterpriseScope(req.user as any) });
       console.log('Storage returned transactions count:', list.length);
       res.json(list);
     } catch (err) {
@@ -3885,12 +4518,32 @@ export async function registerRoutes(
   app.post("/api/transactions", isAuthenticated, async (req, res) => {
     try {
       const user = req.user as any;
+      // Lançamento manual: origem carimbada pelo servidor (cliente não forja
+      // venda/estorno/baixa), categorias de venda reservadas, affectsResult
+      // só 0/1 explícito. DRE/fluxo leem isso em server/financeiro.ts.
+      if (["vendas", "contas_a_receber"].includes(String(req.body?.category || "")))
+        return res.status(400).json({ message: "Categoria reservada a vendas/contas; use outro lançamento ou contas a pagar/receber." });
       const input = insertTransactionSchema.parse({
-        ...req.body,
+        businessType: req.body?.businessType || "outro",
+        type: req.body?.type,
+        category: req.body?.category,
+        description: req.body?.description,
+        amount: req.body?.amount,
         enterpriseId: Number(user?.enterpriseId || 0) || null,
-        affectsResult: req.body?.affectsResult ?? 1,
+        cashRegisterId: null,
+        sourceType: "manual",
+        sourceId: null,
+        method: typeof req.body?.method === "string" ? req.body.method.slice(0, 40) : null,
+        affectsResult: req.body?.affectsResult === 0 || req.body?.affectsResult === false ? 0 : 1,
       });
       const transaction = await storage.createTransaction(input);
+      queueDurableRow("transactions", (transaction as any).id);
+      try { await flushDurableRows(); }
+      catch (e: any) {
+        return res.status(503).json({ code: "DURABILITY_NOT_CONFIRMED",
+          message: "Lançamento gravado localmente sem confirmação durável; confira antes de repetir.",
+          detail: e?.message || String(e) });
+      }
       res.status(201).json(transaction);
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -3904,23 +4557,52 @@ export async function registerRoutes(
   app.delete("/api/transactions/:id", isAuthenticated, async (req, res) => {
     try {
       const id = parseInt(req.params.id);
-      await storage.deleteTransaction(id);
+      const scope = enterpriseScope(req.user as any);
+      const row = localSqlite.exec(
+        "SELECT enterprise_id, source_type FROM transactions WHERE id=?", [id])[0]?.values?.[0];
+      if (!row) return res.status(404).json({ message: "Lançamento não encontrado." });
+      if (scope !== null && (row[0] == null || Number(row[0]) !== scope))
+        return res.status(404).json({ message: "Lançamento não encontrado." });
+      if (row[1] && row[1] !== "manual")
+        return res.status(409).json({ message: "Lançamento de venda/caixa/baixa não se apaga: use estorno/cancelamento da origem." });
+      await storage.deleteTransaction(id, scope);
+      queueDurableRow("transactions", id); // tombstone no merge de boot
+      try { await flushDurableRows(); }
+      catch (e: any) {
+        return res.status(503).json({ code: "DURABILITY_NOT_CONFIRMED",
+          message: "Exclusão local sem confirmação durável.", detail: e?.message || String(e) });
+      }
       res.status(200).json({ message: "Transaction deleted" });
-    } catch (err) {
-      res.status(500).json({ message: "Internal server error" });
+    } catch (err: any) {
+      res.status(err.status || 500).json({ message: err.message || "Internal server error" });
     }
   });
 
   // Inventory API
   app.post("/api/inventory/log", isAuthenticated, async (req, res) => {
-    const user = req.user as any;
-    const log = await storage.createInventoryLog({ ...req.body, userId: user.id });
-    const inv = await storage.getInventoryItem(log.inventoryId);
-    if (inv) {
-      const newQty = log.type === "in" ? inv.quantity + log.quantity : inv.quantity - log.quantity;
-      await storage.updateInventory(inv.id, newQty);
+    try {
+      const user = req.user as any;
+      const inventoryId = Number(req.body.inventoryId);
+      const inv: any = await storage.getInventoryItem(inventoryId);
+      if (!inv || !inEnterpriseScope(inv, enterpriseScope(user))) return res.status(404).json({ message: "Item de inventário não encontrado" });
+      const reason = String(req.body.reason || "").trim();
+      if (!reason) return res.status(400).json({ message: "Motivo da movimentação é obrigatório.", code: "REASON_REQUIRED" });
+      const type = String(req.body.type || "").toLowerCase();
+      const quantity = toBaseQuantity(Math.abs(Number(req.body.quantity)), inv.unit);
+      await assertDurableWritable();
+      const log = await storage.createInventoryLog({
+        inventoryId, type, quantity,
+        signedQuantity: type === "adjust" && Number(req.body.quantity) < 0 ? -quantity : quantity,
+        reason, userId: user.id,
+        enterpriseId: inv.enterpriseId ?? enterpriseScope(user),
+      } as any);
+      queueDurableRow("inventory", inventoryId);
+      queueDurableRow("inventory_logs", log.id);
+      await confirmStockDurable("inventory-log");
+      res.json(presentStockLog(log, inv.unit));
+    } catch (err: any) {
+      res.status(stockErrStatus(err)).json({ message: err.message, code: err.code });
     }
-    res.json(log);
   });
   app.post("/api/tickets/:id/items", isAuthenticated, async (req, res) => {
     try {

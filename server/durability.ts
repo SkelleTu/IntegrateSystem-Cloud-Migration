@@ -11,8 +11,16 @@ import { neonPool } from "./neon-db.js";
 export const DURABLE_TABLES = new Set([
   "sales","sale_items","payments","cash_register","platform_state",
   "transactions","batches","inventory",
+  "financial_entries","financial_settlements", // financeiro: contas/baixas write-through igual caixa
+  // Estoque completo (lote fiscal-estoque 18/12): produto/variante-lote,
+  // histórico de movimentação, legado, reposições e snapshot de estoque.
+  "products","batch_logs","inventory_logs","inventory_restocks","stock_snapshots",
   "cashier_terminals","cashier_settings","cashier_movements",
   "cashier_summaries","suspended_sales","sale_reversals","cashier_audit",
+  // Fiscal (lote fiscal 18/12): documentos/eventos espelhados. Numeração
+  // tem tabela Neon própria (aura_fiscal_numbering, fiscal-store).
+  // fiscal_settings NÃO entra: contém PFX/senha/CSC (segredo não duplica).
+  "nfce","fiscal_events",
 ]);
 const revision = () => process.env.K_REVISION || process.env.AURA_REVISION || "local";
 let epoch: number | null = null;
@@ -20,6 +28,7 @@ let generation = 0;
 let lastWriteAt: number | null = null;
 let lastError: string | null = null;
 let restoredGeneration = 0;
+let stockGramsMigrated: boolean | null = null;
 const pending = new Map<string, { table: string; key: string }>();
 
 function localGeneration(): number {
@@ -45,6 +54,7 @@ async function ensurePg(client: any) {
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(table_name,row_key))`);
   await client.query("INSERT INTO public.aura_durable_meta(id) VALUES(1) ON CONFLICT(id) DO NOTHING");
+  await client.query("ALTER TABLE public.aura_durable_meta ADD COLUMN IF NOT EXISTS stock_grams_migrated_at TIMESTAMPTZ");
 }
 /** Fencing: revisão nova assume epoch novo; escrita de epoch velho falha. */
 export async function claimDurableWriter(): Promise<void> {
@@ -65,6 +75,16 @@ export async function claimDurableWriter(): Promise<void> {
     await client.query("COMMIT");
   } catch (e) { await client.query("ROLLBACK").catch(()=>{}); throw e; }
   finally { client.release(); }
+}
+/** Pré-checagem fail-closed ANTES de mutar estoque: sem Neon/fencing em
+ *  produção a rota nem começa (503), em vez de gravar local e falhar depois. */
+export async function assertDurableWritable(): Promise<void> {
+  if (!neonPool) {
+    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+      throw Object.assign(new Error("[DURABILITY] Neon ausente: operação de estoque não confirmada."), { status: 503, code: "DURABILITY_NOT_CONFIRMED" });
+    return;
+  }
+  if (epoch === null) await claimDurableWriter();
 }
 function sqliteRow(table: string, key: string): any | null {
   const where = table === "platform_state" ? "enterprise_id=? AND user_id=?" : "id=?";
@@ -138,7 +158,7 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
   await claimDurableWriter();
   if (!neonPool) return { merged: 0, generation };
   const r = await neonPool.query(
-    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation", [local]);
+    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation, CASE table_name WHEN 'products' THEN 0 WHEN 'inventory' THEN 1 WHEN 'batches' THEN 2 WHEN 'stock_snapshots' THEN 3 WHEN 'batch_logs' THEN 4 WHEN 'inventory_logs' THEN 5 WHEN 'inventory_restocks' THEN 6 ELSE 7 END, row_key", [local]);
   let merged = 0;
   localSqlite.exec("BEGIN TRANSACTION");
   try {
@@ -175,6 +195,111 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
   console.log(`[DURABILITY] merge Neon->SQLite: ${merged} linhas, geração ${generation} (checkpoint ${local})`);
   return { merged, generation };
 }
+
+const STOCK_TABLES = ["products","batches","batch_logs","inventory","inventory_logs","inventory_restocks","stock_snapshots"];
+function tableExists(t: string): boolean {
+  try { return Boolean(localSqlite.exec("SELECT name FROM sqlite_master WHERE type='table' AND name=?",[t])[0]?.values?.length); } catch { return false; }
+}
+function convertStockKgToGramsLocal(): void {
+  // Unidade canônica do estoque: quantity/min_stock em unidade-base inteira
+  // (unidade, ou GRAMAS p/ produto kg — igual ao item de venda do PDV).
+  // Antes: lote kg gravava kg decimal (5.500) e a venda baixava gramas (500)
+  // do mesmo campo. package_quantity continua na unidade do produto (kg/un).
+  const run = (sql: string) => { try { localSqlite.exec(sql); } catch (e:any) { if (!/no such (table|column)/i.test(String(e?.message||e))) throw e; } };
+  if (tableExists("products")) run("UPDATE products SET min_stock=CAST(ROUND(min_stock*1000) AS INTEGER) WHERE lower(unit)='kg'");
+  if (tableExists("batches") && tableExists("products"))
+    run("UPDATE batches SET quantity=CAST(ROUND(quantity*1000) AS INTEGER) WHERE product_id IN (SELECT id FROM products WHERE lower(unit)='kg')");
+  if (tableExists("batch_logs") && tableExists("products"))
+    // Log de venda/estorno já era gramas; entrada/baixa manual era kg.
+    run(`UPDATE batch_logs SET quantity=CAST(ROUND(quantity*1000) AS INTEGER)
+         WHERE product_id IN (SELECT id FROM products WHERE lower(unit)='kg')
+           AND COALESCE(reason,'') NOT LIKE 'Venda #%' AND COALESCE(reason,'') NOT LIKE 'Estorno Venda%'`);
+  if (tableExists("inventory"))
+    run("UPDATE inventory SET quantity=CAST(ROUND(quantity*1000) AS INTEGER), min_stock=CAST(ROUND(min_stock*1000) AS INTEGER) WHERE lower(unit)='kg'");
+  if (tableExists("inventory_logs") && tableExists("inventory"))
+    run(`UPDATE inventory_logs SET quantity=CAST(ROUND(quantity*1000) AS INTEGER)
+         WHERE inventory_id IN (SELECT id FROM inventory WHERE lower(unit)='kg')
+           AND COALESCE(reason,'') NOT LIKE 'Venda #%' AND COALESCE(reason,'') NOT LIKE 'Estorno Venda%'`);
+  if (tableExists("inventory_restocks") && tableExists("inventory"))
+    run("UPDATE inventory_restocks SET quantity=CAST(ROUND(quantity*1000) AS INTEGER) WHERE inventory_id IN (SELECT id FROM inventory WHERE lower(unit)='kg')");
+  if (tableExists("stock_snapshots")) {
+    const q = localSqlite.exec("SELECT id,products_json,batches_json FROM stock_snapshots");
+    for (const [id,pj,bj] of q[0]?.values || []) {
+      try {
+        const prods = JSON.parse(String(pj)); const kgIds = new Set(prods.filter((x:any)=>String(x.unit).toLowerCase()==="kg").map((x:any)=>x.id));
+        for (const x of prods) if (kgIds.has(x.id)) x.minStock = Math.round(Number(x.minStock||0)*1000);
+        const bats = JSON.parse(String(bj));
+        for (const x of bats) if (kgIds.has(x.productId)) x.quantity = Math.round(Number(x.quantity||0)*1000);
+        localSqlite.run("UPDATE stock_snapshots SET products_json=?,batches_json=? WHERE id=?",[JSON.stringify(prods),JSON.stringify(bats),id]);
+      } catch { /* snapshot ilegível: restore dele já falharia; não travar boot */ }
+    }
+  }
+}
+/** Migração kg->gramas UMA vez, atômica com o Neon: flag+generation+seed de
+ *  todo o estoque na mesma transação. Checkpoint velho (kg) + merge traz as
+ *  linhas em gramas e a flag manda pular — nunca converte 2x. Chamar no boot
+ *  DEPOIS de restoreDurableMerge(), antes das rotas. Falha = boot falha
+ *  (fail-closed), nunca vender com unidade ambígua. */
+export async function migrateStockUnitsToGramsOnce(): Promise<{ migrated: boolean; seeded: number }> {
+  if (!neonPool) {
+    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+      throw new Error("[DURABILITY] Neon ausente em produção: migração de estoque fail-closed.");
+    try {
+      const done = localSqlite.exec("SELECT value FROM aura_stock_unit_state WHERE key='grams'")[0]?.values?.[0]?.[0];
+      if (done) { stockGramsMigrated = true; return { migrated: false, seeded: 0 }; }
+    } catch { /* tabela ainda não existe */ }
+    convertStockKgToGramsLocal();
+    localSqlite.exec("CREATE TABLE IF NOT EXISTS aura_stock_unit_state (key TEXT PRIMARY KEY, value TEXT)");
+    localSqlite.run("INSERT OR REPLACE INTO aura_stock_unit_state(key,value) VALUES('grams','1')");
+    stockGramsMigrated = true; persistLocalSqlite();
+    return { migrated: true, seeded: 0 };
+  }
+  if (epoch === null) await claimDurableWriter();
+  const client = await neonPool.connect();
+  try {
+    await client.query("BEGIN"); await ensurePg(client);
+    const meta = await client.query("SELECT generation,epoch,writer_revision,stock_grams_migrated_at FROM public.aura_durable_meta WHERE id=1 FOR UPDATE");
+    if (meta.rows[0].stock_grams_migrated_at) {
+      stockGramsMigrated = true; await client.query("COMMIT");
+      return { migrated: false, seeded: 0 };
+    }
+    if (Number(meta.rows[0].epoch) !== epoch || meta.rows[0].writer_revision !== revision())
+      throw new Error("[DURABILITY] Revisão cercada (fencing) na migração de estoque.");
+    convertStockKgToGramsLocal();
+    const upd = await client.query(
+      `UPDATE public.aura_durable_meta SET generation=generation+1, stock_grams_migrated_at=now(),
+         lease_until=now()+interval '60 seconds', updated_at=now()
+       WHERE id=1 AND epoch=$1 AND writer_revision=$2 RETURNING generation`, [epoch, revision()]);
+    if (!upd.rows.length) throw new Error("[DURABILITY] Fencing na migração de estoque.");
+    const g = Number(upd.rows[0].generation);
+    let seeded = 0;
+    for (const table of STOCK_TABLES) {
+      if (!tableExists(table)) continue;
+      const ids = (localSqlite.exec(`SELECT id FROM "${table}"`)[0]?.values || []).map((v:any[])=>String(v[0]));
+      for (const key of ids) {
+        const row = sqliteRow(table, key); if (!row) continue;
+        await client.query(
+          `INSERT INTO public.aura_durable_rows(table_name,row_key,payload,generation,writer_revision)
+           VALUES($1,$2,$3::jsonb,$4,$5)
+           ON CONFLICT(table_name,row_key) DO UPDATE SET payload=EXCLUDED.payload,
+             generation=EXCLUDED.generation, writer_revision=EXCLUDED.writer_revision, updated_at=now()
+           WHERE aura_durable_rows.generation < EXCLUDED.generation`,
+          [table, key, JSON.stringify(row), g, revision()]);
+        seeded++;
+      }
+    }
+    await client.query("COMMIT");
+    setLocalGeneration(g); stockGramsMigrated = true; lastWriteAt = Date.now(); lastError = null;
+    localSqlite.exec("CREATE TABLE IF NOT EXISTS aura_stock_unit_state (key TEXT PRIMARY KEY, value TEXT)");
+    localSqlite.run("INSERT OR REPLACE INTO aura_stock_unit_state(key,value) VALUES('grams','1')");
+    persistLocalSqlite();
+    console.log(`[DURABILITY] estoque kg->gramas migrado; seed durável ${seeded} linhas, geração ${g}`);
+    return { migrated: true, seeded };
+  } catch (e:any) {
+    await client.query("ROLLBACK").catch(()=>{});
+    lastError = e?.message || String(e); throw e;
+  } finally { client.release(); }
+}
 export function getDurabilityStatus() {
   return {
     durablePending: pending.size,
@@ -185,5 +310,6 @@ export function getDurabilityStatus() {
     durableLastWriteAt: lastWriteAt,
     durableLastError: lastError,
     durableNeonConfigured: Boolean(neonPool),
+    durableStockGramsMigrated: stockGramsMigrated,
   };
 }

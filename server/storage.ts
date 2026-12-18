@@ -66,6 +66,12 @@ function normalizeRowDates(row: any): any {
   }
   return row;
 }
+function inEnterprise(row: any, enterpriseId?: number | null): boolean {
+  if (enterpriseId === null || enterpriseId === undefined) return true;
+  const v = row?.enterpriseId ?? row?.enterprise_id;
+  return v != null && Number(v) === Number(enterpriseId);
+}
+// Vencimento de estoque: só isStockExpired (calendário, vence hoje vende).
 function inPeriod(row: any, filters: { startDate?: Date; endDate?: Date }): boolean {
   const ms = toEpochMs(row.createdAt);
   if (ms == null) return !filters.startDate && !filters.endDate;
@@ -190,6 +196,24 @@ function cashierAllowsSaleWithoutStock(enterpriseId: number | null | undefined):
   } catch { return false; }
 }
 
+/** Lote vencido: validade é data de calendário; vence HOJE ainda vende
+ *  (FEFO primeiro), vencido ontem bloqueia venda/baixa FEFO/PDV. */
+export function isStockExpired(expiryDate: any, now = new Date()): boolean {
+  const ms = toEpochMs(expiryDate); if (ms == null) return false;
+  const expiryDay = new Date(ms).toISOString().slice(0, 10); // gravado meia-noite UTC
+  const todaySP = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(now);
+  return expiryDay < todaySP;
+}
+export function stockError(message: string, status = 400, code = "STOCK_INVALID"): Error {
+  return Object.assign(new Error(message), { status, code });
+}
+function assertBaseQuantity(qty: any, allowZero = false): number {
+  const n = Number(qty);
+  if (!Number.isSafeInteger(n) || n < 0 || (!allowZero && n === 0))
+    throw stockError("Quantidade inválida: use unidade-base inteira (unidades ou gramas), maior que zero" + (allowZero ? " ou zero." : "."));
+  return n;
+}
+
 export interface IStorage {
   // Enterprise
   getEnterprises(): Promise<Enterprise[]>;
@@ -240,22 +264,26 @@ export interface IStorage {
   reviewCashRegister(id: number, closingAmount: number, reviewerUserId: number): Promise<CashRegister>;
   autoCloseExpiredCashRegisters(now?: Date): Promise<CashRegister[]>;
   createSale(sale: InsertSale, items: InsertSaleItem[], paymentsData: InsertPayment[], creditContext?: { customerId: number; enterpriseId: number }): Promise<Sale>;
-  getSales(filters: { startDate?: Date; endDate?: Date }): Promise<Sale[]>;
-  cancelSale(id: number): Promise<Sale>;
+  getSales(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<Sale[]>;
+  cancelSale(id: number, enterpriseId?: number | null): Promise<Sale>;
 
   // Financial Transactions
-  getTransactions(filters: { startDate?: Date; endDate?: Date }): Promise<Transaction[]>;
+  getTransactions(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<Transaction[]>;
   createTransaction(transaction: any): Promise<Transaction>;
-  deleteTransaction(id: number): Promise<void>;
+  deleteTransaction(id: number, enterpriseId?: number | null): Promise<void>;
   
   // Inventory
   getInventory(): Promise<Inventory[]>;
   getInventoryItem(id: number): Promise<Inventory | undefined>;
   getInventoryItemByBarcode(barcode: string): Promise<Inventory | undefined>;
-  updateInventory(id: number, quantity: number): Promise<Inventory>;
-  deleteInventoryItem(id: number): Promise<void>;
-  upsertInventory(data: any): Promise<Inventory>;
+  updateInventory(id: number, quantity: number, userId?: number, reason?: string): Promise<Inventory>;
+  deleteInventoryItem(id: number, userId?: number): Promise<void>;
+  upsertInventory(data: any, userId?: number): Promise<Inventory>;
   createInventoryLog(log: InsertInventoryLog): Promise<InventoryLog>;
+  adjustInventoryByLog(input: { inventoryId: number; type: string; quantity: number; reason: string; userId: number; enterpriseId?: number | null }): Promise<Inventory>;
+  getInventoryLogs(inventoryId: number, enterpriseId?: number | null): Promise<InventoryLog[]>;
+  updateInventoryItem(id: number, update: any, userId?: number): Promise<Inventory>;
+  updateCashRegisterOpeningAmount(id: number, amount: number, enterpriseId?: number | null): Promise<any>;
   updateTicketItems(id: number, items: string[]): Promise<Ticket>;
 
   // Time Clock
@@ -289,12 +317,12 @@ export interface IStorage {
   getNfce(id: number): Promise<Nfce | undefined>;
   
   // New Methods for Reports
-  getCashRegisters(filters: { startDate?: Date; endDate?: Date }): Promise<CashRegister[]>;
-  getSalesByRegisterId(registerId: number): Promise<Sale[]>;
+  getCashRegisters(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<CashRegister[]>;
+  getSalesByRegisterId(registerId: number, enterpriseId?: number | null): Promise<Sale[]>;
   
-  getAllInventoryRestocks(): Promise<InventoryRestock[]>;
+  getAllInventoryRestocks(enterpriseId?: number | null): Promise<InventoryRestock[]>;
   getInventoryRestocks(inventoryId: number): Promise<InventoryRestock[]>;
-  restockInventory(id: number, data: any): Promise<Inventory>;
+  restockInventory(id: number, data: any, userId?: number): Promise<Inventory>;
   updateMenuItem(id: number, update: Partial<MenuItem>): Promise<MenuItem>;
   getInventoryItemByCodigoBalanca(codigoBalanca: string): Promise<Inventory | undefined>;
   getMenuItemByCodigoBalanca(codigoBalanca: string): Promise<MenuItem | undefined>;
@@ -305,18 +333,23 @@ export interface IStorage {
   findDuplicateProduct(data: { name: string; brand?: string; flavor?: string; weight?: string; category?: string }): Promise<Product | undefined>;
   createProduct(data: InsertProduct): Promise<Product>;
   updateProduct(id: number, data: Partial<InsertProduct>): Promise<Product>;
-  deleteProduct(id: number): Promise<void>;
-  clearAllProducts(clearedBy: string): Promise<void>;
-  zeroAllBatchQuantities(zeroedBy: string): Promise<number>;
-  getLatestStockSnapshot(): Promise<{ id: number; createdAt: Date; createdBy: string; productCount: number } | null>;
-  restoreStockSnapshot(): Promise<{ productsRestored: number }>;
+  // Escopo: enterpriseId undefined/null = todas (só sistema/master);
+  // positivo = tenant; -1 (sem empresa) não casa com nada (fail-closed).
+  // Retornos com IDs alimentam a fila durável (tombstone/log) nas rotas.
+  deleteProduct(id: number, userId?: number): Promise<{ batchIds: number[] }>;
+  clearAllProducts(clearedBy: string, enterpriseId?: number | null, userId?: number): Promise<{ productIds: number[]; batchIds: number[]; snapshotId: number | null }>;
+  zeroAllBatchQuantities(zeroedBy: string, enterpriseId?: number | null, userId?: number): Promise<{ count: number; batchIds: number[] }>;
+  getLatestStockSnapshot(enterpriseId?: number | null): Promise<{ id: number; createdAt: Date; createdBy: string; productCount: number } | null>;
+  restoreStockSnapshot(enterpriseId?: number | null, userId?: number): Promise<{ productsRestored: number; productIds: number[]; batchIds: number[]; deletedProductIds: number[]; deletedBatchIds: number[] }>;
   getProductBatches(productId: number): Promise<Batch[]>;
   createBatch(data: InsertBatch): Promise<Batch>;
-  updateBatch(id: number, data: Partial<InsertBatch>): Promise<Batch>;
-  deleteBatch(id: number): Promise<void>;
+  updateBatch(id: number, data: Partial<InsertBatch>, userId?: number): Promise<Batch>;
+  deleteBatch(id: number, userId?: number): Promise<void>;
   searchProducts(q: string): Promise<(Product & { totalQuantity: number; nearestExpiry: Date | null })[]>;
-  deductBatchesFefo(productId: number, qty: number, userId: number, reason: string): Promise<void>;
-  getBatchLogs(productId: number): Promise<BatchLog[]>;
+  // qty em unidade-base inteira (un ou gramas p/ kg); conversão kg decimal
+  // só na borda (rotas), nunca aqui dentro (sem dupla conversão).
+  deductBatchesFefo(productId: number, qty: number, userId: number, reason: string, enterpriseId?: number | null): Promise<Array<{ batchId: number; quantity: number; expiryDate: any; logId: number | null }>>;
+  getBatchLogs(productId: number, enterpriseId?: number | null): Promise<BatchLog[]>;
   createBatchLog(data: InsertBatchLog): Promise<BatchLog>;
   findProductByVariantSku(sku: string): Promise<(Product & { totalQuantity: number; nearestExpiry: Date | null; matchedBatch?: Batch }) | null>;
 }
@@ -882,6 +915,17 @@ export class DatabaseStorage implements IStorage {
 
   async createSale(sale: InsertSale, items: InsertSaleItem[], paymentsData: InsertPayment[], creditContext?: { customerId: number; enterpriseId: number }): Promise<Sale> {
     this.logAction(`Nova venda registrada. Total: R$ ${sale.totalAmount / 100}`);
+    if ((sale as any).idempotencyKey) {
+      const rows = await db.select().from(sales).where(eq((sales as any).idempotencyKey, (sale as any).idempotencyKey));
+      const existing = rows.find((r: any) => inEnterprise(r, (sale as any).enterpriseId ?? null));
+      if (existing) {
+        if ((existing as any).idempotencyRequestHash && (sale as any).idempotencyRequestHash &&
+            (existing as any).idempotencyRequestHash !== (sale as any).idempotencyRequestHash) {
+          throw Object.assign(new Error("Idempotency-Key já usada com outro payload de venda."), { status: 409, code: "IDEMPOTENCY_KEY_REUSED" });
+        }
+        return { ...existing, idempotentReplay: true } as Sale;
+      }
+    }
     const sharedSaleId = await nextSharedId(sales);
     const isSimulation = String((sale as any).status || "") === "simulation";
     return await dualWriteTransaction(async (database) => {
@@ -924,18 +968,40 @@ export class DatabaseStorage implements IStorage {
         if (creditAmount <= 0 || creditAmount > available) throw new Error(`Limite de Crédito Interno insuficiente. Disponível: R$ ${(available / 100).toFixed(2)}`);
         creditDueAt = Date.now() + creditCustomer.payment_cycle_days * 86400000;
       }
+      // Pré-checagem agregada (linhas repetidas do mesmo lote somam) e lote
+      // vencido bloqueado sempre — allowSaleWithoutStock não libera vencido.
+      const wantedByBatch = new Map<number, number>();
+      const wantedByInventory = new Map<number, number>();
       for (const item of items) {
         const numericItemId = Number(item.itemId);
         const normalizedItemType = String(item.itemType || "").trim().toLowerCase();
-        const batchId = normalizedItemType === "product" && Number.isSafeInteger(numericItemId) && numericItemId >= 500000
-          ? numericItemId - 500000
-          : null;
-        if (batchId !== null) {
-          const [batch] = await database.select().from(batches).where(eq(batches.id, batchId)).limit(1);
-          if (!batch) throw new Error(`Lote ${batchId} não encontrado para a venda.`);
-          if (!isSimulation && Number(batch.quantity) < Number(item.quantity) &&
-              !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw new Error(`Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${item.quantity}`);
-        }
+        // Payload da venda e estoque na mesma unidade-base: kg = gramas
+        // inteiras nos dois lados (sem conversao g->kg aqui).
+        if (normalizedItemType === "product" && Number.isSafeInteger(numericItemId) && numericItemId >= 500000)
+          wantedByBatch.set(numericItemId - 500000, (wantedByBatch.get(numericItemId - 500000) || 0) + Number(item.quantity || 0));
+        else if (Number.isSafeInteger(numericItemId) && numericItemId >= 10000 && numericItemId < 500000)
+          wantedByInventory.set(numericItemId - 10000, (wantedByInventory.get(numericItemId - 10000) || 0) + Number(item.quantity || 0));
+      }
+      for (const [batchId, wanted] of wantedByBatch) {
+        assertBaseQuantity(wanted);
+        const [batch] = await database.select().from(batches).where(eq(batches.id, batchId)).limit(1);
+        // Outra empresa/legado NULL p/ tenant = nao encontrado (fail-closed).
+        if (!batch || ((sale as any).enterpriseId != null && !inEnterprise(batch, (sale as any).enterpriseId)))
+          throw stockError(`Lote ${batchId} não encontrado para a venda.`, 404, "BATCH_NOT_FOUND");
+        if (isStockExpired(batch.expiryDate))
+          throw stockError(`Lote ${batchId} vencido: venda bloqueada. Faça a baixa por perda/descarte no Estoque.`, 409, "BATCH_EXPIRED");
+        if (!isSimulation && Number(batch.quantity) < wanted &&
+            !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw stockError(`Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${wanted}`, 409, "STOCK_INSUFFICIENT");
+      }
+      for (const [inventoryId, wanted] of wantedByInventory) {
+        assertBaseQuantity(wanted);
+        const [inv] = await database.select().from(inventory).where(eq(inventory.id, inventoryId)).limit(1);
+        if (!inv || ((sale as any).enterpriseId != null && !inEnterprise(inv, (sale as any).enterpriseId)))
+          throw stockError(`Item de estoque ${inventoryId} não encontrado para a venda.`, 404, "INVENTORY_NOT_FOUND");
+        if (isStockExpired(inv.expiryDate))
+          throw stockError(`Item de estoque ${inventoryId} vencido: venda bloqueada.`, 409, "BATCH_EXPIRED");
+        if (!isSimulation && Number(inv.quantity) < wanted &&
+            !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw stockError(`Estoque insuficiente para o item ${inventoryId}: disponível ${inv.quantity}, solicitado ${wanted}`, 409, "STOCK_INSUFFICIENT");
       }
       const [insertedSale]: any[] = await database.insert(sales).values({ ...sale, id: sharedSaleId } as any).returning();
       if (!insertedSale) throw new Error("Não foi possível obter a venda recém-criada.");
@@ -1008,18 +1074,22 @@ export class DatabaseStorage implements IStorage {
             .where(eq(batches.id, batchId))
             .limit(1);
 
-          if (!batch) {
+          if (!batch || ((sale as any).enterpriseId != null && !inEnterprise(batch, (sale as any).enterpriseId))) {
             throw new Error(`Lote ${batchId} não encontrado para a venda #${insertedSale.id}`);
           }
 
-          if (batch.quantity < item.quantity && !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) {
+          // item.quantity ja e unidade-base (gramas p/ kg) e o lote idem:
+          // baixa direta, sem conversao (dupla conversao baixaria 1000x menos).
+          const deductQty = assertBaseQuantity(item.quantity);
+          if (isStockExpired(batch.expiryDate)) throw stockError(`Lote ${batchId} vencido: venda bloqueada.`, 409, "BATCH_EXPIRED");
+          if (batch.quantity < deductQty && !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) {
             throw new Error(
-              `Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${item.quantity}`
+              `Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${deductQty}`
             );
           }
 
           const updatedBatchRows = await database.update(batches)
-            .set({ quantity: Number(batch.quantity) - Number(item.quantity) })
+            .set({ quantity: Number(batch.quantity) - deductQty })
             .where(eq(batches.id, batchId))
             .returning({ id: batches.id, quantity: batches.quantity });
           if (updatedBatchRows.length !== 1) {
@@ -1035,7 +1105,8 @@ export class DatabaseStorage implements IStorage {
             productId: batch.productId,
             batchId: batch.id,
             type: "out",
-            quantity: item.quantity,
+            quantity: deductQty,
+            enterpriseId: (batch as any).enterpriseId ?? (sale as any).enterpriseId ?? null,
             reason: `Venda #${insertedSale.id}`,
             userId: sale.userId || 0,
             createdAt: new Date(),
@@ -1063,12 +1134,17 @@ export class DatabaseStorage implements IStorage {
           throw new Error(`Item de estoque ${legacyInventoryId} não encontrado para a venda #${insertedSale.id}`);
         }
 
+        if (inventoryItem && (sale as any).enterpriseId != null && !inEnterprise(inventoryItem, (sale as any).enterpriseId)) {
+          throw new Error(`Item de estoque ${inventoryItem.id} não encontrado para a venda #${insertedSale.id}`);
+        }
         if (inventoryItem) {
-          if (Number(inventoryItem.quantity) < Number(item.quantity) &&
-              !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw new Error(`Estoque insuficiente para o item ${inventoryItem.id}: disponível ${inventoryItem.quantity}, solicitado ${item.quantity}`);
+          const deductInvQty = assertBaseQuantity(item.quantity);
+          if (isStockExpired(inventoryItem.expiryDate)) throw stockError(`Item de estoque ${inventoryItem.id} vencido: venda bloqueada.`, 409, "BATCH_EXPIRED");
+          if (Number(inventoryItem.quantity) < deductInvQty &&
+              !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) throw stockError(`Estoque insuficiente para o item ${inventoryItem.id}: disponível ${inventoryItem.quantity}, solicitado ${deductInvQty}`, 409, "STOCK_INSUFFICIENT");
           await database.update(inventory)
             .set({ 
-              quantity: inventoryItem.quantity - item.quantity,
+              quantity: inventoryItem.quantity - deductInvQty,
               updatedAt: new Date()
             })
             .where(eq(inventory.id, inventoryItem.id));
@@ -1079,7 +1155,8 @@ export class DatabaseStorage implements IStorage {
           await database.insert(inventoryLogs).values({
             inventoryId: inventoryItem.id,
             type: "out",
-            quantity: item.quantity,
+            quantity: deductInvQty,
+            enterpriseId: (inventoryItem as any).enterpriseId ?? (sale as any).enterpriseId ?? null,
             reason: `Venda #${insertedSale.id}`,
             userId: sale.userId || 0,
             createdAt: new Date()
@@ -1128,24 +1205,24 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async getSales(filters: { startDate?: Date; endDate?: Date }): Promise<Sale[]> {
+  async getSales(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<Sale[]> {
     this.logAction("Consulta histórico de vendas");
     let rows: any[] = [];
     try { rows = await db.select().from(sales); } catch { rows = []; }
     if (rows.length === 0) rows = rawTableRows("sales");
     return rows.map(normalizeRowDates)
-      .filter((r: any) => inPeriod(r, filters))
+      .filter((r: any) => inEnterprise(r, filters.enterpriseId) && inPeriod(r, filters))
       .sort((a: any, b: any) => (toEpochMs(b.createdAt) ?? 0) - (toEpochMs(a.createdAt) ?? 0)) as Sale[];
   }
 
-  async cancelSale(id: number): Promise<Sale> {
+  async cancelSale(id: number, enterpriseId?: number | null): Promise<Sale> {
     this.logAction(`Cancelamento venda ID:${id}`);
     return await dualWriteTransaction(async (database) => {
       // A reversão é feita em uma transação para não deixar a venda cancelada
       // sem o estoque/financeiro correspondente se algum item estiver inválido.
       const transaction = database;
         const [sale] = await transaction.select().from(sales).where(eq(sales.id, id));
-        if (!sale) throw new Error("Venda não encontrada");
+        if (!sale || !inEnterprise(sale, enterpriseId)) throw new Error("Venda não encontrada");
         if (sale.status === "cancelled") return sale;
 
         const items = await transaction.select().from(saleItems).where(eq(saleItems.saleId, id));
@@ -1166,7 +1243,7 @@ export class DatabaseStorage implements IStorage {
               .from(batches)
               .where(eq(batches.id, batchId))
               .limit(1);
-            if (!batch) {
+            if (!batch || ((sale as any).enterpriseId != null && (batch as any).enterpriseId != null && !inEnterprise(batch, (sale as any).enterpriseId))) {
               throw new Error(`Lote ${batchId} não encontrado para estornar a venda #${id}`);
             }
             stockReversals.push({ kind: "batch", item, stock: batch });
@@ -1188,7 +1265,7 @@ export class DatabaseStorage implements IStorage {
             )
             .limit(1);
 
-          if (legacyInventoryId !== null && !inventoryItem) {
+          if (legacyInventoryId !== null && (!inventoryItem || ((sale as any).enterpriseId != null && (inventoryItem as any).enterpriseId != null && !inEnterprise(inventoryItem, (sale as any).enterpriseId)))) {
             throw new Error(`Item de estoque ${legacyInventoryId} não encontrado para estornar a venda #${id}`);
           }
           if (inventoryItem) {
@@ -1214,38 +1291,55 @@ export class DatabaseStorage implements IStorage {
           .set({ status: "cancelled", motivo: `Venda PDV #${id} cancelada` })
           .where(eq(nfce.saleId, id));
 
+        const aggregatedReversals = new Map<string, { kind: "batch" | "inventory"; stock: any; quantity: number }>();
         for (const reversal of stockReversals) {
-          const { item, stock } = reversal;
+          // Linhas repetidas do mesmo lote somam (antes devolvia so 1 linha).
+          const key = `${reversal.kind}:${reversal.stock.id}`;
+          const cur = aggregatedReversals.get(key) || { kind: reversal.kind, stock: reversal.stock, quantity: 0 };
+          cur.quantity += Number(reversal.item.quantity || 0);
+          aggregatedReversals.set(key, cur);
+        }
+        for (const reversal of aggregatedReversals.values()) {
+          const { stock } = reversal;
+          // sale_items e estoque em unidade-base (kg = gramas): devolve
+          // gramas ao lote em gramas, sem conversao (nem /1000, nem 1000x).
+          const restoreQty = reversal.quantity;
           if (reversal.kind === "batch") {
+            const [current] = await transaction.select().from(batches).where(eq(batches.id, stock.id)).limit(1);
             await transaction.update(batches)
-              .set({ quantity: stock.quantity + item.quantity })
+              .set({ quantity: Number(current?.quantity ?? stock.quantity) + restoreQty,
+                     enterpriseId: (stock as any).enterpriseId ?? (sale as any).enterpriseId ?? null } as any)
               .where(eq(batches.id, stock.id));
 
             await transaction.insert(batchLogs).values({
               productId: (stock as Batch).productId,
               batchId: stock.id,
               type: "cancel",
-              quantity: item.quantity,
+              quantity: restoreQty,
+              enterpriseId: (stock as any).enterpriseId ?? (sale as any).enterpriseId ?? null,
               reason: `Estorno Venda Cancelada #${id}`,
               userId: sale.userId || 0,
               createdAt: new Date(),
             } as any);
           } else {
+            const [current] = await transaction.select().from(inventory).where(eq(inventory.id, stock.id)).limit(1);
             await transaction.update(inventory)
               .set({
-                quantity: stock.quantity + item.quantity,
+                quantity: Number(current?.quantity ?? stock.quantity) + restoreQty,
+                enterpriseId: (stock as any).enterpriseId ?? (sale as any).enterpriseId ?? null,
                 updatedAt: new Date()
-              })
+              } as any)
               .where(eq(inventory.id, stock.id));
 
             await transaction.insert(inventoryLogs).values({
               inventoryId: stock.id,
               type: "in",
-              quantity: item.quantity,
+              quantity: restoreQty,
+              enterpriseId: (stock as any).enterpriseId ?? (sale as any).enterpriseId ?? null,
               reason: `Estorno Venda Cancelada #${id}`,
               userId: sale.userId || 0,
               createdAt: new Date()
-            });
+            } as any);
           }
         }
 
@@ -1296,7 +1390,10 @@ export class DatabaseStorage implements IStorage {
             sourceType: "sale_cancel",
             sourceId: id,
             method,
-            affectsResult: 1,
+            // Venda cancelada já saiu da receita do DRE; affectsResult=1
+            // penalizava 2x. Fluxo mostra como saída de estorno
+            // (server/financeiro.ts). Parcial (sale_reversal) segue 1.
+            affectsResult: 0,
             createdAt: new Date()
           } as any);
         }
@@ -1308,7 +1405,7 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async getTransactions(filters: { startDate?: Date; endDate?: Date }): Promise<Transaction[]> {
+  async getTransactions(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<Transaction[]> {
     this.logAction("Consulta financeiro");
     // Sem filtro businessType (P0 dados zerados): o rótulo gravado na venda
     // nem sempre é "outro"; escopo por empresa entra com enterprise_id (P1).
@@ -1319,7 +1416,7 @@ export class DatabaseStorage implements IStorage {
     return rows.map((r: any) => normalizeRowDates({
         businessType: "outro", category: "geral", description: "", affectsResult: 1, ...r,
       }))
-      .filter((r: any) => inPeriod(r, filters))
+      .filter((r: any) => inEnterprise(r, filters.enterpriseId) && inPeriod(r, filters))
       .sort((a: any, b: any) => (toEpochMs(b.createdAt) ?? 0) - (toEpochMs(a.createdAt) ?? 0)) as Transaction[];
   }
 
@@ -1357,78 +1454,178 @@ export class DatabaseStorage implements IStorage {
   }
 
 
-  async updateInventory(id: number, quantity: number): Promise<Inventory> {
+  async updateInventory(id: number, quantity: number, userId = 0, reason = "Ajuste manual"): Promise<Inventory> {
     this.logAction(`Ajuste manual estoque ID:${id}`);
-    const [updated] = await db.update(inventory)
-      .set({ quantity, updatedAt: new Date() })
-      .where(eq(inventory.id, id))
-      .returning();
-    return updated;
+    const target = assertBaseQuantity(quantity, true);
+    return await dualWriteTransaction(async (database) => {
+      const [item] = await database.select().from(inventory).where(eq(inventory.id, id)).limit(1);
+      if (!item) throw stockError("Item de inventário não encontrado", 404, "INVENTORY_NOT_FOUND");
+      const delta = target - Number(item.quantity || 0);
+      await database.update(inventory).set({ quantity: target, updatedAt: new Date() }).where(eq(inventory.id, id));
+      if (delta !== 0) await database.insert(inventoryLogs).values({
+        inventoryId: id, type: "adjust", quantity: Math.abs(delta),
+        enterpriseId: (item as any).enterpriseId ?? null,
+        reason: `${reason}: ${item.quantity} -> ${target}`, userId, createdAt: new Date(),
+      } as any);
+      const [updated] = await database.select().from(inventory).where(eq(inventory.id, id));
+      return updated;
+    });
   }
 
-  async deleteInventoryItem(id: number): Promise<void> {
+  async deleteInventoryItem(id: number, userId = 0): Promise<void> {
     this.logAction(`Exclusão item estoque ID:${id}`);
-    await db.delete(inventory).where(eq(inventory.id, id));
+    await dualWriteTransaction(async (database) => {
+      const [item] = await database.select().from(inventory).where(eq(inventory.id, id)).limit(1);
+      if (!item) throw stockError("Item de inventário não encontrado", 404, "INVENTORY_NOT_FOUND");
+      // Histórico nunca some: saída do saldo restante + logs/reposições ficam.
+      if (Number(item.quantity) > 0) await database.insert(inventoryLogs).values({
+        inventoryId: id, type: "out", quantity: Number(item.quantity),
+        enterpriseId: (item as any).enterpriseId ?? null,
+        reason: "Exclusão do item de estoque", userId, createdAt: new Date(),
+      } as any);
+      await database.delete(inventory).where(eq(inventory.id, id));
+    });
   }
 
-  async upsertInventory(data: any): Promise<Inventory> {
+  async upsertInventory(data: any, userId = 0): Promise<Inventory> {
     this.logAction(`Cadastro/Atualização estoque: ${data.customName || data.itemId}`);
-    
-    const { id, ...itemData } = data;
-    const itemToUpsert = {
+    const { id, __actorUserId, __adjustReason, adjustReason: _ar, reason: _reason, ...itemData } = data;
+    const actorUserId = Number(__actorUserId || userId || 0);
+    // quantity ja vem em unidade-base das rotas (kg decimal convertido na
+    // borda); aqui so inteiro >= 0 (gramas/un), nunca decimal de kg.
+    const quantityProvided = itemData.quantity !== undefined && itemData.quantity !== "";
+    const quantity = quantityProvided ? assertBaseQuantity(itemData.quantity, true) : 0;
+    const itemToUpsert: any = {
       ...itemData,
-      quantity: itemData.quantity !== undefined && itemData.quantity !== "" ? parseFloat(itemData.quantity) : 0,
+      quantity,
       itemsPerUnit: itemData.itemsPerUnit ? parseInt(itemData.itemsPerUnit) : 1,
+      minStock: itemData.minStock !== undefined && itemData.minStock !== "" ? assertBaseQuantity(itemData.minStock, true) : undefined,
       expiryDate: itemData.expiryDate ? new Date(itemData.expiryDate) : null,
       updatedAt: new Date(),
       codigoBalanca: itemData.codigoBalanca || null,
       ncm: itemData.ncm || null,
       cfop: itemData.cfop || null,
     };
-
-    return await dualWrite(async (database) => {
+    if (itemToUpsert.minStock === undefined) delete itemToUpsert.minStock;
+    return await dualWriteTransaction(async (database) => {
+      let existing: any = null;
       if (id) {
-        const [existing] = await database.select().from(inventory).where(eq(inventory.id, id)).limit(1);
-        if (existing) {
-          const [updated] = await database.update(inventory)
-            .set(itemToUpsert)
-            .where(eq(inventory.id, id))
-          return updated;
-        }
+        [existing] = await database.select().from(inventory).where(eq(inventory.id, id)).limit(1);
+        if (!existing) throw stockError("Item de estoque não encontrado.", 404, "INVENTORY_NOT_FOUND");
+      } else if (itemData.itemId && itemData.itemType) {
+        const rows = await database.select().from(inventory)
+          .where(and(eq(inventory.itemId, itemData.itemId), eq(inventory.itemType, itemData.itemType)));
+        existing = rows.find((r: any) => inEnterprise(r, itemData.enterpriseId ?? null)) || null;
+        // Existe so em outra empresa/legado NULL: nao sequestrar a linha
+        // (existing fica null e nasce linha nova da propria empresa).
       }
-      
-      // If no ID or item doesn't exist, try to find by itemId and itemType
-      if (itemData.itemId && itemData.itemType) {
-        const [existing] = await database.select()
-          .from(inventory)
-          .where(and(eq(inventory.itemId, itemData.itemId), eq(inventory.itemType, itemData.itemType)))
-          .limit(1);
-          
-        if (existing) {
-          const [updated] = await database.update(inventory)
-            .set(itemToUpsert)
-            .where(eq(inventory.id, existing.id))
-          return updated;
+      if (existing) {
+        if (itemData.enterpriseId != null && !inEnterprise(existing, itemData.enterpriseId)) {
+          throw stockError("Item de estoque não encontrado.", 404, "INVENTORY_NOT_FOUND");
         }
+        // Sem quantity no payload, saldo atual fica (nunca zerar em silencio);
+        // enterpriseId da linha nunca muda por upsert.
+        const effectiveQuantity = quantityProvided ? quantity : Number(existing.quantity || 0);
+        itemToUpsert.quantity = effectiveQuantity;
+        itemToUpsert.enterpriseId = existing.enterpriseId ?? itemData.enterpriseId ?? null;
+        const delta = effectiveQuantity - Number(existing.quantity || 0);
+        if (delta !== 0 && !String(__adjustReason || "").trim()) {
+          throw stockError("Ajuste de quantidade exige motivo (adjustReason) para o log.", 400, "REASON_REQUIRED");
+        }
+        await database.update(inventory).set(itemToUpsert).where(eq(inventory.id, existing.id));
+        if (delta !== 0) await database.insert(inventoryLogs).values({
+          inventoryId: existing.id, type: "adjust", quantity: Math.abs(delta),
+          enterpriseId: itemToUpsert.enterpriseId,
+          reason: `${String(__adjustReason).trim()} (${existing.quantity} -> ${effectiveQuantity})`,
+          userId: actorUserId, createdAt: new Date(),
+        } as any);
+        const [updated] = await database.select().from(inventory).where(eq(inventory.id, existing.id));
+        return updated;
       }
-
-      const [inserted] = await database.insert(inventory)
-        .values(itemToUpsert).returning()
+      const [inserted] = await database.insert(inventory).values(itemToUpsert).returning();
+      if (quantity > 0) await database.insert(inventoryLogs).values({
+        inventoryId: inserted.id, type: "in", quantity,
+        enterpriseId: (inserted as any).enterpriseId ?? itemData.enterpriseId ?? null,
+        reason: "Entrada inicial de estoque", userId: actorUserId, createdAt: new Date(),
+      } as any);
       return inserted;
     });
   }
 
+  /** Movimentacao legada escopada (seguranca): motivo obrigatorio, saldo e
+   *  log na mesma transacao. quantity em unidade-base inteira (gramas/un);
+   *  adjust aceita delta com sinal, in/out magnitude positiva. */
+  async adjustInventoryByLog(input: { inventoryId: number; type: string; quantity: number; reason: string; userId: number; enterpriseId?: number | null }): Promise<Inventory> {
+    if (!["in", "out", "adjust"].includes(input.type) || !Number.isFinite(input.quantity) || input.quantity === 0 ||
+        (input.type !== "adjust" && input.quantity < 0)) {
+      throw stockError("Tipo/quantidade de movimentação inválidos.");
+    }
+    const magnitude = assertBaseQuantity(Math.abs(input.quantity));
+    if (!String(input.reason || "").trim()) throw stockError("Motivo da movimentação é obrigatório.", 400, "REASON_REQUIRED");
+    return await dualWriteTransaction(async (database) => {
+      const [item] = await database.select().from(inventory).where(eq(inventory.id, input.inventoryId)).limit(1);
+      if (!item || (input.enterpriseId != null && !inEnterprise(item, input.enterpriseId))) {
+        throw stockError("Item de inventário não encontrado.", 404, "INVENTORY_NOT_FOUND");
+      }
+      const delta = input.type === "in" ? magnitude : input.type === "out" ? -magnitude : Math.sign(input.quantity) * magnitude;
+      const newQty = Number(item.quantity || 0) + delta;
+      if (newQty < 0) throw stockError(`Estoque insuficiente: disponível ${item.quantity}.`, 409, "STOCK_INSUFFICIENT");
+      await database.update(inventory).set({ quantity: newQty, updatedAt: new Date() }).where(eq(inventory.id, item.id));
+      await database.insert(inventoryLogs).values({
+        inventoryId: item.id, type: input.type, quantity: magnitude,
+        enterpriseId: (item as any).enterpriseId ?? input.enterpriseId ?? null,
+        reason: `${String(input.reason).trim()} (${item.quantity} -> ${newQty})`,
+        userId: input.userId, createdAt: new Date(),
+      } as any);
+      const [updated] = await database.select().from(inventory).where(eq(inventory.id, item.id));
+      return updated;
+    });
+  }
+
+  /** Movimentação legada atômica: log + saldo na mesma transação.
+   *  type: in (entrada) | out/loss (saída, exige saldo) | adjust (delta ±
+   *  via signedQuantity). quantity = magnitude em unidade-base (gramas/un). */
   async createInventoryLog(log: InsertInventoryLog): Promise<InventoryLog> {
     this.logAction(`Log movimento estoque ID:${log.inventoryId}`);
-    return await dualWrite(async (database) => {
-      const [newLog] = await database.insert(inventoryLogs).values(log).returning();
+    const qty = assertBaseQuantity((log as any).quantity);
+    const type = String((log as any).type || "").toLowerCase();
+    if (!["in", "out", "loss", "adjust"].includes(type))
+      throw stockError("Tipo de movimentação inválido: use in, out, loss ou adjust.");
+    if (!String((log as any).reason || "").trim())
+      throw stockError("Motivo da movimentação é obrigatório.", 400, "REASON_REQUIRED");
+    if (type === "adjust" && (log as any).signedQuantity !== undefined &&
+        Math.abs(Number((log as any).signedQuantity)) !== qty)
+      throw stockError("signedQuantity do ajuste deve ser ±quantity (unidade-base).");
+    return await dualWriteTransaction(async (database) => {
+      const [item] = await database.select().from(inventory).where(eq(inventory.id, log.inventoryId)).limit(1);
+      if (!item || ((log as any).enterpriseId != null && !inEnterprise(item, (log as any).enterpriseId)))
+        throw stockError("Item de inventário não encontrado", 404, "INVENTORY_NOT_FOUND");
+      const signed = type === "in" ? qty : type === "adjust" ? Number((log as any).signedQuantity ?? qty) : -qty;
+      const next = Number(item.quantity || 0) + signed;
+      if (next < 0) throw stockError(`Estoque insuficiente: disponível ${item.quantity}, solicitado ${Math.abs(signed)}`, 409, "STOCK_INSUFFICIENT");
+      await database.update(inventory).set({ quantity: next, updatedAt: new Date() }).where(eq(inventory.id, item.id));
+      const [newLog] = await database.insert(inventoryLogs).values({
+        inventoryId: item.id, type, quantity: Math.abs(signed),
+        enterpriseId: (item as any).enterpriseId ?? (log as any).enterpriseId ?? null,
+        reason: `${String((log as any).reason).trim()} (${item.quantity} -> ${next})`,
+        userId: (log as any).userId || 0, createdAt: new Date(),
+      } as any).returning();
       return newLog;
     });
   }
 
-  async updateCashRegisterOpeningAmount(id: number, amount: number) {
+  async getInventoryLogs(inventoryId: number, enterpriseId?: number | null): Promise<InventoryLog[]> {
+    const rows = await db.select().from(inventoryLogs)
+      .where(eq(inventoryLogs.inventoryId, inventoryId))
+      .orderBy(desc(inventoryLogs.createdAt), desc(inventoryLogs.id));
+    return enterpriseId === undefined ? rows : rows.filter((r: any) => inEnterprise(r, enterpriseId));
+  }
+
+  async updateCashRegisterOpeningAmount(id: number, amount: number, enterpriseId?: number | null) {
     this.logAction(`Ajuste abertura caixa ID:${id}`);
     return await dualWrite(async (database) => {
+      const [reg] = await database.select().from(cashRegisters).where(eq(cashRegisters.id, id)).limit(1);
+      if (!reg || !inEnterprise(reg, enterpriseId)) throw new Error("Caixa não encontrado");
       return await database
         .update(cashRegisters)
         .set({ openingAmount: amount })
@@ -1436,37 +1633,47 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async restockInventory(id: number, data: any): Promise<Inventory> {
+  async restockInventory(id: number, data: any, userId = 0): Promise<Inventory> {
     this.logAction(`Reposição estoque ID:${id} (+${data.quantity})`);
-    return await dualWrite(async (database) => {
+    const qty = assertBaseQuantity(data.quantity);
+    return await dualWriteTransaction(async (database) => {
       const [item] = await database.select().from(inventory).where(eq(inventory.id, id)).limit(1);
-      if (!item) throw new Error("Item de inventário não encontrado");
-
-      const [updated] = await database.update(inventory)
-        .set({ 
-          quantity: item.quantity + data.quantity,
-          updatedAt: new Date()
-        })
-        .where(eq(inventory.id, id))
-
+      if (!item || (data.enterpriseId != null && !inEnterprise(item, data.enterpriseId)))
+        throw stockError("Item de inventário não encontrado", 404, "INVENTORY_NOT_FOUND");
+      const enterpriseId = (item as any).enterpriseId ?? data.enterpriseId ?? null;
+      await database.update(inventory).set({
+        quantity: Number(item.quantity || 0) + qty,
+        ...(data.expiryDate ? { expiryDate: data.expiryDate } : {}),
+        updatedAt: new Date(),
+      }).where(eq(inventory.id, id));
       await database.insert(inventoryRestocks).values({
-        inventoryId: id,
-        quantity: data.quantity,
-        unit: data.unit || item.unit,
+        inventoryId: id, quantity: qty, unit: data.unit || item.unit,
         itemsPerUnit: data.itemsPerUnit || item.itemsPerUnit,
-        costPrice: data.costPrice || 0,
-        expiryDate: data.expiryDate,
-        createdAt: new Date()
-      });
-
+        costPrice: data.costPrice || 0, expiryDate: data.expiryDate || null,
+        enterpriseId, createdAt: new Date(),
+      } as any);
+      await database.insert(inventoryLogs).values({
+        inventoryId: id, type: "in", quantity: qty, enterpriseId,
+        reason: String(data.reason || "Reposição de estoque").trim() || "Reposição de estoque",
+        userId: Number(data.__actorUserId || userId || 0), createdAt: new Date(),
+      } as any);
+      const [updated] = await database.select().from(inventory).where(eq(inventory.id, id));
       return updated;
     });
   }
 
-  async updateInventoryItem(id: number, update: any): Promise<Inventory> {
+  async updateInventoryItem(id: number, update: any, userId = 0): Promise<Inventory> {
     this.logAction(`Atualização item inventário ID:${id}`);
-    await db.update(inventory).set(update).where(eq(inventory.id, id));
-      const [updated] = await db.select().from(inventory).where(eq(inventory.id, id));
+    const { enterpriseId: _ent, id: _id, __actorUserId: _actor, __adjustReason, ...clean } = update || {};
+    if (clean.quantity !== undefined) {
+      const { quantity, ...rest } = clean;
+      if (Object.keys(rest).length) await db.update(inventory).set(withoutUndefined(rest)).where(eq(inventory.id, id));
+      return this.updateInventory(id, assertBaseQuantity(quantity, true), userId,
+        String(__adjustReason || "").trim() || "Ajuste manual");
+    }
+    await db.update(inventory).set(withoutUndefined(clean)).where(eq(inventory.id, id));
+    const [updated] = await db.select().from(inventory).where(eq(inventory.id, id));
+    if (!updated) throw stockError("Item de inventário não encontrado", 404, "INVENTORY_NOT_FOUND");
     return updated;
   }
 
@@ -1484,8 +1691,12 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async deleteTransaction(id: number): Promise<void> {
-    await dualWrite(async (database) => {
+  async deleteTransaction(id: number, enterpriseId?: number | null): Promise<void> {
+    await dualWriteTransaction(async (database) => {
+      const [row] = await database.select().from(transactions).where(eq(transactions.id, id)).limit(1);
+      if (!row || (enterpriseId !== undefined && !inEnterprise(row, enterpriseId))) {
+        throw Object.assign(new Error("Transação não encontrada."), { status: 404 });
+      }
       await database.delete(transactions).where(eq(transactions.id, id));
     });
   }
@@ -1540,7 +1751,7 @@ export class DatabaseStorage implements IStorage {
       query = query.where(eq(settings.enterpriseId, enterpriseId)) as any;
     }
     await query;
-    const [updated] = await db.select().from(settings).where(eq(settings.enterpriseId, enterpriseId || 1));
+    const [updated] = enterpriseId ? await db.select().from(settings).where(eq(settings.enterpriseId, enterpriseId)) : [undefined];
     return updated;
   }
 
@@ -1593,7 +1804,8 @@ export class DatabaseStorage implements IStorage {
   // Fiscal
   async getFiscalSettings(enterpriseId: number): Promise<FiscalSettings | undefined> {
     this.logAction(`Consulta configurações fiscais empresa ID:${enterpriseId}`);
-    const idToUse = enterpriseId || 1;
+    if (!Number.isSafeInteger(Number(enterpriseId)) || Number(enterpriseId) <= 0) return undefined; // nunca cair p/ empresa 1
+    const idToUse = Number(enterpriseId);
     try {
       const [settings] = await db.select().from(fiscalSettings).where(eq(fiscalSettings.enterpriseId, idToUse)).limit(1);
       return settings || undefined;
@@ -1635,7 +1847,8 @@ export class DatabaseStorage implements IStorage {
 
   async upsertFiscalSettings(settingsData: InsertFiscalSettings): Promise<FiscalSettings> {
     this.logAction(`Upsert configurações fiscais empresa ID:${settingsData.enterpriseId}`);
-    const enterpriseId = settingsData.enterpriseId || 1;
+    const enterpriseId = Number(settingsData.enterpriseId);
+    if (!Number.isSafeInteger(enterpriseId) || enterpriseId <= 0) throw new Error("enterpriseId fiscal obrigatório");
     const dataToSave = {
       ...settingsData,
       enterpriseId,
@@ -1663,15 +1876,20 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getLogsFiscais(enterpriseId: number): Promise<any[]> {
-    return await db.select().from(sales)
-      .where(and(
-        eq(sales.status, "completed"), 
-        or(
-          eq(sales.fiscalStatus, "authorized"), 
-          eq(sales.fiscalStatus, "simulated")
-        )
-      ))
-      .orderBy(desc(sales.createdAt));
+    if (!Number.isSafeInteger(Number(enterpriseId)) || Number(enterpriseId) <= 0) return [];
+    const { listFiscalEvents } = await import("./fiscal/fiscal-store.js");
+    // fiscal-store inclui enterprise_id NULL (legado); aqui fail-closed:
+    // NULL so entra se a venda do evento for desta empresa.
+    const saleRows = await db.select({ id: sales.id }).from(sales).where(eq(sales.enterpriseId, enterpriseId));
+    const ownSaleIds = new Set(saleRows.map((s: any) => Number(s.id)));
+    return listFiscalEvents(enterpriseId)
+      .filter((e: any) => Number(e.enterprise_id) === Number(enterpriseId) ||
+        (e.enterprise_id == null && e.sale_id != null && ownSaleIds.has(Number(e.sale_id))))
+      .map((e: any) => ({
+        id: e.id, type: e.tipo, event: e.tipo, createdAt: e.created_at,
+        message: [e.c_stat ? `cStat ${e.c_stat}` : "", e.motivo || "", e.protocolo ? `protocolo ${e.protocolo}` : ""].filter(Boolean).join(" — "),
+        chaveAcesso: e.chave_acesso, status: e.status,
+      }));
   }
 
   async updateSaleFiscal(id: number, update: Partial<Pick<Sale, 'fiscalStatus' | 'fiscalKey' | 'fiscalXml' | 'fiscalError' | 'fiscalType'>>): Promise<Sale> {
@@ -1729,7 +1947,7 @@ export class DatabaseStorage implements IStorage {
       if (batch || inv) return { ...item, cProd: batch?.sku || (batchProd as any)?.codigoProduto || String(batch?.id ?? inv?.id ?? item.itemId),
         name: batch ? ((batchProd?.name||"Produto")+(batch.variantName?" – "+batch.variantName:"")) : (inv.customName||inv.name||`Produto ${item.itemId}`),
         barcode: batch?.barcode ?? inv?.barcode ?? null, ncm:(batchProd as any)?.ncm ?? inv?.ncm ?? null, cfop:(batchProd as any)?.cfop ?? inv?.cfop ?? null,
-        icmsOrigem:(batchProd as any)?.icmsOrigem ?? 0, icmsSituacaoTributaria:(batchProd as any)?.icmsSituacaoTributaria ?? "400" };
+        icmsOrigem:(batchProd as any)?.icmsOrigem ?? 0, icmsSituacaoTributaria:(batchProd as any)?.icmsSituacaoTributaria ?? null, cest:(batchProd as any)?.cest ?? null, icmsAliquota:(batchProd as any)?.icmsAliquota ?? null, pisCst:(batchProd as any)?.pisCst ?? null, pisAliquota:(batchProd as any)?.pisAliquota ?? null, cofinsCst:(batchProd as any)?.cofinsCst ?? null, cofinsAliquota:(batchProd as any)?.cofinsAliquota ?? null, ipiCst:(batchProd as any)?.ipiCst ?? null, ipiAliquota:(batchProd as any)?.ipiAliquota ?? null, fcpAliquota:(batchProd as any)?.fcpAliquota ?? null };
       const mi = menuList.find((m: any) => m.id === item.itemId);
       const pr = productList.find((p: any) => p.id === item.itemId);
       const src = mi || pr;
@@ -1739,8 +1957,17 @@ export class DatabaseStorage implements IStorage {
         barcode: (mi as any)?.barcode ?? null,
         ncm: (mi as any)?.ncm ?? (pr as any)?.ncm ?? null,
         cfop: (mi as any)?.cfop ?? (pr as any)?.cfop ?? null,
-        icmsOrigem: (mi as any)?.icmsOrigem ?? 0,
-        icmsSituacaoTributaria: (mi as any)?.icmsSituacaoTributaria ?? "400",
+        icmsOrigem: (mi as any)?.icmsOrigem ?? (pr as any)?.icmsOrigem ?? 0,
+        icmsSituacaoTributaria: (mi as any)?.icmsSituacaoTributaria ?? (pr as any)?.icmsSituacaoTributaria ?? null,
+        cest: (mi as any)?.cest ?? (pr as any)?.cest ?? null,
+        icmsAliquota: (mi as any)?.icmsAliquota ?? (pr as any)?.icmsAliquota ?? null,
+        pisCst: (mi as any)?.pisCst ?? (pr as any)?.pisCst ?? null,
+        pisAliquota: (mi as any)?.pisAliquota ?? (pr as any)?.pisAliquota ?? null,
+        cofinsCst: (mi as any)?.cofinsCst ?? (pr as any)?.cofinsCst ?? null,
+        cofinsAliquota: (mi as any)?.cofinsAliquota ?? (pr as any)?.cofinsAliquota ?? null,
+        ipiCst: (mi as any)?.ipiCst ?? (pr as any)?.ipiCst ?? null,
+        ipiAliquota: (mi as any)?.ipiAliquota ?? (pr as any)?.ipiAliquota ?? null,
+        fcpAliquota: (mi as any)?.fcpAliquota ?? (pr as any)?.fcpAliquota ?? null,
       };
     });
   }
@@ -1750,34 +1977,41 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getNextNfceNumber(enterpriseId: number): Promise<number> {
+    // Lote fiscal 18/12: alocação atômica no Neon (fiscal-store), nunca
+    // ler-somar-gravar. Mantido p/ compatibilidade; rotas novas usam
+    // allocateFiscalNumber direto (modelo/série/contingência).
     const settingsData = await this.getFiscalSettings(enterpriseId);
     if (!settingsData) throw new Error("Configurações fiscais não encontradas");
-    
-    // Fallback manual se a coluna não existir no objeto
-    const currentNumber = (settingsData as any).ultimoNumeroNfce || 0;
-    const nextNumber = currentNumber + 1;
-    
-    try {
-      await db.update(fiscalSettings)
-        .set({ ultimoNumeroNfce: nextNumber } as any)
-        .where(eq(fiscalSettings.id, settingsData.id));
-    } catch (e) {
-      console.warn("Aviso: Não foi possível atualizar ultimoNumeroNfce (coluna ausente?)");
-    }
-    
-    return nextNumber;
+    const { allocateFiscalNumber } = await import("./fiscal/fiscal-store.js");
+    const { numero } = await allocateFiscalNumber({
+      enterpriseId, modelo: "65", serie: Number((settingsData as any).serieNfce || 1), settings: settingsData,
+    });
+    return numero;
   }
 
   async createNfce(data: InsertNfce): Promise<Nfce> {
-    return await dualWrite(async (database) => {
-      const [inserted] = await database.insert(nfce).values(data).returning();
-      if (!inserted) throw new Error("Não foi possível obter o documento fiscal recém-criado.");
-      return inserted;
+    const inserted = await dualWrite(async (database) => {
+      const [row] = await database.insert(nfce).values(data).returning();
+      if (!row) throw new Error("Não foi possível obter o documento fiscal recém-criado.");
+      return row;
     });
+    const { queueDurableRow, flushDurableRows } = await import("./durability.js");
+    queueDurableRow("nfce", (inserted as any).id);
+    await flushDurableRows(); // documento fiscal só confirma gravado no Neon
+    return inserted;
   }
 
   async getNfceHistory(enterpriseId: number): Promise<Nfce[]> {
-    return await db.select().from(nfce).orderBy(desc(nfce.dataEmissao));
+    if (!Number.isSafeInteger(Number(enterpriseId)) || Number(enterpriseId) <= 0) return [];
+    const { listFiscalDocuments, normalizeFiscalDocument } = await import("./fiscal/fiscal-store.js");
+    // Documentos fiscais completos (fiscal) com escopo fail-closed
+    // (seguranca): enterprise_id NULL legado so via venda da empresa.
+    const saleRows = await db.select({ id: sales.id }).from(sales).where(eq(sales.enterpriseId, enterpriseId));
+    const ownSaleIds = new Set(saleRows.map((s: any) => Number(s.id)));
+    return listFiscalDocuments(enterpriseId)
+      .filter((n: any) => Number(n.enterprise_id) === Number(enterpriseId) ||
+        (n.enterprise_id == null && ownSaleIds.has(Number(n.sale_id))))
+      .map(normalizeFiscalDocument) as any;
   }
 
   async getNfce(id: number): Promise<Nfce | undefined> {
@@ -1785,10 +2019,11 @@ export class DatabaseStorage implements IStorage {
     return item;
   }
 
-  async getCashRegisters(filters: { startDate?: Date; endDate?: Date }): Promise<CashRegister[]> {
+  async getCashRegisters(filters: { startDate?: Date; endDate?: Date; enterpriseId?: number | null }): Promise<CashRegister[]> {
     let conditions = [];
     if (filters.startDate) conditions.push(gte(cashRegisters.openedAt, filters.startDate));
     if (filters.endDate) conditions.push(lte(cashRegisters.openedAt, filters.endDate));
+    if (filters.enterpriseId !== null && filters.enterpriseId !== undefined) conditions.push(eq(cashRegisters.enterpriseId, filters.enterpriseId));
     
     return await db.select()
       .from(cashRegisters)
@@ -1796,12 +2031,14 @@ export class DatabaseStorage implements IStorage {
       .orderBy(desc(cashRegisters.openedAt));
   }
 
-  async getSalesByRegisterId(registerId: number): Promise<Sale[]> {
-    return await db.select().from(sales).where(eq(sales.cashRegisterId, registerId));
+  async getSalesByRegisterId(registerId: number, enterpriseId?: number | null): Promise<Sale[]> {
+    const rows = await db.select().from(sales).where(eq(sales.cashRegisterId, registerId));
+    return enterpriseId === undefined ? rows : rows.filter((r: any) => inEnterprise(r, enterpriseId));
   }
 
-  async getAllInventoryRestocks(): Promise<InventoryRestock[]> {
-    return await db.select().from(inventoryRestocks).orderBy(desc(inventoryRestocks.createdAt));
+  async getAllInventoryRestocks(enterpriseId?: number | null): Promise<InventoryRestock[]> {
+    const rows = await db.select().from(inventoryRestocks).orderBy(desc(inventoryRestocks.createdAt));
+    return enterpriseId === undefined ? rows : rows.filter((r: any) => inEnterprise(r, enterpriseId));
   }
 
   async getInventoryRestocks(inventoryId: number): Promise<InventoryRestock[]> {
@@ -1816,14 +2053,18 @@ export class DatabaseStorage implements IStorage {
     try { allBatches = await db.select().from(batches); } catch { allBatches = []; }
     if (allBatches.length === 0) allBatches = rawTableRows("inventory_batches").map(normalizeRowDates);
     return prods.map((p: any) => {
-      const pb = allBatches.filter((b: any) => b.productId === p.id && b.quantity > 0);
-      const allPb = allBatches.filter((b: any) => b.productId === p.id);
-      const totalQuantity = pb.reduce((s: number, b: any) => s + b.quantity, 0);
+      const sameEnt = (b: any) => (b.enterpriseId ?? b.enterprise_id ?? null) === (p.enterpriseId ?? p.enterprise_id ?? null) ||
+        Number(b.enterpriseId ?? b.enterprise_id) === Number(p.enterpriseId ?? p.enterprise_id);
+      const pb = allBatches.filter((b: any) => b.productId === p.id && b.quantity > 0 && sameEnt(b));
+      const allPb = allBatches.filter((b: any) => b.productId === p.id && sameEnt(b));
+      const totalQuantity = pb.reduce((s: number, b: any) => s + Number(b.quantity || 0), 0);
+      const expiredQuantity = pb.filter((b: any) => isStockExpired(b.expiryDate)).reduce((s: number, b: any) => s + Number(b.quantity || 0), 0);
+      const availableQuantity = totalQuantity - expiredQuantity;
       const sorted = pb.filter((b: any) => b.expiryDate).sort((a: any, b: any) => (toEpochMs(a.expiryDate) ?? 0) - (toEpochMs(b.expiryDate) ?? 0));
       const nearestExpiry = sorted.length > 0 ? sorted[0].expiryDate : null;
       // Include batch SKUs and barcodes so the frontend can filter by variant code
       const batchSkus = allPb.flatMap((b: any) => [b.sku, b.barcode].filter((v): v is string => !!v));
-      const priced=pb.find((b:any)=>b.salePrice!=null) ?? allPb.find((b:any)=>b.salePrice!=null); return { ...p, salePrice: p.salePrice ?? priced?.salePrice ?? null, totalQuantity, nearestExpiry, batchSkus };
+      const priced=pb.find((b:any)=>b.salePrice!=null) ?? allPb.find((b:any)=>b.salePrice!=null); return { ...p, salePrice: p.salePrice ?? priced?.salePrice ?? null, totalQuantity, availableQuantity, expiredQuantity, nearestExpiry, batchSkus };
     });
   }
 
@@ -1865,32 +2106,32 @@ export class DatabaseStorage implements IStorage {
     // the remote libSQL driver, so write the local row with primitive SQLite values.
     const writeLocal = (forcedId?: number) => {
       const nowSec = Math.floor(now.getTime() / 1000);
+      const cols: Array<[string, any]> = [
+        ["id", forcedId ?? null], ["name", String(data.name)], ["brand", data.brand ?? null],
+        ["category", data.category ?? null], ["flavor", data.flavor ?? null],
+        ["unit", data.unit ?? "Unidade"], ["weight", data.weight ?? null],
+        ["description", data.description ?? null], ["image_url", data.imageUrl ?? null],
+        ["min_stock", data.minStock ?? 5], ["sale_price", data.salePrice ?? null],
+        ["sale_price_unit", (data as any).salePriceUnit ?? "unit"],
+        ["package_quantity", (data as any).packageQuantity ?? 1],
+        ["em_liquidacao", data.emLiquidacao ? 1 : 0], ["ncm", data.ncm ?? null],
+        ["cfop", data.cfop ?? null], ["codigo_balanca", data.codigoBalanca ?? null],
+        ["codigo_produto", data.codigoProduto ?? null], ["created_at", nowSec], ["updated_at", nowSec],
+        // Espelho local com empresa (senao nasce NULL e some p/ o tenant) e
+        // campos fiscais; coluna ausente no SQLite e filtrada em `usable`.
+        ["enterprise_id", (data as any).enterpriseId ?? null],
+        ["icms_origem", (data as any).icmsOrigem ?? null], ["icms_st", (data as any).icmsSituacaoTributaria ?? null],
+        ["cest", (data as any).cest ?? null], ["icms_aliquota", (data as any).icmsAliquota ?? null],
+        ["pis_cst", (data as any).pisCst ?? null], ["pis_aliquota", (data as any).pisAliquota ?? null],
+        ["cofins_cst", (data as any).cofinsCst ?? null], ["cofins_aliquota", (data as any).cofinsAliquota ?? null],
+        ["ipi_cst", (data as any).ipiCst ?? null], ["ipi_aliquota", (data as any).ipiAliquota ?? null],
+        ["fcp_aliquota", (data as any).fcpAliquota ?? null],
+      ];
+      const existing = new Set((localSqlite.exec("PRAGMA table_info(products)")[0]?.values || []).map((c: any[]) => String(c[1])));
+      const usable = cols.filter(([c]) => existing.has(c));
       const result: any = localSqlite.prepare(
-        `INSERT INTO products
-          (id, name, brand, category, flavor, unit, weight, description, image_url,
-           min_stock, sale_price, em_liquidacao, ncm, cfop, codigo_balanca,
-           codigo_produto, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run([
-        forcedId ?? null,
-        String(data.name),
-        data.brand ?? null,
-        data.category ?? null,
-        data.flavor ?? null,
-        data.unit ?? "Unidade",
-        data.weight ?? null,
-        data.description ?? null,
-        data.imageUrl ?? null,
-        data.minStock ?? 5,
-        data.salePrice ?? null,
-        data.emLiquidacao ? 1 : 0,
-        data.ncm ?? null,
-        data.cfop ?? null,
-        data.codigoBalanca ?? null,
-        data.codigoProduto ?? null,
-        nowSec,
-        nowSec
-      ]);
+        `INSERT INTO products (${usable.map(([c]) => c).join(",")}) VALUES (${usable.map(() => "?").join(",")})`
+      ).run(usable.map(([, v]) => v));
       const generatedId = result.lastInsertRowid
         ?? localSqlite.exec("SELECT last_insert_rowid() AS id")[0]?.values?.[0]?.[0];
       const resolvedId = forcedId ?? Number(generatedId);
@@ -1901,7 +2142,7 @@ export class DatabaseStorage implements IStorage {
     };
 
     if (neonDb) {
-      const [created] = await neonDb.insert(products).values(clean as any).returning();
+      const [created] =( await neonDb.insert(products as any).values(clean as any).returning()) as any[];
       if (!created) throw new Error("Neon não retornou o produto recém-criado.");
       // P0: PDV/estoque leem o SQLite — produto só no Neon some da tela.
       // Espelha local com o mesmo id e compensa no Neon se o espelho falhar.
@@ -1910,7 +2151,7 @@ export class DatabaseStorage implements IStorage {
         persistLocalSqlite();
       } catch (localError) {
         try {
-          await neonDb.delete(products).where(eq(products.id, Number(created.id)));
+          await neonDb.delete(products as any).where(eq(products.id, Number(created.id)));
         } catch (rollbackError) {
           console.error("[DB CONSISTENCY] Falha ao reverter produto no Neon após falha local:", rollbackError);
         }
@@ -1961,129 +2202,202 @@ export class DatabaseStorage implements IStorage {
 
   async updateProduct(id: number, data: Partial<InsertProduct>): Promise<Product> {
     this.logAction(`Atualização produto ID:${id}`);
-    return await dualWrite(async (database) => {
-      await database.update(products).set(withoutUndefined({ ...data, updatedAt: new Date() }) as any).where(eq(products.id, id));
+    return await dualWriteTransaction(async (database) => {
+      const [existing] = await database.select().from(products).where(eq(products.id, id));
+      if (!existing) throw stockError("Produto não encontrado", 404, "PRODUCT_NOT_FOUND");
+      const nextUnit = String((data as any).unit ?? existing.unit);
+      if (nextUnit.toLowerCase() !== String(existing.unit).toLowerCase()) {
+        const lots = await database.select().from(batches).where(eq(batches.productId, id));
+        if (lots.length) throw stockError("Não é possível trocar a unidade (kg/unidade) de produto com lotes: as quantidades ficariam ambíguas. Crie um produto novo.", 409, "UNIT_CHANGE_BLOCKED");
+      }
+      if ((data as any).minStock !== undefined) assertBaseQuantity((data as any).minStock, true);
+      const { id: _ignored, enterpriseId: _ent, __enterpriseScope: _scope, ...clean } = data as any;
+      await database.update(products).set(withoutUndefined({ ...clean, updatedAt: new Date() }) as any).where(eq(products.id, id));
       const [p] = await database.select().from(products).where(eq(products.id, id));
       return p;
     });
   }
 
-  async deleteProduct(id: number): Promise<void> {
+  async deleteProduct(id: number, userId = 0): Promise<{ batchIds: number[] }> {
     this.logAction(`Exclusão produto ID:${id}`);
-    await dualWrite(async (database) => {
-      await database.delete(batchLogs).where(eq(batchLogs.productId, id));
+    return await dualWriteTransaction(async (database) => {
+      const [existing] = await database.select().from(products).where(eq(products.id, id));
+      if (!existing) throw stockError("Produto não encontrado", 404, "PRODUCT_NOT_FOUND");
+      const lots = await database.select().from(batches).where(eq(batches.productId, id));
+      for (const lot of lots) if (Number(lot.quantity) > 0)
+        await database.insert(batchLogs).values({
+          productId: id, batchId: lot.id, type: "out", quantity: Number(lot.quantity),
+          enterpriseId: (lot as any).enterpriseId ?? (existing as any).enterpriseId ?? null,
+          reason: "Exclusão do produto", userId, createdAt: new Date(),
+        } as any);
+      // batch_logs é histórico: nunca apaga junto (antes sumia na exclusão).
       await database.delete(batches).where(eq(batches.productId, id));
       await database.delete(products).where(eq(products.id, id));
+      return { batchIds: lots.map((l: any) => Number(l.id)) };
     });
   }
 
-  async zeroAllBatchQuantities(zeroedBy: string): Promise<number> {
+  async zeroAllBatchQuantities(zeroedBy: string, enterpriseId?: number | null, userId = 0): Promise<{ count: number; batchIds: number[] }> {
     this.logAction(`ZERAGEM DE QUANTIDADES DO ESTOQUE por ${zeroedBy}`);
-    const result = await dualWrite(async (database) => {
-      const updatedRows = await database.update(batches).set({ quantity: 0 }).returning({ id: batches.id });
-      return updatedRows.length;
+    return await dualWriteTransaction(async (database) => {
+      const all = await database.select().from(batches);
+      const scoped = enterpriseId === undefined ? all : all.filter((b: any) => inEnterprise(b, enterpriseId));
+      let count = 0;
+      for (const lot of scoped) {
+        const qty = Number(lot.quantity || 0);
+        if (qty !== 0) {
+          await database.insert(batchLogs).values({
+            productId: lot.productId, batchId: lot.id,
+            type: qty > 0 ? "out" : "adjust", quantity: Math.abs(qty),
+            enterpriseId: (lot as any).enterpriseId ?? enterpriseId ?? null,
+            reason: `Zeragem de quantidades por ${zeroedBy} (${qty} -> 0)`,
+            userId, createdAt: new Date(),
+          } as any);
+          count++;
+        }
+        await database.update(batches).set({ quantity: 0 }).where(eq(batches.id, lot.id));
+      }
+      // count = lotes efetivamente zerados; batchIds = escopo (fila duravel).
+      return { count, batchIds: scoped.map((l: any) => Number(l.id)) };
     });
-    return result as number;
   }
 
-  async clearAllProducts(clearedBy: string): Promise<void> {
+  async clearAllProducts(clearedBy: string, enterpriseId?: number | null, userId = 0): Promise<{ productIds: number[]; batchIds: number[]; snapshotId: number | null }> {
     this.logAction(`LIMPEZA TOTAL DO ESTOQUE por ${clearedBy}`);
-
-    // 1. Salva snapshot antes de deletar
-    const allProducts = await db.select().from(products);
-    const allBatches  = await db.select().from(batches);
-
-    await db.insert(stockSnapshots).values({
-      createdAt: new Date(),
-      createdBy: clearedBy,
-      productsJson: JSON.stringify(allProducts),
-      batchesJson: JSON.stringify(allBatches),
-      productCount: allProducts.length,
-    });
-
-    // 2. Deleta tudo
-    await dualWrite(async (database) => {
-      await database.delete(batchLogs);
-      await database.delete(batches);
-      await database.delete(products);
+    return await dualWriteTransaction(async (database) => {
+      const allProducts = await database.select().from(products);
+      const allBatches = await database.select().from(batches);
+      const scopedProducts = enterpriseId === undefined ? allProducts
+        : allProducts.filter((prod: any) => inEnterprise(prod, enterpriseId));
+      const scopedProductIds = new Set(scopedProducts.map((prod: any) => Number(prod.id)));
+      const scopedBatches = allBatches.filter((b: any) => scopedProductIds.has(Number(b.productId)) &&
+        (enterpriseId === undefined || inEnterprise(b, enterpriseId)));
+      const [snapshot] = await database.insert(stockSnapshots).values({
+        enterpriseId: enterpriseId ?? null,
+        createdAt: new Date(), createdBy: clearedBy,
+        productsJson: JSON.stringify(scopedProducts), batchesJson: JSON.stringify(scopedBatches),
+        productCount: scopedProducts.length,
+      } as any).returning({ id: stockSnapshots.id });
+      for (const lot of scopedBatches) {
+        const qty = Number(lot.quantity || 0);
+        if (qty !== 0) await database.insert(batchLogs).values({
+          productId: lot.productId, batchId: lot.id,
+          type: qty > 0 ? "out" : "adjust", quantity: Math.abs(qty),
+          enterpriseId: (lot as any).enterpriseId ?? enterpriseId ?? null,
+          reason: `Limpeza total do estoque por ${clearedBy} (${qty} -> 0)`,
+          userId, createdAt: new Date(),
+        } as any);
+      }
+      // Historico imutavel: batch_logs nunca apaga junto.
+      for (const lot of scopedBatches) await database.delete(batches).where(eq(batches.id, lot.id));
+      for (const prod of scopedProducts) await database.delete(products).where(eq(products.id, prod.id));
+      return {
+        productIds: scopedProducts.map((x: any) => Number(x.id)),
+        batchIds: scopedBatches.map((x: any) => Number(x.id)),
+        snapshotId: snapshot?.id ?? null,
+      };
     });
   }
 
-  async getLatestStockSnapshot(): Promise<{ id: number; createdAt: Date; createdBy: string; productCount: number } | null> {
-    const [row] = await db.select().from(stockSnapshots).orderBy(desc(stockSnapshots.id)).limit(1);
+  async getLatestStockSnapshot(enterpriseId?: number | null): Promise<{ id: number; createdAt: Date; createdBy: string; productCount: number } | null> {
+    const rows = await db.select().from(stockSnapshots).orderBy(desc(stockSnapshots.id));
+    const row = rows.find((r: any) => enterpriseId === undefined || inEnterprise(r, enterpriseId));
     if (!row) return null;
-    return {
-      id: row.id,
-      createdAt: row.createdAt,
-      createdBy: row.createdBy,
-      productCount: row.productCount,
-    };
+    return { id: row.id, createdAt: row.createdAt, createdBy: row.createdBy, productCount: row.productCount };
   }
 
-  async restoreStockSnapshot(): Promise<{ productsRestored: number }> {
-    const [row] = await db.select().from(stockSnapshots).orderBy(desc(stockSnapshots.id)).limit(1);
-    if (!row) throw new Error("Nenhum snapshot encontrado para restaurar.");
-
-    const savedProducts: any[] = JSON.parse(row.products_json);
-    const savedBatches:  any[] = JSON.parse(row.batches_json);
-
-    // Limpa estoque atual antes de restaurar
-    await dualWrite(async (database) => {
-      await database.delete(batchLogs);
-      await database.delete(batches);
-      await database.delete(products);
+  async restoreStockSnapshot(enterpriseId?: number | null, userId = 0): Promise<{ productsRestored: number; productIds: number[]; batchIds: number[]; deletedProductIds: number[]; deletedBatchIds: number[] }> {
+    const rows = await db.select().from(stockSnapshots).orderBy(desc(stockSnapshots.id));
+    const row: any = rows.find((r: any) => enterpriseId === undefined || inEnterprise(r, enterpriseId));
+    if (!row) throw stockError("Nenhum snapshot encontrado para restaurar.", 404, "SNAPSHOT_NOT_FOUND");
+    // Drizzle devolve camelCase (productsJson); snake_case e fallback legado.
+    const savedProducts: any[] = JSON.parse(row.productsJson ?? row.products_json);
+    const savedBatches: any[] = JSON.parse(row.batchesJson ?? row.batches_json);
+    const toDate = (v: any) => {
+      if (v == null) return null;
+      const ms = toEpochMs(v); return ms == null ? null : new Date(ms);
+    };
+    return await dualWriteTransaction(async (database) => {
+      const currentProducts = await database.select().from(products);
+      const currentBatches = await database.select().from(batches);
+      const scopedProducts = enterpriseId === undefined ? currentProducts
+        : currentProducts.filter((prod: any) => inEnterprise(prod, enterpriseId));
+      const scopedProductIds = new Set(scopedProducts.map((prod: any) => Number(prod.id)));
+      const scopedBatches = currentBatches.filter((b: any) => scopedProductIds.has(Number(b.productId)) &&
+        (enterpriseId === undefined || inEnterprise(b, enterpriseId)));
+      const savedProductIds = new Set(savedProducts.map((x: any) => Number(x.id)));
+      const savedBatchIds = new Set(savedBatches
+        .filter((x: any) => savedProductIds.has(Number(x.productId)))
+        .map((x: any) => Number(x.id)));
+      // IDs originais preservados (sale_items 500000+batchId e historico
+      // seguem apontando p/ o mesmo lote); se o ID hoje e de outra empresa,
+      // fail-closed em vez de sequestrar/remapar em silencio.
+      const scopedBatchIds = new Set(scopedBatches.map((b: any) => Number(b.id)));
+      const productCollision = currentProducts.some((prod: any) =>
+        savedProductIds.has(Number(prod.id)) && !scopedProductIds.has(Number(prod.id)));
+      const batchCollision = currentBatches.some((b: any) =>
+        savedBatchIds.has(Number(b.id)) && !scopedBatchIds.has(Number(b.id)));
+      if (productCollision || batchCollision)
+        throw stockError("Snapshot conflita com produto/lote de outra empresa; restauração bloqueada.", 409, "SNAPSHOT_ID_CONFLICT");
+      for (const lot of scopedBatches) await database.delete(batches).where(eq(batches.id, lot.id));
+      for (const prod of scopedProducts) await database.delete(products).where(eq(products.id, prod.id));
+      for (const prod of savedProducts) {
+        const { totalQuantity: _t, availableQuantity: _a, expiredQuantity: _e, nearestExpiry: _n, batchSkus: _b, enterprise_id: _entSnake, ...rest } = prod;
+        await database.insert(products).values({
+          ...rest, id: Number(prod.id),
+          enterpriseId: enterpriseId ?? prod.enterpriseId ?? null,
+          createdAt: toDate(prod.createdAt) || new Date(), updatedAt: new Date(),
+        } as any);
+      }
+      for (const lot of savedBatches) {
+        if (!savedProductIds.has(Number(lot.productId))) continue;
+        const { enterprise_id: _entSnake, ...lotRest } = lot;
+        await database.insert(batches).values({
+          ...lotRest, id: Number(lot.id), productId: Number(lot.productId),
+          enterpriseId: enterpriseId ?? lot.enterpriseId ?? null,
+          quantity: assertBaseQuantity(lot.quantity ?? 0, true),
+          entryDate: toDate(lot.entryDate) || new Date(),
+          expiryDate: toDate(lot.expiryDate), manufactureDate: toDate(lot.manufactureDate),
+          createdAt: toDate(lot.createdAt) || new Date(),
+        } as any);
+        if (Number(lot.quantity) > 0) await database.insert(batchLogs).values({
+          productId: Number(lot.productId), batchId: Number(lot.id), type: "in",
+          quantity: Number(lot.quantity),
+          enterpriseId: enterpriseId ?? lot.enterpriseId ?? null,
+          reason: "Restauração de snapshot de estoque",
+          userId, createdAt: new Date(),
+        } as any);
+      }
+      this.logAction(`RESTAURAÇÃO DO ESTOQUE — ${savedProducts.length} produtos`);
+      return {
+        productsRestored: savedProducts.length,
+        productIds: [...savedProductIds], batchIds: [...savedBatchIds],
+        deletedProductIds: scopedProducts.map((x: any) => Number(x.id)).filter((id: number) => !savedProductIds.has(id)),
+        deletedBatchIds: scopedBatches.map((x: any) => Number(x.id)).filter((id: number) => !savedBatchIds.has(id)),
+      };
     });
-
-    // Reinserir produtos e mapear IDs antigos → novos
-    const idMap = new Map<number, number>();
-    for (const p of savedProducts) {
-      const oldId = p.id;
-      const { id: _id, ...rest } = p;
-      const inserted = await dualWrite(async (database) => {
-        const [rec] = await database.insert(products).values({
-          ...rest,
-          createdAt: p.createdAt ? new Date(p.createdAt) : new Date(),
-          updatedAt: new Date(),
-        }).returning();
-        return rec;
-      });
-      idMap.set(oldId, inserted.id);
-    }
-
-    // Reinserir lotes com product_id remapeado
-    for (const b of savedBatches) {
-      const newProductId = idMap.get(b.productId);
-      if (!newProductId) continue;
-      const { id: _id, ...rest } = b;
-      await dualWrite(async (database) => {
-        const [rec] = await database.insert(batches).values({
-          ...rest,
-          productId: newProductId,
-          entryDate: b.entryDate ? new Date(b.entryDate) : new Date(),
-          expiryDate: b.expiryDate ? new Date(b.expiryDate) : null,
-          manufactureDate: b.manufactureDate ? new Date(b.manufactureDate) : null,
-          createdAt: b.createdAt ? new Date(b.createdAt) : new Date(),
-        }).returning();
-        return rec;
-      });
-    }
-
-    this.logAction(`RESTAURAÇÃO DO ESTOQUE — ${savedProducts.length} produtos`);
-    return { productsRestored: savedProducts.length };
   }
 
   async getProductBatches(productId: number): Promise<Batch[]> {
+    // Ordem FEFO: validade mais próxima primeiro, sem validade por último.
     return await db.select().from(batches)
       .where(eq(batches.productId, productId))
-      .orderBy(asc(batches.expiryDate), asc(batches.entryDate));
+      .orderBy(sql`expiry_date IS NULL`, asc(batches.expiryDate), asc(batches.entryDate), asc(batches.id));
   }
 
   async createBatch(data: InsertBatch): Promise<Batch> {
     this.logAction(`Novo lote produto ID:${data.productId}`);
+    assertBaseQuantity((data as any).quantity);
+    const [parentProduct] = await db.select().from(products).where(eq(products.id, data.productId)).limit(1);
+    if (!parentProduct) throw stockError("Produto não encontrado para o lote", 404, "PRODUCT_NOT_FOUND");
+    if ((data as any).manufactureDate && (data as any).expiryDate &&
+        new Date((data as any).expiryDate).getTime() < new Date((data as any).manufactureDate).getTime())
+      throw stockError("Validade anterior à fabricação do lote.");
     // ── Unicidade: SKU exclusivo por variante ────────────────────────────────
     if ((data as any).sku && String((data as any).sku).trim()) {
       const skuTrim = String((data as any).sku).trim();
-      const [dupSku] = await db.select().from(batches).where(eq(batches.sku, skuTrim)).limit(1);
+      const dupSku = (await db.select().from(batches).where(eq(batches.sku, skuTrim)))
+        .find((b: any) => (data as any).enterpriseId == null || inEnterprise(b, (data as any).enterpriseId));
       if (dupSku) {
         throw new Error(`SKU "${skuTrim}" já está sendo utilizado pela variante #${dupSku.id} (produto ID ${dupSku.productId}). Cada variante deve ter um código interno exclusivo.`);
       }
@@ -2091,13 +2405,14 @@ export class DatabaseStorage implements IStorage {
     // ── Unicidade: código de barras exclusivo por variante ───────────────────
     if ((data as any).barcode && String((data as any).barcode).trim()) {
       const bcTrim = String((data as any).barcode).trim();
-      const [dupBc] = await db.select().from(batches).where(eq(batches.barcode, bcTrim)).limit(1);
+      const dupBc = (await db.select().from(batches).where(eq(batches.barcode, bcTrim)))
+        .find((b: any) => (data as any).enterpriseId == null || inEnterprise(b, (data as any).enterpriseId));
       if (dupBc) {
         throw new Error(`Código de barras "${bcTrim}" já está cadastrado na variante #${dupBc.id} (produto ID ${dupBc.productId}). Cada variante deve ter um EAN/GTIN exclusivo.`);
       }
     }
     const sharedBatchId = await nextSharedId(batches);
-    return await dualWrite(async (database) => {
+    return await dualWriteTransaction(async (database) => {
       const now = new Date();
       const [b]: any[] = await database.insert(batches).values(withoutUndefined({ ...data, id: sharedBatchId, createdAt: now }) as any).returning();
       if (!b) throw new Error("Não foi possível obter o lote recém-criado.");
@@ -2107,6 +2422,7 @@ export class DatabaseStorage implements IStorage {
         batchId: b.id,
         type: "in",
         quantity: data.quantity,
+        enterpriseId: (data as any).enterpriseId ?? (parentProduct as any).enterpriseId ?? null,
         reason: "Entrada de lote",
         userId: (data as any).userId || 0,
         createdAt: now,
@@ -2115,39 +2431,65 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async updateBatch(id: number, data: Partial<InsertBatch>): Promise<Batch> {
+  async updateBatch(id: number, data: Partial<InsertBatch>, userId = 0): Promise<Batch> {
     this.logAction(`Atualização lote ID:${id}`);
-    // ── Unicidade: SKU exclusivo (excluindo o próprio lote) ──────────────────
     if ((data as any).sku && String((data as any).sku).trim()) {
       const skuTrim = String((data as any).sku).trim();
-      const [dupSku] = await db.select().from(batches)
-        .where(and(eq(batches.sku, skuTrim), ne(batches.id, id)))
-        .limit(1);
-      if (dupSku) {
-        throw new Error(`SKU "${skuTrim}" já está sendo utilizado pela variante #${dupSku.id} (produto ID ${dupSku.productId}). Cada variante deve ter um código interno exclusivo.`);
-      }
+      const dupSku = (await db.select().from(batches)
+        .where(and(eq(batches.sku, skuTrim), ne(batches.id, id))))
+        .find((b: any) => (data as any).__enterpriseScope == null || inEnterprise(b, (data as any).__enterpriseScope));
+      if (dupSku) throw stockError(`SKU "${skuTrim}" já está sendo utilizado pela variante #${dupSku.id} (produto ID ${dupSku.productId}). Cada variante deve ter um código interno exclusivo.`, 409, "SKU_DUPLICATE");
     }
-    // ── Unicidade: código de barras exclusivo (excluindo o próprio lote) ─────
     if ((data as any).barcode && String((data as any).barcode).trim()) {
       const bcTrim = String((data as any).barcode).trim();
-      const [dupBc] = await db.select().from(batches)
-        .where(and(eq(batches.barcode, bcTrim), ne(batches.id, id)))
-        .limit(1);
-      if (dupBc) {
-        throw new Error(`Código de barras "${bcTrim}" já está cadastrado na variante #${dupBc.id} (produto ID ${dupBc.productId}). Cada variante deve ter um EAN/GTIN exclusivo.`);
-      }
+      const dupBc = (await db.select().from(batches)
+        .where(and(eq(batches.barcode, bcTrim), ne(batches.id, id))))
+        .find((b: any) => (data as any).__enterpriseScope == null || inEnterprise(b, (data as any).__enterpriseScope));
+      if (dupBc) throw stockError(`Código de barras "${bcTrim}" já está cadastrado na variante #${dupBc.id} (produto ID ${dupBc.productId}). Cada variante deve ter um EAN/GTIN exclusivo.`, 409, "BARCODE_DUPLICATE");
     }
-    return await dualWrite(async (database) => {
-      await database.update(batches).set(withoutUndefined(data as any)).where(eq(batches.id, id));
+    return await dualWriteTransaction(async (database) => {
+      const [before] = await database.select().from(batches).where(eq(batches.id, id)).limit(1);
+      if (!before) throw stockError("Lote não encontrado", 404, "BATCH_NOT_FOUND");
+      const scope = (data as any).__enterpriseScope;
+      if (scope !== undefined && !inEnterprise(before, scope))
+        throw stockError("Lote não encontrado", 404, "BATCH_NOT_FOUND");
+      if ((data as any).productId !== undefined && Number((data as any).productId) !== Number(before.productId))
+        throw stockError("Não é possível mover variante/lote para outro produto.", 409, "BATCH_PRODUCT_MOVE_BLOCKED");
+      const { __actorUserId, __adjustReason, __enterpriseScope, enterpriseId: _ignoredEnterprise, id: _ignoredId, productId: _ignoredProductId, ...clean } = data as any;
+      if (clean.quantity !== undefined) assertBaseQuantity(clean.quantity, true);
+      const manufacture = clean.manufactureDate ?? before.manufactureDate;
+      const expiry = clean.expiryDate !== undefined ? clean.expiryDate : before.expiryDate;
+      if (manufacture && expiry && new Date(expiry).getTime() < new Date(manufacture).getTime())
+        throw stockError("Validade anterior à fabricação do lote.");
+      const qtyChanged = clean.quantity !== undefined && Number(clean.quantity) !== Number(before.quantity);
+      if (qtyChanged && !String(__adjustReason || "").trim())
+        throw stockError("Ajuste de quantidade do lote exige motivo (adjustReason) para o log.", 400, "REASON_REQUIRED");
+      await database.update(batches).set(withoutUndefined(clean)).where(eq(batches.id, id));
       const [b] = await database.select().from(batches).where(eq(batches.id, id));
+      if (qtyChanged) {
+        await database.insert(batchLogs).values({
+          productId: before.productId, batchId: id, type: "adjust",
+          quantity: Math.abs(Number(clean.quantity) - Number(before.quantity)),
+          enterpriseId: (before as any).enterpriseId ?? scope ?? null,
+          reason: `${String(__adjustReason).trim()} (${before.quantity} -> ${clean.quantity})`,
+          userId: Number(__actorUserId || userId || 0), createdAt: new Date(),
+        } as any);
+      }
       return b;
     });
   }
 
-  async deleteBatch(id: number): Promise<void> {
+  async deleteBatch(id: number, userId = 0): Promise<void> {
     this.logAction(`Exclusão lote ID:${id}`);
-    await dualWrite(async (database) => {
-      await database.delete(batchLogs).where(eq(batchLogs.batchId, id));
+    await dualWriteTransaction(async (database) => {
+      const [existing] = await database.select().from(batches).where(eq(batches.id, id));
+      if (!existing) throw stockError("Lote não encontrado", 404, "BATCH_NOT_FOUND");
+      if (Number(existing.quantity) > 0) await database.insert(batchLogs).values({
+        productId: existing.productId, batchId: id, type: "out", quantity: Number(existing.quantity),
+        enterpriseId: (existing as any).enterpriseId ?? null,
+        reason: "Exclusão da variante/lote", userId, createdAt: new Date(),
+      } as any);
+      // Histórico preservado (batch_logs não apaga junto).
       await database.delete(batches).where(eq(batches.id, id));
     });
   }
@@ -2211,37 +2553,65 @@ export class DatabaseStorage implements IStorage {
     return { ...result, matchedBatch };
   }
 
-  async deductBatchesFefo(productId: number, qty: number, userId: number, reason: string): Promise<void> {
+  /** Baixa FEFO completa: validade mais próxima primeiro (sem validade por
+   *  último), lote vencido fora, saldo em gramas incluído, insuficiente =
+   *  erro sem baixar nada. qty em unidade-base; motivo e escopo obrigatórios
+   *  quando vindos da rota (enterpriseId undefined/null = sistema). */
+  async deductBatchesFefo(productId: number, qty: number, userId: number, reason: string, enterpriseId?: number | null): Promise<Array<{ batchId: number; quantity: number; expiryDate: any; logId: number | null }>> {
     this.logAction(`Baixa FEFO produto ID:${productId} qty:${qty}`);
-    await dualWrite(async (database) => {
-      // Load active batches sorted FEFO
-      const activeBatches = await database.select().from(batches)
-        .where(and(eq(batches.productId, productId), gte(batches.quantity, 1)))
-        .orderBy(asc(batches.expiryDate), asc(batches.entryDate));
-      
-      let remaining = qty;
-      for (const batch of activeBatches) {
+    const wanted = assertBaseQuantity(qty);
+    if (!String(reason || "").trim())
+      throw stockError("Baixa FEFO exige motivo para o log.", 400, "REASON_REQUIRED");
+    return await dualWriteTransaction(async (database) => {
+      const [product] = await database.select().from(products).where(eq(products.id, productId)).limit(1);
+      if (!product || (enterpriseId !== undefined && !inEnterprise(product, enterpriseId)))
+        throw stockError("Produto não encontrado", 404, "PRODUCT_NOT_FOUND");
+      const lots = (await database.select().from(batches)
+        .where(and(eq(batches.productId, productId), gt(batches.quantity, 0))))
+        .filter((b: any) => inEnterprise(b, enterpriseId));
+      const active = lots
+        .filter((b: any) => !isStockExpired(b.expiryDate))
+        .sort((a: any, b: any) => {
+          const ea = toEpochMs(a.expiryDate), eb = toEpochMs(b.expiryDate);
+          if (ea == null && eb != null) return 1;
+          if (ea != null && eb == null) return -1;
+          if (ea != null && eb != null && ea !== eb) return ea - eb;
+          const na = toEpochMs(a.entryDate) ?? 0, nb = toEpochMs(b.entryDate) ?? 0;
+          return na !== nb ? na - nb : Number(a.id) - Number(b.id);
+        });
+      const available = active.reduce((sum: number, b: any) => sum + Number(b.quantity || 0), 0);
+      if (available < wanted) {
+        const expiredQty = lots.filter((b: any) => isStockExpired(b.expiryDate))
+          .reduce((sum: number, b: any) => sum + Number(b.quantity || 0), 0);
+        throw stockError(
+          `Estoque insuficiente para baixa FEFO: disponível ${available}, solicitado ${wanted}` +
+          (expiredQty > 0 ? ` (${expiredQty} em lote vencido, bloqueado)` : "") +
+          ". Nenhuma baixa parcial foi feita.",
+          409, "STOCK_INSUFFICIENT");
+      }
+      let remaining = wanted;
+      const allocations: Array<{ batchId: number; quantity: number; expiryDate: any; logId: number | null }> = [];
+      for (const batch of active) {
         if (remaining <= 0) break;
-        const deduct = Math.min(remaining, batch.quantity);
-        await database.update(batches).set({ quantity: batch.quantity - deduct }).where(eq(batches.id, batch.id));
-        await database.insert(batchLogs).values({
-          productId,
-          batchId: batch.id,
-          type: "out",
-          quantity: deduct,
-          reason,
-          userId,
-          createdAt: new Date(),
-        } as any);
+        const deduct = Math.min(remaining, Number(batch.quantity));
+        await database.update(batches).set({ quantity: Number(batch.quantity) - deduct }).where(eq(batches.id, batch.id));
+        const [log] = await database.insert(batchLogs).values({
+          productId, batchId: batch.id, type: "out", quantity: deduct,
+          enterpriseId: (batch as any).enterpriseId ?? enterpriseId ?? null,
+          reason: String(reason).trim(), userId, createdAt: new Date(),
+        } as any).returning({ id: batchLogs.id });
+        allocations.push({ batchId: Number(batch.id), quantity: deduct, expiryDate: batch.expiryDate ?? null, logId: log?.id ?? null });
         remaining -= deduct;
       }
+      return allocations;
     });
   }
 
-  async getBatchLogs(productId: number): Promise<BatchLog[]> {
-    return await db.select().from(batchLogs)
+  async getBatchLogs(productId: number, enterpriseId?: number | null): Promise<BatchLog[]> {
+    const rows = await db.select().from(batchLogs)
       .where(eq(batchLogs.productId, productId))
-      .orderBy(desc(batchLogs.createdAt));
+      .orderBy(desc(batchLogs.createdAt), desc(batchLogs.id));
+    return enterpriseId === undefined ? rows : rows.filter((r: any) => inEnterprise(r, enterpriseId));
   }
 
   async createBatchLog(data: InsertBatchLog): Promise<BatchLog> {
