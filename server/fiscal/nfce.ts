@@ -392,7 +392,7 @@ function httpsPost(
       },
       key: options.key,
       cert: options.cert,
-      rejectUnauthorized: options.rejectUnauthorized ?? false,
+      rejectUnauthorized: options.rejectUnauthorized ?? true, // AUDITORIA 18/12: validar cert SEFAZ (anti-MITM)
       timeout: 30000,
     };
 
@@ -491,7 +491,7 @@ export async function transmitToSefaz(
     const responseXml = await httpsPost(url, soapEnvelope, {
       key: privateKeyPem,
       cert: certPem,
-      rejectUnauthorized: false,
+      rejectUnauthorized: true, // AUDITORIA 18/12: validar cert SEFAZ (anti-MITM)
     });
 
     console.log("[FISCAL] Resposta SEFAZ recebida");
