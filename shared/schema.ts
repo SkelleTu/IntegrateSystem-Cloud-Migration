@@ -90,8 +90,8 @@ export const menuItems = pgTable("menu_items", {
 export const cashRegisters = pgTable("cash_register", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   userId: integer("user_id").notNull(),
-  openedAt: integer("opened_at", { mode: 'timestamp' }),
-  closedAt: integer("closed_at", { mode: 'timestamp' }),
+  openedAt: integer("opened_at", { mode: 'timestamp_ms' }),
+  closedAt: integer("closed_at", { mode: 'timestamp_ms' }),
   openingAmount: integer("opening_amount"), // in cents
   closingAmount: integer("closing_amount"), // in cents
   difference: integer("difference"), // in cents
@@ -103,7 +103,7 @@ export const cashRegisters = pgTable("cash_register", {
   countedBreakdown: text("counted_breakdown"),
   zSequence: integer("z_sequence"),
   notes: text("notes"),
-  reviewedAt: integer("reviewed_at", { mode: "timestamp" }),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
   reviewedByUserId: integer("reviewed_by_user_id"),
 });
 
@@ -131,7 +131,7 @@ export const sales = pgTable("sales", {
   discountAmount: integer("discount_amount").notNull().default(0),
   discountReason: text("discount_reason"),
   discountAuthorizedBy: integer("discount_authorized_by"),
-  createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  createdAt: integer("created_at", { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
 });
 
 export const saleItems = pgTable("sale_items", {
@@ -164,7 +164,7 @@ export const payments = pgTable("payments", {
   cardKind: text("card_kind"),
   pixTxid: text("pix_txid"),
   creditCustomerId: integer("credit_customer_id"),
-  createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  createdAt: integer("created_at", { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
 });
 
 export const transactions = pgTable("transactions", {
@@ -180,7 +180,7 @@ export const transactions = pgTable("transactions", {
   sourceId: integer("source_id"),
   method: text("method"),
   affectsResult: integer("affects_result").notNull().default(1),
-  createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  createdAt: integer("created_at", { mode: 'timestamp_ms' }).notNull().$defaultFn(() => new Date()),
 });
 
 export const timeClock = pgTable("time_clock", {
@@ -325,6 +325,15 @@ export const batchLogs = pgTable("batch_logs", {
   reason: text("reason"),
   userId: integer("user_id").notNull(),
   createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+});
+
+export const stockSnapshots = pgTable("stock_snapshots", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  createdAt: integer("created_at", { mode: 'timestamp' }).notNull().$defaultFn(() => new Date()),
+  createdBy: text("created_by").notNull(),
+  productsJson: text("products_json").notNull(),
+  batchesJson: text("batches_json").notNull(),
+  productCount: integer("product_count").notNull(),
 });
 
 export const auditEvents = pgTable("audit_events", {
