@@ -2142,7 +2142,7 @@ export class DatabaseStorage implements IStorage {
     };
 
     if (neonDb) {
-      const [created] = await neonDb.insert(products as any).values(clean as any).returning();
+      const [created] =( await neonDb.insert(products as any).values(clean as any).returning()) as any[];
       if (!created) throw new Error("Neon não retornou o produto recém-criado.");
       // P0: PDV/estoque leem o SQLite — produto só no Neon some da tela.
       // Espelha local com o mesmo id e compensa no Neon se o espelho falhar.
