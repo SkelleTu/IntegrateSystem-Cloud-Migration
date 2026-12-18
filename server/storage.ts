@@ -2150,7 +2150,7 @@ export class DatabaseStorage implements IStorage {
     };
 
     if (neonDb) {
-      const [created] = await neonDb.insert(products as any).values(clean as any).returning();
+      const neonClean: any = { ...clean }; delete neonClean.enterpriseId; delete neonClean.id; neonClean.codigoProduto = String(neonClean.codigoProduto ?? ""); neonClean.codigoBalanca = String(neonClean.codigoBalanca ?? ""); neonClean.packageQuantity = String(neonClean.packageQuantity ?? 1); neonClean.emLiquidacao = !!neonClean.emLiquidacao; neonClean.createdAt = clean.createdAt instanceof Date ? clean.createdAt : now; neonClean.updatedAt = clean.updatedAt instanceof Date ? clean.updatedAt : now; const [created] = await neonDb.insert(pgProducts).values(neonClean).returning();
       if (!created) throw new Error("Neon não retornou o produto recém-criado.");
       // P0: PDV/estoque leem o SQLite — produto só no Neon some da tela.
       // Espelha local com o mesmo id e compensa no Neon se o espelho falhar.
@@ -2159,7 +2159,7 @@ export class DatabaseStorage implements IStorage {
         persistLocalSqlite();
       } catch (localError) {
         try {
-          await neonDb.delete(products as any).where(eq(products.id, Number(created.id)));
+          await neonDb.delete(pgProducts).where(eq(pgProducts.id, Number(created.id)));
         } catch (rollbackError) {
           console.error("[DB CONSISTENCY] Falha ao reverter produto no Neon após falha local:", rollbackError);
         }
