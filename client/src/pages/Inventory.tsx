@@ -698,6 +698,10 @@ function BatchFields({ form, setForm, T, productUnit }: any) {
       <Input type="date" className={`mt-1 ${T.dialogInput} [color-scheme:dark]`} value={form.expiryDate} onChange={e => setForm((f: any) => ({ ...f, expiryDate: e.target.value }))} />
     </div>
     <div>
+      <Label className={`text-[10px] font-black uppercase tracking-widest ${T.dialogLabel}`}>Fabricação</Label>
+      <Input type="date" className={`mt-1 ${T.dialogInput} [color-scheme:dark]`} value={form.manufactureDate || ""} onChange={e => setForm((f: any) => ({ ...f, manufactureDate: e.target.value }))} />
+    </div>
+    <div>
       <Label className={`text-[10px] font-black uppercase tracking-widest ${T.dialogLabel}`}>Data de Entrada</Label>
       <Input type="date" className={`mt-1 ${T.dialogInput} [color-scheme:dark]`} value={form.entryDate} onChange={e => setForm((f: any) => ({ ...f, entryDate: e.target.value }))} />
     </div>

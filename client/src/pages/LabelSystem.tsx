@@ -35,7 +35,7 @@ export default function LabelSystem() {
   const [bruto, setBruto] = useState("");
   const [tara, setTara] = useState("0.040");
   
-  const { data: status } = useQuery<{ appConnected: boolean }>({
+  const { data: status } = useQuery<{ appConnected: boolean; configured?: boolean; lastSeenAt?: number|null }>({
     queryKey: ["/api/labels/status"],
     refetchInterval: 10000
   });
@@ -76,7 +76,7 @@ export default function LabelSystem() {
   const fator = (pesoLiquido * 1000) / nutricaoBase.base;
 
   const handlePrint = () => {
-    if (!selectedItem) return;
+    if (!selectedItem || total<=0) { toast({title:"Preço inválido",description:"Produto sem preço de venda; etiqueta não impressa.",variant:"destructive"}); return; }
     
     const labelData = {
       produto: selectedItem.name || "Produto",
@@ -294,7 +294,7 @@ export default function LabelSystem() {
                 Status de Conexão
               </span>
               <span className="text-white font-bold italic uppercase tracking-tighter text-sm">
-                {status?.appConnected ? 'App Windows Conectado' : 'App Windows Offline'}
+                {status?.appConnected ? 'App Windows Conectado' : status?.configured===false ? 'Servidor sem token de etiquetas' : 'App Windows Offline'}
               </span>
             </div>
           </div>

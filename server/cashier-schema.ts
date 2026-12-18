@@ -294,6 +294,7 @@ const SQLITE_ALTERS: Array<[string, string, string]> = [
   ["cash_register", "counted_breakdown", "TEXT"],
   ["cash_register", "z_sequence", "INTEGER"],
   ["cash_register", "notes", "TEXT"],
+  ["cash_register", "reviewed_at", "INTEGER"],
   ["sales", "enterprise_id", "INTEGER"],
   ["sales", "terminal_id", "INTEGER"],
   ["sales", "gross_amount", "INTEGER"],
@@ -334,6 +335,15 @@ export function ensureCashierSchema(): void {
     if (cols.size && !cols.has(column)) {
       localSqlite.exec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${type}`);
     }
+  }
+  // Datas legadas ISO texto/segundos -> epoch ms (caixa) ; demais tabelas -> segundos.
+  for (const [table, column] of [["cash_register","opened_at"],["cash_register","closed_at"],["cash_register","reviewed_at"],["sales","created_at"],["payments","created_at"],["transactions","created_at"]] as const) {
+    try { localSqlite.exec(`UPDATE "${table}" SET "${column}"=CAST((julianday("${column}")-2440587.5)*86400000 AS INTEGER) WHERE typeof("${column}")='text' AND julianday("${column}") IS NOT NULL`); } catch {}
+    try { localSqlite.exec(`UPDATE "${table}" SET "${column}"="${column}"*1000 WHERE typeof("${column}") IN ('integer','real') AND "${column}">0 AND "${column}"<100000000000`); } catch {}
+  }
+  const TS_SEC: Record<string,string[]> = { runtime_events:["timestamp"],user_sessions:["created_at"],tickets:["created_at"],time_clock:["timestamp","created_at"],enterprises:["created_at"],inventory:["expiry_date","updated_at"],inventory_logs:["created_at"],inventory_restocks:["expiry_date","created_at"],products:["created_at","updated_at"],batches:["manufacture_date","expiry_date","entry_date","created_at"],batch_logs:["created_at"],stock_snapshots:["created_at"],audit_events:["occurred_at"],nfce:["data_emissao"] };
+  for (const [table, cols] of Object.entries(TS_SEC)) for (const column of cols) {
+    try { localSqlite.exec(`UPDATE "${table}" SET "${column}"=CAST(strftime('%s',"${column}") AS INTEGER) WHERE typeof("${column}")='text' AND strftime('%s',"${column}") IS NOT NULL`); } catch {}
   }
   // Backfill enterprise_id a partir do usuário (só onde ainda é NULL).
   localSqlite.exec(`

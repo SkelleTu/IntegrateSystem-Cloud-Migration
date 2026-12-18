@@ -32,6 +32,7 @@ export async function setHibernating(value: boolean, by: string) {
     [value ? 1 : 0, new Date().toISOString(), by],
   );
   cached = value;
+  if(!value){ void import("./replicaSync.js").then(m=>m.startReplicaSyncScheduler()).catch(()=>{}); }
   // Checkpoint imediato: estado + dados sobrevivem a deploy/scale-to-zero.
   const checkpoint = backupSqliteToGoogleDrive().catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
 }

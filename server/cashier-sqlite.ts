@@ -15,6 +15,7 @@
 // patches/storage-close-expected.patch.md para incluir as movimentações.
 import type { Express, Request, Response } from "express";
 import { localSqlite, persistLocalSqlite } from "./db.js";
+import { requestDurableCheckpoint } from "./googleDriveBackup.js";
 import {
   ensureCashierSchema, ensureCashierPgSchema, startCashierMirrorScheduler,
   mirrorCashierRow, flushCashierMirror, DEFAULT_CASHIER_CONFIG, MOVEMENT_TYPES,
@@ -51,6 +52,7 @@ function tx<T>(fn: () => T): T {
     const out = fn();
     localSqlite.exec("COMMIT");
     persistLocalSqlite();
+    requestDurableCheckpoint("cashier-tx"); // caixa/platform_state: flush ~1,5s, nao 5min
     return out;
   } catch (err) {
     try { localSqlite.exec("ROLLBACK"); } catch { /* já revertido */ }
@@ -166,7 +168,9 @@ export function registerExpectedCash(registerId: number, config: CashierConfig):
   return Number(reg.opening_amount || 0) + cashIn + movements;
 }
 
-export function buildShiftSummary(enterpriseId: number, registerId: number) {
+export const epochMs = (v:any):number|null=>{ if(v==null||v==="")return null; const n=Number(v); if(Number.isFinite(n))return n>0&&n<1e11?n*1000:n; const t=Date.parse(String(v)); return Number.isFinite(t)?t:null; };
+const isoOrNull=(v:any)=>{const ms=epochMs(v);return ms==null?null:new Date(ms).toISOString();};
+function buildShiftSummary(enterpriseId: number, registerId: number) {
   const reg = one("SELECT * FROM cash_register WHERE id=? AND enterprise_id=?", [registerId, enterpriseId]);
   if (!reg) throw notFound("Caixa não encontrado para esta empresa.");
   const config = getCashierConfig(enterpriseId, reg.terminal_id);
@@ -235,7 +239,7 @@ export function buildShiftSummary(enterpriseId: number, registerId: number) {
     : { active: false, thresholdCents: threshold, expectedCashCents, suggestedSangriaCents: 0 };
 
   const hourly = rows(
-    `SELECT CAST(strftime('%H', created_at/1000, 'unixepoch', 'localtime') AS INTEGER) AS hour,
+    `SELECT CAST(CASE WHEN typeof(created_at)='text' THEN strftime('%H',created_at,'localtime') WHEN created_at<100000000000 THEN strftime('%H',created_at,'unixepoch','localtime') ELSE strftime('%H',created_at/1000,'unixepoch','localtime') END AS INTEGER) AS hour,
             COUNT(*) AS n, COALESCE(SUM(total_amount),0) AS total
        FROM sales WHERE cash_register_id=? AND status='completed' GROUP BY hour ORDER BY hour`, [registerId])
     .map((r) => ({ hour: Number(r.hour), sales: Number(r.n), totalCents: Number(r.total) }));
@@ -245,8 +249,8 @@ export function buildShiftSummary(enterpriseId: number, registerId: number) {
       id: reg.id, enterpriseId: reg.enterprise_id, terminalId: reg.terminal_id, terminal,
       userId: reg.user_id, operator: operator?.username || null,
       status: reg.status, timezone: reg.timezone || "America/Sao_Paulo",
-      openedAt: reg.opened_at ? new Date(Number(reg.opened_at)).toISOString() : null,
-      closedAt: reg.closed_at ? new Date(Number(reg.closed_at)).toISOString() : null,
+      openedAt: isoOrNull(reg.opened_at),
+      closedAt: isoOrNull(reg.closed_at),
       openingCents: Number(reg.opening_amount || 0),
       closingCents: reg.closing_amount === null ? null : Number(reg.closing_amount),
       expectedCents: reg.expected_amount === null || reg.expected_amount === undefined

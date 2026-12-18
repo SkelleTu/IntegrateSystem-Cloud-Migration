@@ -101,15 +101,13 @@ export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async () => {
-      await flushPlatformState(); // salva o rascunho ANTES de matar a sessão
-      await fetch(api.auth.logout.path, {
-        method: api.auth.logout.method,
-        credentials: "include"
-      });
+      await Promise.race([flushPlatformState(), new Promise(r=>setTimeout(r,5000))]);
+      await fetch(api.auth.logout.path, { method: api.auth.logout.method, credentials: "include", signal: AbortSignal.timeout(5000) }).catch(()=>{});
     },
     onSuccess: () => {
-      queryClient.clear(); // outro usuário no mesmo aparelho não vê cache alheio
       queryClient.setQueryData([api.auth.me.path], null);
+      queryClient.removeQueries({ predicate: (q:any) => q.queryKey[0] !== api.auth.me.path });
+      window.location.replace("/login");
     },
   });
 }

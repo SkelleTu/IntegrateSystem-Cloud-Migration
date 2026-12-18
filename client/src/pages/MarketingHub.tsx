@@ -238,7 +238,7 @@ export default function MarketingHub() {
   const [bjBusy, setBjBusy] = useState(false);
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const overviewQuery = useQuery<Overview>({ queryKey: ["/api/marketing/overview"], staleTime: 15000 });
+  const overviewQuery = useQuery<Overview>({ queryKey: ["/api/marketing/overview"], staleTime: 15000, queryFn: async()=>{const r=await fetch("/api/marketing/overview",{credentials:"include"}); if(!r.ok) throw new Error((await r.json().catch(()=>({}))).message||"Falha ao carregar o Marketing Hub."); return r.json();} });
   const aiProvidersQuery = useQuery<{ providers: Array<{ id: string; name: string; configured: boolean; free: boolean; anonymousFree?: boolean; defaultModel: string; privacyWarning?: string | null }> }>({
     queryKey: ["/api/marketing/ai/providers"],
     queryFn: async () => { const response = await fetch("/api/marketing/ai/providers", { credentials: "include" }); if (!response.ok) throw new Error("Não foi possível consultar os provedores de IA."); return response.json(); },
@@ -660,7 +660,7 @@ export default function MarketingHub() {
           ].map(([label, value, Icon]: any) => (
             <Card key={label} className="border-white/10 bg-white/[0.035] text-white">
               <CardContent className="flex items-center justify-between gap-2 p-4">
-                <div><p className="text-xs text-zinc-400">{label}</p><p className="mt-1 text-2xl font-black tabular-nums">{value}</p></div>
+                <div><p className="text-xs text-zinc-400">{label}</p><p className="mt-1 text-2xl font-black tabular-nums">{overviewQuery.data?value:"—"}</p></div>
                 <Icon className="h-5 w-5 text-cyan-300" />
               </CardContent>
             </Card>
@@ -696,7 +696,7 @@ export default function MarketingHub() {
               <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><Bot className="h-5 w-5 text-cyan-300" /> Muse Meta AI — ao vivo</CardTitle><p className="text-sm text-zinc-400">A IA do usuário conectada ao módulo. O status abaixo é real: vem do servidor, nunca é inventado.</p></CardHeader>
               <CardContent className="space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge className={museStatusQuery.data?.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data?.muse.configured ? (museStatusQuery.data.muse.user && museStatusQuery.data.muse.mode === "mcp" ? "Conectada via MCP" : "Conectada") : museStatusQuery.data?.muse ? "Bridge — pendente" : "Carregando…"}</Badge>
+                  <Badge className={museStatusQuery.data?.muse.configured ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : "border-amber-400/20 bg-amber-400/10 text-amber-200"}>{museStatusQuery.data?.muse.configured ? (museStatusQuery.data.muse.user && museStatusQuery.data.muse.mode === "mcp" ? "Conectada via MCP" : "Conectada") : museStatusQuery.data?.muse ? "Bridge — pendente" : museStatusQuery.isError ? "Status indisponível" : "Carregando…"}</Badge>
                   {museStatusQuery.data?.muse && <span className="text-xs text-zinc-400">Modo {museStatusQuery.data.muse.mode === "mcp" ? "MCP (/mcp)" : "endpoint compatível"} · modelo {museStatusQuery.data.muse.model}</span>}
                 </div>
                 {museStatusQuery.data?.muse?.user ? (
@@ -750,7 +750,7 @@ export default function MarketingHub() {
             <Card className="border-white/10 bg-white/[0.035] text-white">
               <CardHeader><CardTitle className="flex items-center gap-2 text-lg"><Clock3 className="h-5 w-5 text-cyan-300" /> Atividade recente</CardTitle></CardHeader>
               <CardContent className="space-y-3">
-                {(overviewQuery.data?.recent || []).length === 0 && <p className="text-sm text-zinc-500">Nenhum registro ainda. Comece cadastrando uma oportunidade, produto ou campanha.</p>}
+                {overviewQuery.data && overviewQuery.data.recent.length === 0 && <p className="text-sm text-zinc-500">Nenhum registro ainda. Comece cadastrando uma oportunidade, produto ou campanha.</p>}
                 {(overviewQuery.data?.recent || []).map((record) => <div key={record.id} className="flex items-start justify-between gap-3 border-b border-white/5 pb-3 last:border-0"><div><p className="text-sm font-semibold">{record.title}</p><p className="mt-1 text-xs text-zinc-500">{sections.find((x) => x.id === record.type)?.label || record.type} · {new Date(record.createdAt).toLocaleString("pt-BR")}</p></div><Badge className={statusColors[record.status] || "border-white/10 bg-white/5 text-zinc-300"}>{statusLabels[record.status] || record.status}</Badge></div>)}
               </CardContent>
             </Card>

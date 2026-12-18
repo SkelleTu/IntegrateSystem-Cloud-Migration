@@ -147,7 +147,7 @@ export function Navbar() {
       "/marketing":"marketing",
     };
     const grant = user.permissions?.[moduleByUrl[url]] || {};
-    const allowed = isMasterAccount || user.masterAccessAuthorized === true || url === "/cart" || grant.view === true || grant.administer === true;
+    const allowed = isMasterAccount || user.masterAccessAuthorized === true || url === "/cart" || grant.view === true || grant.view === "view" || grant.administer === true || grant.access === "full" || grant.access === "view";
     if (allowed) {
       setLocation(url);
       return;
@@ -186,6 +186,7 @@ export function Navbar() {
     const el = navScrollRef.current;
     // Mouse only (touch keeps native pan-x); primary button only.
     if (!el || event.pointerType !== "mouse" || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest('[data-radix-dropdown-menu-trigger],[role="menu"]')) return;
     suppressNextClick.current = false;
     dragState.current = {
       active: true,
@@ -344,7 +345,7 @@ export function Navbar() {
                 );
               })}
 
-              <DropdownMenu open={funcionariosOpen} onOpenChange={setFuncionariosOpen}>
+              <DropdownMenu modal={false} open={funcionariosOpen} onOpenChange={setFuncionariosOpen}>
                 <DropdownMenuTrigger asChild>
                   <button
                     className="relative group flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-200 shrink-0 outline-none whitespace-nowrap"
@@ -426,7 +427,7 @@ export function Navbar() {
                           background: active ? "rgba(0,229,255,0.1)" : "transparent",
                           border: active ? "1px solid rgba(0,229,255,0.2)" : "1px solid transparent",
                         }}
-                        onClick={() => handleNavigation(item.url)}
+                        onSelect={(e:any)=>{e.preventDefault();setFuncionariosOpen(false);handleNavigation(item.url);}}
                       >
                         <item.icon className="w-3.5 h-3.5 shrink-0" style={{ color: active ? "#00e5ff" : "rgba(160,160,180,1)", filter: active ? "drop-shadow(0 0 4px rgba(0,229,255,0.6))" : "none" }} />
                         <span className="text-[9px] font-black uppercase tracking-widest" style={{ color: active ? "#00e5ff" : "#ffffff", textShadow: active ? "0 0 8px rgba(0,229,255,0.5)" : "none", letterSpacing: "0.12em" }}>
@@ -481,7 +482,7 @@ export function Navbar() {
             </div>
 
             <div className="lg:hidden flex items-center gap-2 shrink-0">
-              <DropdownMenu open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
+              <DropdownMenu modal={false} open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon" className="text-white hover:bg-white/10 h-8 w-8">
                     <Menu className="w-4 h-4" />
@@ -490,8 +491,8 @@ export function Navbar() {
                 <DropdownMenuContent className="w-56 bg-zinc-950 border-white/10 text-white z-[200]" align="end">
                   <DropdownMenuLabel className="font-black uppercase text-[10px] tracking-widest text-zinc-500">Menu</DropdownMenuLabel>
                   <DropdownMenuSeparator className="bg-white/5" />
-                  {navItems.map((item) => (
-                    <DropdownMenuItem key={item.url} className="cursor-pointer hover:bg-primary/10 hover:text-primary transition-colors py-3" onClick={() => handleNavigation(item.url)}>
+                  {[...navItems,...funcionariosItems].map((item) => (
+                    <DropdownMenuItem key={item.url} className="cursor-pointer hover:bg-primary/10 hover:text-primary transition-colors py-3" onSelect={(e:any)=>{e.preventDefault();setMobileMenuOpen(false);handleNavigation(item.url);}}>
                       <item.icon className="mr-2 h-4 w-4" />
                       <span className="font-bold uppercase text-[10px] tracking-widest">{item.title}</span>
                     </DropdownMenuItem>

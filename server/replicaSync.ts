@@ -225,7 +225,7 @@ async function finalizeNeon(syncId: string) {
 }
 
 export async function runReplicaSync() {
-  if (running || !tryAcquireMaintenanceLock("replica-sync")) return;
+  if (running || !tryAcquireMaintenanceLock("replica-sync")) { console.warn("[REPLICA] ciclo adiado: lock ocupado"); setTimeout(()=>void runReplicaSync(),60000).unref?.(); return; }
   running = true;
   try {
     const plan = getSnapshotPlan();
@@ -305,7 +305,9 @@ export async function runReplicaSync() {
   }
 }
 
+let schedulerStarted=false;
 export function startReplicaSyncScheduler() {
+  if(schedulerStarted)return; schedulerStarted=true;
   // Give the canonical Google Drive checkpoint time to finish after startup.
   const initialTimer = setTimeout(() => { void runReplicaSync(); }, 180_000); // 12/12/2026: nada pesado logo após o ready (ciclo de morte ~13s)
   initialTimer.unref?.();
@@ -332,5 +334,7 @@ export function getReplicaSyncStatus() {
     lastNeonError,
     pendingSupabase: Boolean(supabaseKey && !row[1]),
     pendingNeon: Boolean(neonPool && !row[2]),
+    running, supabaseAgeMs: row[1]?Date.now()-Number(row[1]):null, neonAgeMs: row[2]?Date.now()-Number(row[2]):null,
+    stale: Boolean((supabaseKey&&(!row[1]||Date.now()-Number(row[1])>2*intervalMs))||(neonPool&&(!row[2]||Date.now()-Number(row[2])>2*intervalMs))),
   };
 }

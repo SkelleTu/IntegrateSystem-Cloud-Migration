@@ -27,6 +27,42 @@ let lastDriveFileId: string | null = null;
 let lastDriveFileModifiedTime: string | null = null;
 let lastDriveFileSize: string | null = null;
 let driveWasUnavailable = false;
+// AUDITORIA 18/12 durabilidade: sql.js vive em RAM e persistLocalSqlite() e
+// no-op em producao; sem isto caixa/venda/platform_state so chegavam ao Drive
+// no checkpoint de 5min e deploy/restart nesse intervalo fazia rollback.
+let durableWriteGeneration = 0;
+let checkpointedGeneration = 0;
+let lastDurableWriteAt: number | null = null;
+let lastDurableWriteReason: string | null = null;
+let durableCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+let durableCheckpointInFlight: Promise<string | null> | null = null;
+export function requestDurableCheckpoint(reason = "write"): void {
+  durableWriteGeneration++;
+  lastDurableWriteAt = Date.now();
+  lastDurableWriteReason = reason;
+  if (durableCheckpointTimer) clearTimeout(durableCheckpointTimer);
+  // Coalesce rajadas (venda = varias escritas) sem esperar os 5min do scheduler.
+  durableCheckpointTimer = setTimeout(() => { void flushDurableCheckpoint(); }, 1500);
+  durableCheckpointTimer.unref?.();
+}
+export async function flushDurableCheckpoint(): Promise<string | null> {
+  if (durableCheckpointTimer) { clearTimeout(durableCheckpointTimer); durableCheckpointTimer = null; }
+  if (durableCheckpointInFlight) {
+    await durableCheckpointInFlight.catch(() => null);
+    if (checkpointedGeneration >= durableWriteGeneration) return null;
+  }
+  const generationAtStart = durableWriteGeneration;
+  durableCheckpointInFlight = backupSqliteToGoogleDrive();
+  try {
+    const id = await durableCheckpointInFlight;
+    if (id) checkpointedGeneration = Math.max(checkpointedGeneration, generationAtStart);
+    return id;
+  } finally {
+    durableCheckpointInFlight = null;
+    // Escrita durante o export nao estava no snapshot: checkpoint de novo ja.
+    if (durableWriteGeneration > generationAtStart) requestDurableCheckpoint("write-during-checkpoint"); // falha sem escrita nova: retry so pelo scheduler 60s
+  }
+}
 let lastDailyArchiveDate: string | null = null;
 let lastDailyArchiveAt: number | null = null;
 let dailyArchiveCount = 0;
@@ -263,7 +299,12 @@ export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
     lastDailyArchiveDate,
     lastDailyArchiveAt,
     dailyArchives: [],
-  };
+    durableWriteGeneration,
+    checkpointedGeneration,
+    durableCheckpointPending: checkpointedGeneration < durableWriteGeneration,
+    lastDurableWriteAt,
+    lastDurableWriteReason,
+  } as GoogleDriveBackupStatus & Record<string, unknown>;
 }
 
 export async function getGoogleDriveBackupStatusDetailed(): Promise<GoogleDriveBackupStatus> {
@@ -387,7 +428,9 @@ export function startGoogleDriveBackupScheduler() {
   }
 
   timer = setInterval(() => {
-    if (running || isMaintenanceLocked() || Date.now() < nextBackupNotBefore) return;
+    if (running || isMaintenanceLocked()) return;
+    if (checkpointedGeneration < durableWriteGeneration) { if (!lastAttemptAt || Date.now() - lastAttemptAt >= RETRY_UNAVAILABLE_MS) void flushDurableCheckpoint(); return; } // falha: retry 60s, sem martelar export/Drive
+    if (Date.now() < nextBackupNotBefore) return;
 
     const now = Date.now();
     const retryDelay = driveWasUnavailable ? RETRY_UNAVAILABLE_MS : BACKUP_INTERVAL_MS;

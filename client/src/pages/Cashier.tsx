@@ -128,8 +128,10 @@ export default function Cashier() {
     quantity: l.quantity,
   }));
   const setCart = (updater: CartEntry[] | ((prev: CartEntry[]) => CartEntry[])) => {
-    const next = typeof updater === "function" ? updater(cart) : updater;
-    patchDraft({ cart: next.map((i): CartLineSnapshot => {
+    platform.update("cashier", (d) => {
+      const prev: CartEntry[] = d.cashier.cart.map((l) => ({ item: { ...l, id: l.itemId, price: l.unitPriceCents } as unknown as MenuItem, quantity: l.quantity }));
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      d.cashier = { ...d.cashier, cart: next.map((i): CartLineSnapshot => {
       // Catálogo combinado traz campos extras além de MenuItem (unit, sku, …).
       const item = i.item as MenuItem & Record<string, any>;
       return {
@@ -143,7 +145,9 @@ export default function Cashier() {
         priceUnit: item.priceUnit ?? null, packagePrice: item.packagePrice ?? null,
         emLiquidacao: !!item.emLiquidacao,
       };
-    }) });
+      }) };
+      return d;
+    });
   };
   const payments = draft.payments.map((pay) => ({ ...pay, amount: pay.amountCents }));
   const setPayments = (updater: PaymentEntry[] | ((prev: PaymentEntry[]) => PaymentEntry[])) => {

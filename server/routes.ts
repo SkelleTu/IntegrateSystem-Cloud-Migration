@@ -264,11 +264,11 @@ async function getAuthoritativeEnterprise(id: number): Promise<any | undefined> 
 import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";
 import { db, dbLocal, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
 import { insertFiscalSettingsSchema } from "../shared/schema";
-import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive } from "./googleDriveBackup";
+import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive, requestDurableCheckpoint } from "./googleDriveBackup";
 import {
   tickets, users, fiscalSettings,
   products, batches, batchLogs, cashRegisters, sales, saleItems, payments, transactions
-} from "../shared/pg-schema.js";
+} from "../shared/schema.js";
 
 class SqliteSessionStore extends session.Store {
   constructor(
@@ -469,6 +469,7 @@ export async function registerRoutes(
   // WebSocket for Label System — authenticated device pairing.
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   let windowsClient: WebSocket | null = null;
+  let windowsLastSeenAt: number | null = null;
   const labelsWsToken = String(process.env.AURA_LABELS_WS_TOKEN || "").trim();
 
   function isValidLabelsToken(supplied: string): boolean {
@@ -514,7 +515,8 @@ export async function registerRoutes(
         }
         registeredWindowsClient = true;
         const previousClient = windowsClient;
-        windowsClient = ws;
+        windowsClient = ws; windowsLastSeenAt=Date.now();
+        const _hb=setInterval(()=>{ if(ws.readyState!==WebSocket.OPEN){clearInterval(_hb);return;} if(windowsLastSeenAt&&Date.now()-windowsLastSeenAt>75000){ws.terminate();clearInterval(_hb);return;} try{ws.ping();}catch{} },30000); _hb.unref?.(); ws.on("pong",()=>{windowsLastSeenAt=Date.now();}); ws.on("close",()=>clearInterval(_hb));
         if (previousClient && previousClient !== ws && previousClient.readyState === WebSocket.OPEN) {
           previousClient.close(4001, "Substituído por uma conexão autenticada mais recente");
         }
@@ -725,9 +727,7 @@ export async function registerRoutes(
       return res.status(403).json({ error: "Acesso negado" });
     }
 
-    res.json({
-      appConnected: !!windowsClient && windowsClient.readyState === WebSocket.OPEN
-    });
+    res.json({ appConnected: !!windowsClient && windowsClient.readyState === WebSocket.OPEN, configured: !!labelsWsToken, lastSeenAt: windowsLastSeenAt });
   });
 
 
@@ -751,13 +751,14 @@ export async function registerRoutes(
     const where=["s.status='completed'"]; const params:any[]=[];
     // created_at pode estar em segundos (drizzle timestamp) ou ms (legado):
     // normaliza dividindo por 1000 quando o valor é grande demais p/ segundos.
-    const norm="(CASE WHEN s.created_at > 100000000000 THEN s.created_at/1000 ELSE s.created_at END)";
+    const norm="(CASE WHEN typeof(s.created_at)='text' THEN CAST(strftime('%s',s.created_at) AS INTEGER) WHEN s.created_at > 100000000000 THEN s.created_at/1000 ELSE s.created_at END)";
     if(from){params.push(from);where.push(norm+" >= ?");}
     if(to){params.push(to);where.push(norm+" <= ?");}
     try{
-      // AUDITORIA 18/12: receita 1x por venda (JOIN multiplicava por item).
-      const row=localRows("SELECT COALESCE((SELECT SUM(s2.total_amount) FROM sales s2 WHERE s2.id IN (SELECT si2.sale_id FROM sale_items si2 JOIN sales s ON s.id=si2.sale_id WHERE "+where.join(" AND ")+")),0) revenue,COALESCE(SUM(si.cost_total),0) cogs,COUNT(si.id) tracked_items FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND "),[...params,...params])[0]||{};
-      return res.json({revenue:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0),source:"sqlite-local"});
+      const row=localRows("SELECT (SELECT COALESCE(SUM(s.total_amount),0) FROM sales s WHERE "+where.join(" AND ")+") revenue,(SELECT COALESCE(SUM(si.cost_total),0) FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND ")+") cogs,(SELECT COUNT(*) FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND ")+") tracked_items",[...params,...params,...params])[0]||{};
+      const stock=localRows("SELECT COALESCE(SUM(CASE WHEN lower(COALESCE(cost_price_unit,'unit'))='package' THEN quantity*cost_price/MAX(COALESCE(package_quantity,1),0.000001) ELSE quantity*cost_price END),0) v FROM batches WHERE quantity>0")[0]||{};
+      const legacy=localRows("SELECT COALESCE(SUM(quantity*cost_price),0) v FROM inventory WHERE quantity>0")[0]||{};
+      return res.json({revenue:Number(row.revenue||0),salesGross:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0),inventoryValue:Math.round(Number(stock.v||0)+Number(legacy.v||0)),source:"sqlite-local"});
     }catch(e:any){console.error("[COGS]",e?.message||e);return res.status(500).json({message:"Falha ao calcular lucro bruto."});}
   });
   app.get("/api/audit/events", isAuthenticated, async (req: any, res: any) => {
@@ -833,9 +834,11 @@ export async function registerRoutes(
         checkpointFreshnessLimitMs: 600000,
         lastError: driveBackup.lastErrorMessage,
         replicas,
-        message: replicas.pendingSupabase || replicas.pendingNeon
-          ? "SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas secundárias em sincronização."
-          : "SQLite principal ativo; checkpoint íntegro confirmado no Google Drive e réplicas sincronizadas.",
+        message: (replicas as any).stale
+          ? `SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas atrasadas (Supabase ${(replicas as any).supabaseAgeMs==null?"nunca":Math.round((replicas as any).supabaseAgeMs/60000)+"min"}, Neon ${(replicas as any).neonAgeMs==null?"nunca":Math.round((replicas as any).neonAgeMs/60000)+"min"}).`
+          : replicas.pendingSupabase || replicas.pendingNeon
+            ? "SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas secundárias em sincronização."
+            : "SQLite principal ativo; checkpoint íntegro confirmado no Google Drive e réplicas sincronizadas.",
         lastAction: req.isAuthenticated?.() ? (storage.getLastAction ? storage.getLastAction() : "Sistema ocioso") : undefined,
         timestamp: Date.now(),
       });
@@ -1197,6 +1200,7 @@ export async function registerRoutes(
 
   app.get(api.auth.me.path, isAuthenticated, async (req, res) => {
     const user: any = req.user;
+    const _now=Date.now(); if(_now-Number((req.session as any).lastSeenTouch||0)>300000){(req.session as any).lastSeenTouch=_now; void storage.logUserSession({userId:user.id,type:"access",ipAddress:req.ip,userAgent:req.get("user-agent")}).catch(()=>{});}
     const publicUser: any = toPublicUser(user);
     publicUser.masterAccessAuthorized = user.__masterAccessAuthorized === true;
     publicUser.masterAccessExpiresAt = user.__masterAccessAuthorized === true ? Number((req.session as any)?.masterAccessUntil || 0) : null;
@@ -2280,7 +2284,7 @@ export async function registerRoutes(
     res.send("<html><body style='background:black;color:white;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;'>Conectando ao stream do Windows...</body></html>");
   });
 
-  // AUDITORIA 18/12 P0: nunca devolver segredo fiscal (PFX/senha/CSC).
+  // AUDITORIA 18/12 P0 (main 178e301): nunca devolver segredo fiscal (PFX/senha/CSC).
   const maskFiscalSecrets = (v: any) => v ? { ...v, certificadoA1: v.certificadoA1 ? "***" : v.certificadoA1, certificadoSenha: v.certificadoSenha ? "***" : v.certificadoSenha, cscToken: v.cscToken ? "***" : v.cscToken, hasCertificadoA1: Boolean(v.certificadoA1), hasCscToken: Boolean(v.cscToken) } : v;
   app.get("/api/fiscal/settings", isAuthenticated, async (req, res) => {
     const user = req.user as any;
@@ -2993,9 +2997,9 @@ export async function registerRoutes(
         quantity: Number(quantity),
         costPrice: costPrice ? Math.round(Number(String(costPrice).replace(",", ".")) * 100) : 0,
         salePrice: salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null,
-        expiryDate: expiryDate ? new Date(expiryDate) : null,
-        manufactureDate: manufactureDate ? new Date(manufactureDate) : null,
-        entryDate: entryDate ? new Date(entryDate) : new Date(),
+        expiryDate: expiryDate && !Number.isNaN(Date.parse(expiryDate)) ? new Date(expiryDate) : null,
+        manufactureDate: manufactureDate && !Number.isNaN(Date.parse(manufactureDate)) ? new Date(manufactureDate) : null,
+        entryDate: entryDate && !Number.isNaN(Date.parse(entryDate)) ? new Date(entryDate) : new Date(),
       });
       const b = await storage.createBatch({ ...payload, userId: user.id } as any);
       res.status(201).json(b);
@@ -3013,13 +3017,14 @@ export async function registerRoutes(
       if (quantity !== undefined) data.quantity = Number(quantity);
       if (costPrice !== undefined) data.costPrice = Math.round(Number(String(costPrice).replace(",", ".")) * 100);
       if (salePrice !== undefined) data.salePrice = salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null;
-      if (expiryDate !== undefined) data.expiryDate = expiryDate ? new Date(expiryDate) : null;
-      if (manufactureDate !== undefined) data.manufactureDate = manufactureDate ? new Date(manufactureDate) : null;
-      if (entryDate !== undefined) data.entryDate = new Date(entryDate);
+      const parseBatchDate=(v:any)=>{ if(v===undefined||v===null||v==="")return undefined; const d=new Date(v); if(Number.isNaN(d.getTime()))throw Object.assign(new Error("Data do lote inválida"),{status:400}); return d; };
+      if (expiryDate !== undefined) data.expiryDate = parseBatchDate(expiryDate) ?? null;
+      if (manufactureDate !== undefined) data.manufactureDate = parseBatchDate(manufactureDate) ?? null;
+      const parsedEntry=parseBatchDate(entryDate); if (parsedEntry) data.entryDate = parsedEntry;
       const b = await storage.updateBatch(Number(req.params.id), data);
       res.json(b);
     } catch (err: any) {
-      res.status(500).json({ message: err.message || "Erro ao atualizar lote" });
+      res.status(err.status||500).json({ message: err.message || "Erro ao atualizar lote" });
     }
   });
 
@@ -3497,6 +3502,7 @@ export async function registerRoutes(
         timezone: validatedTimeZone,
       });
       const register = await storage.openCashRegister(data);
+      requestDurableCheckpoint("cash-register-open");
       return res.json(register);
     } catch (err: any) {
       console.error("[CASH_REGISTER_OPEN] Falha ao abrir caixa:", err);
@@ -3571,6 +3577,7 @@ export async function registerRoutes(
       }
       const closingAmount = Math.round(rawClosingAmount * 100);
       const updated = await storage.closeCashRegister(register.id, closingAmount);
+      requestDurableCheckpoint("cash-register-close");
       return res.json(updated);
     } catch (err: any) {
       console.error("[CASH_REGISTER_CLOSE] Falha ao fechar caixa:", err);
@@ -3712,6 +3719,7 @@ export async function registerRoutes(
       }).catch(err => console.error("Erro ao enviar notificação:", err));
     }
 
+    requestDurableCheckpoint("sale-create");
     return res.json(newSale);
     } catch (err: any) {
       console.error("[SALE_CREATE] Falha ao registrar venda:", err);

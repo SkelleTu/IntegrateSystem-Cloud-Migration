@@ -873,7 +873,7 @@ export default function FiscalConfig() {
                             {doc.dataEmissao ? format(new Date(doc.dataEmissao), "dd/MM/yyyy HH:mm", { locale: ptBR }) : "-"}
                           </TableCell>
                           <TableCell className="text-white font-black italic">{doc.serie}/{doc.numero}</TableCell>
-                          <TableCell className="text-white/60 font-mono text-[10px]">{doc.chaveAcesso}</TableCell>
+                          <TableCell className="text-white/60 font-mono text-[10px] break-all" title={doc.chaveAcesso}>{String(doc.chaveAcesso||"").replace(/(.{4})/g,"$1 ").trim()}</TableCell>
                           <TableCell className="text-primary font-black">R$ {(doc.valorTotal / 100).toFixed(2)}</TableCell>
                           <TableCell>
                             <Badge className={

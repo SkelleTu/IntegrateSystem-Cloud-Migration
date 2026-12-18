@@ -4,12 +4,12 @@ import https from "https";
 
 // ─── Chave de Acesso (44 dígitos com DV Módulo 11) ────────────────────────────
 export function generateChaveAcesso(settings: any, nNF: number) {
-  const cUF = settings.codigoIbge.substring(0, 2);
+  const cUF = String(settings.codigoIbge||"").replace(/\D/g,"").substring(0, 2); if(cUF.length!==2) throw new Error("Código IBGE inválido para chave NFC-e");
   const now = new Date();
   const AAMM =
     now.getFullYear().toString().substring(2) +
     (now.getMonth() + 1).toString().padStart(2, "0");
-  const CNPJ = settings.cnpj.replace(/\D/g, "");
+  const CNPJ = String(settings.cnpj||"").replace(/\D/g, ""); if(CNPJ.length!==14) throw new Error("CNPJ inválido para chave NFC-e");
   const mod = "65";
   const serie = settings.serieNfce.toString().padStart(3, "0");
   const numero = nNF.toString().padStart(9, "0");
@@ -27,6 +27,7 @@ export function generateChaveAcesso(settings: any, nNF: number) {
   const resto = soma % 11;
   const dv = resto === 0 || resto === 1 ? 0 : 11 - resto;
 
+  if(base.length!==43) throw new Error(`Chave NFC-e inválida (${base.length+1} dígitos)`);
   return base + dv;
 }
 
@@ -45,6 +46,9 @@ export function generateNFCeXML(
     suppressEmptyNode: true,
   });
 
+  const grossCents = items.reduce((s:number,i:any)=>s+Number(i.totalPrice||0),0);
+  const discountCents = Math.max(0, Math.min(Number(sale.discountAmount ?? (grossCents - sale.totalAmount)), grossCents));
+  let _allocated=0; const itemDiscounts=items.map((item:any,idx:number)=>{ const v=idx===items.length-1?discountCents-_allocated:(grossCents?Math.round(discountCents*item.totalPrice/grossCents):0); _allocated+=v; return v; });
   const infNFeObj = {
     infNFe: {
       "@_Id": `NFe${chave}`,
@@ -56,7 +60,7 @@ export function generateNFCeXML(
         mod: "65",
         serie: settings.serieNfce,
         nNF,
-        dhEmi: new Date().toISOString().split(".")[0] + "-03:00",
+        dhEmi: new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(new Date()).replace(" ","T") + "-03:00",
         tpNF: "1",
         idDest: "1",
         cMunFG: settings.codigoIbge,
@@ -103,7 +107,7 @@ export function generateNFCeXML(
       det: items.map((item, index) => ({
         "@_nItem": index + 1,
         prod: {
-          cProd: String(item.itemId).padStart(6, "0"),
+          cProd: String(item.cProd ?? item.itemId).padStart(6, "0"),
           cEAN: item.barcode || "SEM GTIN",
           xProd: item.name || item.xProd || "PRODUTO",
           NCM: item.ncm || "00000000",
@@ -120,6 +124,7 @@ export function generateNFCeXML(
             ? (item.quantity / 1000).toFixed(4)
             : item.quantity.toFixed(4),
           vUnTrib: (item.unitPrice / 100).toFixed(10),
+          ...(itemDiscounts[index]>0?{vDesc:(itemDiscounts[index]/100).toFixed(2)}:{}),
           indTot: "1",
         },
         imposto: {
@@ -158,10 +163,10 @@ export function generateNFCeXML(
           vST: "0.00",
           vFCPST: "0.00",
           vFCPSTRet: "0.00",
-          vProd: (sale.totalAmount / 100).toFixed(2),
+          vProd: (grossCents / 100).toFixed(2),
           vFrete: "0.00",
           vSeg: "0.00",
-          vDesc: "0.00",
+          vDesc: (discountCents / 100).toFixed(2),
           vII: "0.00",
           vIPI: "0.00",
           vIPIDevol: "0.00",
@@ -392,7 +397,7 @@ function httpsPost(
       },
       key: options.key,
       cert: options.cert,
-      rejectUnauthorized: options.rejectUnauthorized ?? true, // AUDITORIA 18/12: validar cert SEFAZ (anti-MITM)
+      rejectUnauthorized: options.rejectUnauthorized ?? true, // AUDITORIA 18/12 P0 (main 178e301): validar cert SEFAZ (anti-MITM)
       timeout: 30000,
     };
 
@@ -491,7 +496,7 @@ export async function transmitToSefaz(
     const responseXml = await httpsPost(url, soapEnvelope, {
       key: privateKeyPem,
       cert: certPem,
-      rejectUnauthorized: true, // AUDITORIA 18/12: validar cert SEFAZ (anti-MITM)
+      rejectUnauthorized: true, // AUDITORIA 18/12 P0 (main 178e301): validar cert SEFAZ (anti-MITM)
     });
 
     console.log("[FISCAL] Resposta SEFAZ recebida");

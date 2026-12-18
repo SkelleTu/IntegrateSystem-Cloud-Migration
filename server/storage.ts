@@ -7,7 +7,7 @@ import {
   inventory, inventoryLogs, inventoryRestocks, settings, enterprises, timeClock,
   userSessions, fiscalSettings, nfce,
   products, batches, batchLogs, stockSnapshots,
-} from "../shared/pg-schema.js";
+} from "../shared/schema.js";
 import type {
   User, InsertUser, Service, InsertService, UpdateServiceRequest, Ticket, InsertTicket,
   QueueState, InsertQueueState, Category, InsertCategory, MenuItem, InsertMenuItem,
@@ -53,7 +53,7 @@ function rawTableRows(table: string): any[] {
 }
 function toEpochMs(value: any): number | null {
   if (value == null) return null;
-  if (value instanceof Date) return value.getTime();
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
   if (typeof value === "number") return value < 1e11 ? value * 1000 : value;
   const n = Number(value);
   if (Number.isFinite(n) && String(value).trim() !== "") return n < 1e11 ? n * 1000 : n;
@@ -1547,6 +1547,7 @@ export class DatabaseStorage implements IStorage {
   // User Sessions
   async logUserSession(data: { userId: number; type: string; ipAddress?: string; userAgent?: string }): Promise<UserSession> {
     const [session] = await db.insert(userSessions).values({ ...data, createdAt: new Date() }).returning();
+    if (neonPool) void neonPool.query("INSERT INTO user_sessions (user_id,type,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,NOW())",[data.userId,data.type,data.ipAddress??null,data.userAgent??null]).catch((e:any)=>console.error("[AUTH] user_sessions Neon falhou:",e?.message||e));
     return session;
   }
 
@@ -1719,7 +1720,16 @@ export class DatabaseStorage implements IStorage {
       ),
     ]);
 
+    const batchRows:any[] = await db.select().from(batches).catch(()=>[]);
+    const invRows:any[] = await db.select().from(inventory).catch(()=>[]);
     return items.map((item: any) => {
+      const batch = item.itemId>=500000 ? batchRows.find((b:any)=>b.id===item.itemId-500000) : null;
+      const batchProd = batch ? productList.find((p:any)=>p.id===batch.productId) : null;
+      const inv = item.itemId>=10000 && item.itemId<500000 ? invRows.find((i:any)=>i.id===item.itemId-10000) : null;
+      if (batch || inv) return { ...item, cProd: batch?.sku || (batchProd as any)?.codigoProduto || String(batch?.id ?? inv?.id ?? item.itemId),
+        name: batch ? ((batchProd?.name||"Produto")+(batch.variantName?" – "+batch.variantName:"")) : (inv.customName||inv.name||`Produto ${item.itemId}`),
+        barcode: batch?.barcode ?? inv?.barcode ?? null, ncm:(batchProd as any)?.ncm ?? inv?.ncm ?? null, cfop:(batchProd as any)?.cfop ?? inv?.cfop ?? null,
+        icmsOrigem:(batchProd as any)?.icmsOrigem ?? 0, icmsSituacaoTributaria:(batchProd as any)?.icmsSituacaoTributaria ?? "400" };
       const mi = menuList.find((m: any) => m.id === item.itemId);
       const pr = productList.find((p: any) => p.id === item.itemId);
       const src = mi || pr;
@@ -1813,7 +1823,7 @@ export class DatabaseStorage implements IStorage {
       const nearestExpiry = sorted.length > 0 ? sorted[0].expiryDate : null;
       // Include batch SKUs and barcodes so the frontend can filter by variant code
       const batchSkus = allPb.flatMap((b: any) => [b.sku, b.barcode].filter((v): v is string => !!v));
-      return { ...p, totalQuantity, nearestExpiry, batchSkus };
+      const priced=pb.find((b:any)=>b.salePrice!=null) ?? allPb.find((b:any)=>b.salePrice!=null); return { ...p, salePrice: p.salePrice ?? priced?.salePrice ?? null, totalQuantity, nearestExpiry, batchSkus };
     });
   }
 
