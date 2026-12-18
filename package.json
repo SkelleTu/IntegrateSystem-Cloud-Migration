@@ -26,7 +26,8 @@
     "test:terminal-analysis-guard": "tsx scripts/verify-terminal-analysis-guard.ts",
     "test:terminal-test-strategy": "tsx scripts/verify-terminal-test-strategy.ts",
     "test:terminal-copy-test": "tsx scripts/verify-terminal-copy-test.ts",
-    "test:terminal-session-override": "tsx scripts/verify-terminal-session-override.ts"
+    "test:terminal-session-override": "tsx scripts/verify-terminal-session-override.ts",
+    "test:trader-account": "tsx scripts/verify-trader-account.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

@@ -34,6 +34,7 @@ import { NeonSessionStore } from "./neon-session-store.js";
 import { registerMarketingAIRoutes } from "./marketing-ai.js";
 import { registerTerminalRoutes } from "./terminal/index.js";
 import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
+import { defaultPermissionsForRole, emptyPermissions, hasAnyPermission, isValidPasswordForRole, passwordRuleMessage } from "./account-permissions";
 import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
 import { registerCashierRoutes, validateSaleAgainstConfig } from "./cashier-sqlite";
 import { registerFinanceiroRoutes } from "./financeiro";
@@ -139,29 +140,10 @@ function inEnterpriseScope(row: any, scope: number | null): boolean {
   return rowEnterprise != null && Number(rowEnterprise) === scope;
 }
 
-const ACCOUNT_MODULE_KEYS = ["dashboard","cashier","finance","reports","inventory","fiscal","labels","monitoring","timeclock","master","account_branches","settings","marketing","variable_income"];
-const ACCOUNT_ACTION_KEYS = ["view","create","edit","delete","approve","administer"];
+// Fonte única em account-permissions.ts (painel SQLite, rotas Neon e teste):
+// trader = dashboard só visualizar + Renda Variável, nenhum outro módulo.
 function defaultSqlitePermissions(role: string): Record<string, Record<string, boolean>> {
-  const permissions: any = Object.fromEntries(ACCOUNT_MODULE_KEYS.map((module) => [module,Object.fromEntries(ACCOUNT_ACTION_KEYS.map((action) => [action,false]))]));
-  const normalized = String(role || "").toLowerCase();
-  if (normalized === "owner") {
-    // Owner do tenant: tudo na PRÓPRIA empresa, exceto master/ramificação.
-    for (const module of ACCOUNT_MODULE_KEYS.filter((m) => !["master","account_branches"].includes(m)))
-      permissions[module] = Object.fromEntries(ACCOUNT_ACTION_KEYS.map((action) => [action,true]));
-  } else if (normalized === "admin") {
-    for (const module of ACCOUNT_MODULE_KEYS.filter((module) => !["master","account_branches"].includes(module))) {
-      permissions[module] = {view:true,create:true,edit:true,delete:true,approve:true,administer:false};
-    }
-  } else if (normalized === "trader") {
-    // Papel trader (Terminal Deriv nativo): só Renda Variável.
-    permissions.dashboard = {view:true,create:false,edit:false,delete:false,approve:false,administer:false};
-    permissions.variable_income = {view:true,create:true,edit:true,delete:true,approve:true,administer:false};
-  } else {
-    permissions.dashboard = {view:true,create:false,edit:false,delete:false,approve:false,administer:false};
-    permissions.cashier = {view:true,create:true,edit:true,delete:false,approve:false,administer:false};
-    permissions.timeclock = {view:true,create:true,edit:false,delete:false,approve:false,administer:false};
-  }
-  return permissions;
+  return defaultPermissionsForRole(role);
 }
 function parseSqlitePermissions(value: any, role: string): Record<string, any> {
   try {
@@ -568,6 +550,39 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
+  // Login/RBAC são autoritativos no SQLite: conta criada só no Neon não loga
+  // nem aparece no painel master. Espelha usuário+controles no SQLite com o
+  // mesmo id; conflito com outra conta é erro (nunca sobrescreve em silêncio).
+  const mirrorSqliteAccount = (account: {
+    id: number; username: string; email: string | null; passwordHash: string;
+    role: string; enterpriseId: number | null; permissions: any;
+    status?: string; updatedBy: number;
+  }) => {
+    const existing = localSqlite.exec(
+      "SELECT id,username,email,role,enterprise_id FROM users WHERE id=? OR LOWER(username)=LOWER(?) OR (email IS NOT NULL AND ? IS NOT NULL AND LOWER(email)=LOWER(?))",
+      [account.id, account.username, account.email, account.email],
+    )[0]?.values?.[0];
+    if (existing) {
+      const same = Number(existing[0]) === account.id &&
+        String(existing[1]).toLowerCase() === account.username.toLowerCase();
+      if (!same) throw new Error("Conflito de conta no banco local ao espelhar cadastro.");
+      localSqlite.run(
+        "UPDATE users SET email=?,password=?,role=?,enterprise_id=? WHERE id=?",
+        [account.email, account.passwordHash, account.role, account.enterpriseId, account.id],
+      );
+    } else {
+      localSqlite.run(
+        "INSERT INTO users(id,username,email,password,role,enterprise_id) VALUES(?,?,?,?,?,?)",
+        [account.id, account.username, account.email, account.passwordHash, account.role, account.enterpriseId],
+      );
+    }
+    localSqlite.run(
+      "INSERT INTO aura_account_controls(user_id,status,permissions,updated_by,updated_at) VALUES(?,?,?,?,?) " +
+      "ON CONFLICT(user_id) DO UPDATE SET status=excluded.status,permissions=excluded.permissions,updated_by=excluded.updated_by,updated_at=excluded.updated_at",
+      [account.id, account.status || "active", JSON.stringify(account.permissions), account.updatedBy, Date.now()],
+    );
+    persistLocalSqlite();
+  };
   // QA isolado só existe se for explicitamente marcado (ex.: um serviço
   // Cloud Run de homologação com AURA_QA_RUNTIME=true). Produção nunca.
   const isIsolatedQaRuntime = process.env.AURA_QA_RUNTIME === "true";
@@ -1465,6 +1480,15 @@ export async function registerRoutes(
         "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3) ON CONFLICT (user_id) DO UPDATE SET status='active',permissions=EXCLUDED.permissions,updated_by=EXCLUDED.updated_by,updated_at=NOW()",
         [newUser.id, JSON.stringify(permissions), Number(user.id)],
       );
+      try {
+        mirrorSqliteAccount({
+          id: Number(newUser.id), username, email: null, passwordHash: hashed,
+          role: "barber", enterpriseId, permissions, updatedBy: Number(user.id),
+        });
+      } catch (mirrorError: any) {
+        await neonPool.query("DELETE FROM users WHERE id=$1", [newUser.id]).catch(() => {});
+        throw mirrorError;
+      }
       return res.status(201).json(toPublicUser(newUser));
     } catch (err: any) {
       console.error("[ACCOUNT-BRANCHES] Employee creation failed:", err?.message || err);
@@ -1475,10 +1499,16 @@ export async function registerRoutes(
   // Cadastro de usuário trader do terminal (ex.: sócio). E-mail único e
   // obrigatório; login por e-mail + senha; papel trader só enxerga Renda
   // Variável e só as próprias credenciais/operações (isolamento por user_id).
+  // A empresa é herdada da conta master: sem enterprise_id o trader não
+  // aparecia no painel "Ramificação de contas". E o cadastro é espelhado no
+  // SQLite autoritativo (mesmo id): só no Neon ele não conseguia logar.
+  // Caminho principal é o painel master (POST /api/admin/account-branches
+  // com accountType "trader"); esta rota é o mesmo cadastro por API.
   app.post("/api/admin/register-trader", isAuthenticated, async (req, res) => {
     const user = req.user as any;
     if (!hasAdminRole(user)) return res.status(403).json({ message: "Apenas administradores podem cadastrar traders." });
-    if (!neonPool || !neonOperational) return res.status(503).json({ message: "Banco de dados indisponível para criar contas." });
+    if (!neonPool || !neonOperational) return res.status(503).json({ message: "Banco de dados indisponível para criar contas. Use o painel Ramificação de contas." });
+    let createdId: number | null = null;
     try {
       const schema = z.object({
         email: z.string().trim().toLowerCase().email().max(160),
@@ -1487,9 +1517,23 @@ export async function registerRoutes(
       });
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ message: "Informe e-mail válido e senha com pelo menos 8 caracteres." });
+
+      const enterpriseId = Number(user.enterpriseId);
+      if (!Number.isSafeInteger(enterpriseId) || enterpriseId <= 0) {
+        return res.status(409).json({ message: "Sua conta master precisa estar vinculada a um estabelecimento para cadastrar o trader." });
+      }
+      const enterprise = await getAuthoritativeEnterprise(enterpriseId);
+      if (!enterprise || String(enterprise.status).toLowerCase() !== "active") {
+        return res.status(403).json({ message: "O estabelecimento vinculado não está ativo. Não é possível cadastrar o trader." });
+      }
+
       const email = parsed.data.email;
-      const existing = await getAuthoritativeUserByUsername(email);
-      if (existing) return res.status(409).json({ message: "Este e-mail já está em uso." });
+      if (await getAuthoritativeUserByUsername(email)) return res.status(409).json({ message: "Este e-mail já está em uso." });
+      const neonDuplicate = await neonPool.query(
+        "SELECT id FROM users WHERE LOWER(email)=LOWER($1) LIMIT 1", [email],
+      );
+      if (neonDuplicate.rows.length) return res.status(409).json({ message: "Este e-mail já está em uso." });
+
       const baseUsername = (parsed.data.username || email.split("@")[0]).toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 32) || "trader";
       let username = baseUsername;
       for (let i = 2; await getAuthoritativeUserByUsername(username); i++) username = `${baseUsername}${i}`.slice(0, 32);
@@ -1499,26 +1543,25 @@ export async function registerRoutes(
       if (!Number.isSafeInteger(newId) || newId <= 0) throw new Error("Não foi possível reservar um ID para a nova conta.");
       const inserted = await neonPool.query(
         `INSERT INTO users (id,username,email,password,role,enterprise_id)
-         VALUES ($1,$2,$3,$4,'trader',NULL)
+         VALUES ($1,$2,$3,$4,'trader',$5)
          RETURNING id,username,email,role,enterprise_id AS "enterpriseId"`,
-        [newId, username, email, hashed],
+        [newId, username, email, hashed, enterpriseId],
       );
       const newUser = inserted.rows[0];
+      createdId = Number(newUser.id);
       const permissions = defaultSqlitePermissions("trader");
       await neonPool.query(
         "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3) ON CONFLICT (user_id) DO UPDATE SET status='active',permissions=EXCLUDED.permissions,updated_by=EXCLUDED.updated_by,updated_at=NOW()",
         [newUser.id, JSON.stringify(permissions), Number(user.id)],
       );
-      try {
-        localSqlite.exec(
-          "INSERT OR IGNORE INTO aura_account_controls(user_id,status,permissions,updated_by,updated_at) VALUES (?,?,?,?,?)",
-          [Number(newUser.id), "active", JSON.stringify(permissions), Number(user.id), Date.now()],
-        );
-      } catch (mirrorError: any) {
-        console.warn("[TERMINAL] Trader controls mirror deferred:", mirrorError?.message || mirrorError);
-      }
-      return res.status(201).json(toPublicUser(newUser));
+      // Espelho autoritativo: sem ele o trader não loga (login lê o SQLite).
+      mirrorSqliteAccount({
+        id: createdId, username, email, passwordHash: hashed,
+        role: "trader", enterpriseId, permissions, updatedBy: Number(user.id),
+      });
+      return res.status(201).json({ ...toPublicUser(newUser), status: "active", permissions });
     } catch (err: any) {
+      if (createdId) await neonPool.query("DELETE FROM users WHERE id=$1", [createdId]).catch(() => {});
       console.error("[TERMINAL] Trader creation failed:", err?.message || err);
       return res.status(500).json({ message: "Não foi possível criar a conta trader." });
     }
@@ -1693,18 +1736,7 @@ export async function registerRoutes(
       `, [Number((req.user as any).enterpriseId)]);
       for (const account of result.rows) {
         if (!account.controlId) {
-          const permissions: any = JSON.parse(JSON.stringify(defaultAccountPermissions));
-          if (String(account.role).toLowerCase() === "owner") {
-            for (const module of accountModules) permissions[module] = { view:true,create:true,edit:true,delete:true,approve:true,administer:true };
-          } else if (String(account.role).toLowerCase() === "admin") {
-            for (const module of accountModules.filter((name) => !["master","account_branches"].includes(name))) {
-              permissions[module] = { view:true,create:true,edit:true,delete:true,approve:true,administer:false };
-            }
-          } else {
-            permissions.dashboard = { view:true,create:false,edit:false,delete:false,approve:false,administer:false };
-            permissions.cashier = { view:true,create:true,edit:true,delete:false,approve:false,administer:false };
-            permissions.timeclock = { view:true,create:true,edit:false,delete:false,approve:false,administer:false };
-          }
+          const permissions: any = defaultSqlitePermissions(String(account.role));
           await neonPool.query(
             "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3) ON CONFLICT (user_id) DO NOTHING",
             [Number(account.id),JSON.stringify(permissions),Number((req.user as any).id)],
@@ -1833,11 +1865,13 @@ export async function registerRoutes(
         [enterpriseId, Number(target.id)],
       );
 
-      const permissions = {
-        dashboard: { view:true,create:false,edit:false,delete:false,approve:false,administer:false },
-        cashier: { view:true,create:true,edit:true,delete:false,approve:false,administer:false },
-        timeclock: { view:true,create:true,edit:false,delete:false,approve:false,administer:false },
-      };
+      const permissions = String(target.role).toLowerCase() === "trader"
+        ? defaultSqlitePermissions("trader")
+        : {
+            dashboard: { view:true,create:false,edit:false,delete:false,approve:false,administer:false },
+            cashier: { view:true,create:true,edit:true,delete:false,approve:false,administer:false },
+            timeclock: { view:true,create:true,edit:false,delete:false,approve:false,administer:false },
+          };
 
       await neonPool.query(
         `INSERT INTO aura_account_controls (user_id,status,permissions,updated_by)
@@ -1883,11 +1917,16 @@ export async function registerRoutes(
     if (!neonPool || !neonOperational) return res.status(503).json({ message: "Banco PostgreSQL indisponível para gerenciamento seguro." });
     const parsed = z.object({
       username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9._-]+$/),
-      password: z.string().regex(/^\d{4}$/, "A senha deve conter exatamente 4 dígitos."),
-      accountType: z.enum(["staff","master"]),
+      password: z.string().min(4).max(128),
+      accountType: z.enum(["staff","master","trader"]),
       email: z.string().email().optional().or(z.literal("")),
     }).safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ message: "Dados inválidos. Usuário deve ter 3–32 caracteres e senha de exatamente 4 dígitos." });
+    if (!parsed.success) return res.status(400).json({ message: "Dados inválidos. Usuário deve ter 3–32 caracteres." });
+    const branchRole = parsed.data.accountType === "master" ? "owner" : parsed.data.accountType === "trader" ? "trader" : "barber";
+    if (!isValidPasswordForRole(branchRole, parsed.data.password))
+      return res.status(400).json({ message: passwordRuleMessage(branchRole) });
+    if (branchRole === "trader" && !parsed.data.email)
+      return res.status(400).json({ message: "Trader precisa de um e-mail válido: é com ele que ele faz login." });
     let createdAccountId: number | null = null;
     try {
       const username = parsed.data.username.toLowerCase();
@@ -1899,7 +1938,9 @@ export async function registerRoutes(
       if (!enterprise || String(enterprise.status).toLowerCase() !== "active") return res.status(409).json({ message: "Estabelecimento master inexistente ou inativo." });
       const permissions = parsed.data.accountType === "master"
         ? Object.fromEntries(accountModules.map((module) => [module, { access:"full", edit:true, view:true,create:true,delete:true,approve:true,administer:true }]))
-        : Object.fromEntries(accountModules.map((module) => [module, { access:"none", edit:false, view:false,create:false,delete:false,approve:false,administer:false }]));
+        : parsed.data.accountType === "trader"
+          ? defaultSqlitePermissions("trader")
+          : Object.fromEntries(accountModules.map((module) => [module, { access:"none", edit:false, view:false,create:false,delete:false,approve:false,administer:false }]));
       // Criacao de conta subordinada: gravar diretamente no PostgreSQL autoritativo.
       // Nao use o writer legado aqui; o painel de ramificacao e uma operacao Neon-only.
       const nextIdResult = await neonPool.query(
@@ -1910,7 +1951,7 @@ export async function registerRoutes(
         throw new Error("Nao foi possivel reservar um ID para a nova conta.");
       }
       const hashedPassword = await hashPassword(parsed.data.password);
-      const role = parsed.data.accountType === "master" ? "owner" : "barber";
+      const role = branchRole;
       const inserted = await neonPool.query(
         `INSERT INTO users (id,username,email,password,role,enterprise_id)
          VALUES ($1,$2,$3,$4,$5,$6)
@@ -1932,6 +1973,12 @@ export async function registerRoutes(
         "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3)",
         [created.id, JSON.stringify(permissions), Number(actor.id)],
       );
+      // Login lê o SQLite: sem espelho a conta criada aqui não logaria.
+      mirrorSqliteAccount({
+        id: createdAccountId, username, email: parsed.data.email || null,
+        passwordHash: hashedPassword, role, enterpriseId,
+        permissions, updatedBy: Number(actor.id),
+      });
       await auditAccountAction(req, Number(created.id), "account.created", { username, accountType: parsed.data.accountType, enterpriseId, permissions });
       return res.status(201).json({ account: toPublicUser(created), status:"active", permissions });
     } catch (error: any) {
@@ -1958,10 +2005,10 @@ export async function registerRoutes(
     const parsed = z.object({
       status: z.enum(["active","suspended"]).optional(),
       permissions: z.record(z.string(), z.record(z.string(), z.union([z.boolean(), z.enum(["none","view","full"])]))).optional(),
-      role: z.enum(["barber","admin","owner"]).optional(),
+      role: z.enum(["barber","admin","owner","trader"]).optional(),
       username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9._-]+$/).optional(),
       email: z.string().email().optional().or(z.literal("")),
-      password: z.string().regex(/^\d{4}$/, "A senha deve conter exatamente 4 dígitos.").optional(),
+      password: z.string().min(4).max(128).optional(),
     }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Alteração inválida." });
     try {
@@ -1970,13 +2017,20 @@ export async function registerRoutes(
       if (Number(target.enterpriseId) !== Number(actor.enterpriseId)) return res.status(403).json({ message: "A conta pertence a outro estabelecimento." });
       if (String(target.username).trim().toLowerCase() === "skelletu") return res.status(403).json({ message: "A conta raiz do sistema possui proteção adicional." });
       if (parsed.data.role === "owner" && !isSystemOwner(actor)) return res.status(403).json({ message: "Somente master pode conceder privilégio master." });
+      const effectiveRoleForPassword = String(parsed.data.role || target.role || "").toLowerCase();
+      if (parsed.data.password && !isValidPasswordForRole(effectiveRoleForPassword, parsed.data.password))
+        return res.status(400).json({ message: passwordRuleMessage(effectiveRoleForPassword) });
+      if (effectiveRoleForPassword === "trader" && parsed.data.email === "")
+        return res.status(400).json({ message: "Trader precisa de um e-mail válido: é com ele que ele faz login." });
       if (parsed.data.username) {
         const duplicate = await neonPool.query("SELECT id FROM users WHERE LOWER(username)=LOWER($1) AND id<>$2 LIMIT 1",[parsed.data.username.toLowerCase(),targetId]);
         if (duplicate.rows.length) return res.status(409).json({ message: "Nome de usuário já utilizado." });
       }
       const prior = await neonPool.query("SELECT status,permissions FROM aura_account_controls WHERE user_id=$1",[targetId]);
       const currentStatus = parsed.data.status || prior.rows[0]?.status || "active";
-      let currentPermissions: any = parsed.data.permissions || (parsed.data.role && parsed.data.role !== target.role && parsed.data.role !== "owner" ? defaultAccountPermissions : prior.rows[0]?.permissions || defaultAccountPermissions);
+      let currentPermissions: any = parsed.data.permissions || (parsed.data.role && parsed.data.role !== target.role && parsed.data.role !== "owner"
+        ? (parsed.data.role === "trader" ? defaultSqlitePermissions("trader") : defaultAccountPermissions)
+        : prior.rows[0]?.permissions || defaultAccountPermissions);
       // A master may edit any subordinate module scope. The UI sends the role
       // together with the permission payload, so never reject the whole save
       // merely because an exclusive module arrived with a stale/default scope.
@@ -2060,6 +2114,22 @@ export async function registerRoutes(
       );      if (currentStatus === "suspended" || parsed.data.password) {
         await neonPool.query("DELETE FROM aura_sessions WHERE (sess::jsonb #>> '{passport,user}')=$1",[String(targetId)]);
       }
+      try {
+        const mirrorRow = localSqlite.exec("SELECT username,email,password,role,enterprise_id FROM users WHERE id=?", [targetId])[0]?.values?.[0];
+        if (mirrorRow) {
+          mirrorSqliteAccount({
+            id: targetId,
+            username: String(parsed.data.username?.toLowerCase() || mirrorRow[0]),
+            email: parsed.data.email !== undefined ? (parsed.data.email || null) : mirrorRow[1],
+            passwordHash: userChanges.password || String(mirrorRow[2]),
+            role: effectiveRole,
+            enterpriseId: mirrorRow[4] != null ? Number(mirrorRow[4]) : Number(actor.enterpriseId),
+            permissions: persistPermissions, status: currentStatus, updatedBy: Number(actor.id),
+          });
+        }
+      } catch (mirrorError: any) {
+        console.warn("[ACCOUNT-BRANCHES] SQLite mirror deferred:", mirrorError?.message || mirrorError);
+      }
       const auditAction = currentStatus === "suspended" ? "account.suspended"
         : parsed.data.status === "active" ? "account.reactivated"
         : parsed.data.permissions ? "account.permissions_updated"
@@ -2085,6 +2155,13 @@ export async function registerRoutes(
       await auditAccountAction(req,targetId,"account.deleted",{ username:target.username,role:target.role });
       await neonPool.query("DELETE FROM aura_sessions WHERE (sess::jsonb #>> '{passport,user}')=$1",[String(targetId)]);
       await neonPool.query("DELETE FROM users WHERE id=$1",[targetId]);
+      try {
+        localSqlite.run("DELETE FROM aura_account_controls WHERE user_id=?", [targetId]);
+        localSqlite.run("DELETE FROM users WHERE id=?", [targetId]);
+        persistLocalSqlite();
+      } catch (mirrorError: any) {
+        console.warn("[ACCOUNT-BRANCHES] SQLite delete mirror deferred:", mirrorError?.message || mirrorError);
+      }
       return res.status(204).send();
     } catch (error: any) {
       console.error("[ACCOUNT-BRANCHES] delete failed:", error?.message || error);
@@ -2179,6 +2256,36 @@ export async function registerRoutes(
       }
     }
     const updated = await storage.updateEnterprise(enterpriseId, { status });
+    if (status === "active") {
+      // Cadastro público nasce suspenso e sem nenhum módulo. Aprovar a
+      // empresa libera essas contas com o padrão do papel; conta suspensa
+      // de propósito (com permissões) continua suspensa.
+      try {
+        const pendingUsers = localSqlite.exec(
+          "SELECT u.id,u.role,c.permissions FROM users u JOIN aura_account_controls c ON c.user_id=u.id WHERE u.enterprise_id=? AND c.status='suspended'",
+          [enterpriseId],
+        )[0]?.values || [];
+        for (const row of pendingUsers) {
+          let parsedPermissions: any = {};
+          try { parsedPermissions = JSON.parse(String(row[2] || "{}")); } catch {}
+          if (hasAnyPermission(parsedPermissions)) continue;
+          const permissions = defaultSqlitePermissions(String(row[1]));
+          localSqlite.run(
+            "UPDATE aura_account_controls SET status='active',permissions=?,updated_by=?,updated_at=? WHERE user_id=?",
+            [JSON.stringify(permissions), Number(user.id), Date.now(), Number(row[0])],
+          );
+          if (neonPool && neonOperational) {
+            await neonPool.query(
+              "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'active',$2::jsonb,$3) ON CONFLICT (user_id) DO UPDATE SET status='active',permissions=EXCLUDED.permissions,updated_by=EXCLUDED.updated_by,updated_at=NOW()",
+              [Number(row[0]), JSON.stringify(permissions), Number(user.id)],
+            ).catch(() => {});
+          }
+        }
+        persistLocalSqlite();
+      } catch (activationError: any) {
+        console.warn("[REGISTRATION] Pending account activation deferred:", activationError?.message || activationError);
+      }
+    }
     res.json(updated);
   });
 
@@ -2306,6 +2413,20 @@ export async function registerRoutes(
         throw new Error("ID de usuário inválido após criação.");
       }
       await storage.updateEnterprise(enterpriseId, { ownerId: userId } as any);
+
+      const pendingPermissions = emptyPermissions();
+      localSqlite.run(
+        "INSERT INTO aura_account_controls(user_id,status,permissions,updated_by,updated_at) VALUES(?,?,?,?,?) " +
+        "ON CONFLICT(user_id) DO UPDATE SET status='suspended',permissions=excluded.permissions,updated_at=excluded.updated_at",
+        [userId, "suspended", JSON.stringify(pendingPermissions), userId, Date.now()],
+      );
+      persistLocalSqlite();
+      if (neonPool && neonOperational) {
+        await neonPool.query(
+          "INSERT INTO aura_account_controls (user_id,status,permissions,updated_by) VALUES ($1,'suspended',$2::jsonb,$3) ON CONFLICT (user_id) DO UPDATE SET status='suspended',permissions=EXCLUDED.permissions,updated_at=NOW()",
+          [userId, JSON.stringify(pendingPermissions), userId],
+        ).catch(() => {});
+      }
 
       return res.status(201).json({
         ok: true,
