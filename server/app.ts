@@ -316,8 +316,11 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // de caixa/venda/platform_state já commitados no Neon (18/12).
     const { ensureCashierSchema } = await import("./cashier-schema");
     ensureCashierSchema();
-    const { restoreDurableMerge } = await import("./durability");
+    const { restoreDurableMerge, migrateStockUnitsToGramsOnce } = await import("./durability");
     await restoreDurableMerge();
+    // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)
+    // antes das rotas: nenhuma venda/CRUD com unidade ambígua.
+    await migrateStockUnitsToGramsOnce();
     console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
     // One-time-by-absence master provisioning. The password is supplied only as
