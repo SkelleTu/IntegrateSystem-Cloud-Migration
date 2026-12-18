@@ -345,13 +345,32 @@ async function confirmStockDurable(reason: string) {
   await flushDurableRows(); // 503 via catch se Neon não confirmar
   requestDurableCheckpoint(reason);
 }
-const stockErrStatus = (err: any, fallback = 500) =>
-  err?.code === "DURABILITY_NOT_CONFIRMED" || /\[DURABILITY\]/.test(String(err?.message || "")) ? 503 : (err?.status || fallback);
+const stockErrStatus = (err: any, fallback = 500) => {
+  // Erro pode vir embrulhado (multiWrite/transação): procura status/code na
+  // cadeia de causas e, p/ estoque insuficiente, nunca devolve 500.
+  let e: any = err;
+  for (let i = 0; e && i < 5; i++, e = e.cause) {
+    if (e.code === "DURABILITY_NOT_CONFIRMED" || /\[DURABILITY\]/.test(String(e.message || ""))) return 503;
+    if (Number.isInteger(e.status)) return e.status;
+    if (e.code === "STOCK_INSUFFICIENT" || /estoque insuficiente/i.test(String(e.message || ""))) return 409;
+  }
+  return fallback;
+};
+// Dinheiro da tela: ""/null/undefined = sem preço (null), nunca NaN/"" no insert.
+const moneyCentsOrNull = (v: any): number | null => {
+  if (v === undefined || v === null || String(v).trim() === "") return null;
+  const n = Number(String(v).replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) throw Object.assign(new Error("Preço inválido"), { status: 400, code: "PRICE_INVALID" });
+  return Math.round(n * 100);
+};
 const PRODUCT_FIELDS = ["name","brand","category","flavor","unit","weight","description","imageUrl","salePriceUnit","emLiquidacao","ncm","cfop","codigoBalanca","codigoProduto"];
 const BATCH_FIELDS = ["sku","variantName","barcode","batchNumber","supplierCode","supplier","costPriceUnit","salePriceUnit"];
 const INVENTORY_FIELDS = ["itemId","itemType","customName","unit","itemsPerUnit","barcode","codigoBalanca","imageUrl","rotation","imageScale","ncm","cfop"];
 const pickFields = (body: any, fields: string[]) =>
-  Object.fromEntries(fields.filter((f) => body?.[f] !== undefined).map((f) => [f, body[f]]));
+  // "" da tela vira null: string vazia em coluna numérica/texto quebrava o
+  // insert de produto kg (sale_price e afins) na matriz 18/12.
+  Object.fromEntries(fields.filter((f) => body?.[f] !== undefined)
+    .map((f) => [f, typeof body[f] === "string" && body[f].trim() === "" ? null : body[f]]));
 
 import {
   tickets, users, fiscalSettings,
@@ -729,6 +748,11 @@ export async function registerRoutes(
     }
     const user = req.user as any;
     if (req.auroraOperator || req.mcpClaims) { user.__scopedAdminAuthorized = true; user.__rbacChecked = `${method} ${pathOnly}`; return next(); }
+    // Rota /api inventada/não mapeada: 403 p/ qualquer logado (inclusive
+    // master) — antes o bypass master caía no 404 do Express (matriz 18/12).
+    if (pathOnly.startsWith("/api/") && moduleForApiPath(pathOnly, method) === "__unmapped__") {
+      return res.status(403).json({code:"ROUTE_NOT_MAPPED",message:"Rota não mapeada nas permissões do sistema."});
+    }
     if (isMasterAccount(user)) {
       user.accountStatus = "active";
       return next();
@@ -3294,7 +3318,7 @@ export async function registerRoutes(
       const data = insertProductSchema.parse({
         ...pickFields(req.body, PRODUCT_FIELDS),
         unit,
-        salePrice: salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null,
+        salePrice: moneyCentsOrNull(salePrice),
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : 1,
         minStock: minStock !== undefined && minStock !== "" ? toBaseQuantity(minStock, unit, true) : toBaseQuantity(5, unit, true),
       });
@@ -3319,7 +3343,7 @@ export async function registerRoutes(
       const unit = req.body.unit ?? existing.unit;
       const data: any = {
         ...pickFields(req.body, PRODUCT_FIELDS),
-        salePrice: salePrice !== undefined ? (salePrice === null || salePrice === "" ? null : Math.round(Number(String(salePrice).replace(",", ".")) * 100)) : undefined,
+        salePrice: salePrice !== undefined ? moneyCentsOrNull(salePrice) : undefined,
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : undefined,
         minStock: minStock !== undefined && minStock !== "" ? toBaseQuantity(minStock, unit, true) : undefined,
         ...(emLiquidacao !== undefined && { emLiquidacao: Boolean(emLiquidacao) }),
@@ -3472,8 +3496,8 @@ export async function registerRoutes(
         ...pickFields(req.body, BATCH_FIELDS),
         packageQuantity: packageQuantity !== undefined && packageQuantity !== "" ? Number(packageQuantity) : 1,
         quantity: toBaseQuantity(quantity, product.unit),
-        costPrice: costPrice ? Math.round(Number(String(costPrice).replace(",", ".")) * 100) : 0,
-        salePrice: salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null,
+        costPrice: moneyCentsOrNull(costPrice) ?? 0,
+        salePrice: moneyCentsOrNull(salePrice),
         expiryDate: expiryDate && !Number.isNaN(Date.parse(expiryDate)) ? new Date(expiryDate) : null,
         manufactureDate: manufactureDate && !Number.isNaN(Date.parse(manufactureDate)) ? new Date(manufactureDate) : null,
         entryDate: entryDate && !Number.isNaN(Date.parse(entryDate)) ? new Date(entryDate) : new Date(),
@@ -3503,8 +3527,8 @@ export async function registerRoutes(
       if (data.packageQuantity !== undefined && !(data.packageQuantity > 0))
         return res.status(400).json({ message: "Conteúdo da embalagem deve ser maior que zero" });
       if (quantity !== undefined) data.quantity = toBaseQuantity(quantity, product?.unit, true);
-      if (costPrice !== undefined) data.costPrice = Math.round(Number(String(costPrice).replace(",", ".")) * 100);
-      if (salePrice !== undefined) data.salePrice = salePrice ? Math.round(Number(String(salePrice).replace(",", ".")) * 100) : null;
+      if (costPrice !== undefined) data.costPrice = moneyCentsOrNull(costPrice) ?? 0;
+      if (salePrice !== undefined) data.salePrice = moneyCentsOrNull(salePrice);
       const parseBatchDate = (v: any) => { if (v === undefined || v === null || v === "") return undefined; const d = new Date(v); if (Number.isNaN(d.getTime())) throw Object.assign(new Error("Data do lote inválida"), { status: 400 }); return d; };
       if (expiryDate !== undefined) data.expiryDate = parseBatchDate(expiryDate) ?? null;
       if (manufactureDate !== undefined) data.manufactureDate = parseBatchDate(manufactureDate) ?? null;
