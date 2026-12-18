@@ -8,7 +8,8 @@ type Account = { id:number; username:string; email?:string|null; role:string; en
 const actionLabels:Record<Action,string> = { view:"Visualizar",create:"Criar",edit:"Editar",delete:"Excluir",approve:"Aprovar",administer:"Administrar" };
 type AccessMode = "none" | "view" | "full";
 const accessLabels:Record<AccessMode,string> = { none:"Sem acesso", view:"Somente visualizar", full:"Acesso completo" };
-const moduleLabels:Record<string,string> = { dashboard:"Dashboard",cashier:"Caixa",finance:"Financeiro",reports:"Relatórios",inventory:"Estoque",fiscal:"Fiscal",labels:"Etiquetas",monitoring:"Monitor",timeclock:"Ponto e funcionários",master:"Controle mestre",account_branches:"Ramificação de contas",variable_income:"Renda Variável",settings:"Configurações" };
+const moduleLabels:Record<string,string> = { dashboard:"Dashboard",cashier:"Caixa",finance:"Financeiro",reports:"Relatórios",inventory:"Estoque",fiscal:"Fiscal",labels:"Etiquetas",monitoring:"Monitor",timeclock:"Ponto e funcionários",master:"Controle mestre",account_branches:"Ramificação de contas",variable_income:"Renda Variável",settings:"Configurações",marketing:"Marketing" };
+const roleLabels:Record<string,string> = { barber:"Subordinada",admin:"Administradora",owner:"Master",trader:"Trader — só Renda Variável" };
 const allActions:Action[] = ["view","create","edit","delete","approve","administer"];
 
 export default function AccountBranches() {
@@ -16,7 +17,8 @@ export default function AccountBranches() {
   const [username,setUsername] = useState("");
   const [password,setPassword] = useState("");
   const [email,setEmail] = useState("");
-  const [accountType,setAccountType] = useState<"staff"|"master">("staff");
+  const [accountType,setAccountType] = useState<"staff"|"master"|"trader">("staff");
+  const isTrader = accountType==="trader";
   const [selected,setSelected] = useState<number|null>(null);
   const [editUsername,setEditUsername] = useState("");
   const [editEmail,setEditEmail] = useState("");
@@ -28,7 +30,7 @@ export default function AccountBranches() {
   const accounts = data?.accounts || [];
   const activeAccount = accounts.find(a=>a.id===selected) || null;
   const [draft,setDraft] = useState<Record<string,Partial<Record<Action,boolean>>>>({});
-  const create = useMutation({mutationFn:()=>apiRequest("POST","/api/admin/account-branches",{username,password,email,accountType}),onSuccess:()=>{setUsername("");setPassword("");setEmail("");setMessage("Conta criada e vinculada ao estabelecimento master.");qc.invalidateQueries({queryKey:["/api/admin/account-branches"]});},onError:(e:any)=>setMessage(e.message||"Falha ao criar conta.")});
+  const create = useMutation({mutationFn:()=>apiRequest("POST","/api/admin/account-branches",{username,password,email,accountType}),onSuccess:()=>{const trader=isTrader;setUsername("");setPassword("");setEmail("");setMessage(trader?"Trader criado e vinculado ao estabelecimento master. Ele já aparece na lista abaixo e entra com e-mail (ou usuário) + senha, vendo só Renda Variável.":"Conta criada e vinculada ao estabelecimento master.");qc.invalidateQueries({queryKey:["/api/admin/account-branches"]});},onError:(e:any)=>setMessage(e.message||"Falha ao criar conta.")});
   const update = useMutation({mutationFn:(payload:any)=>apiRequest("PATCH",`/api/admin/account-branches/${selected}`,payload),onSuccess:()=>{setMessage("Alterações salvas.");setSelected(null);setEditPassword("");qc.invalidateQueries({queryKey:["/api/admin/account-branches"]});},onError:(e:any)=>setMessage(e.message||"Falha ao salvar.")});
   const remove = useMutation({mutationFn:(id:number)=>apiRequest("DELETE",`/api/admin/account-branches/${id}`),onSuccess:()=>{setMessage("Conta removida.");setSelected(null);qc.invalidateQueries({queryKey:["/api/admin/account-branches"]});},onError:(e:any)=>setMessage(e.message||"Falha ao remover.")});
   const linkExisting = useMutation({mutationFn:()=>apiRequest("POST","/api/admin/account-branches/link-existing",{username:linkUsername}),onSuccess:()=>{setLinkUsername("");setMessage("Conta subordinada vinculada ao estabelecimento desta conta master.");qc.invalidateQueries({queryKey:["/api/admin/account-branches"]});},onError:(e:any)=>setMessage(e.message||"Falha ao vincular a conta.")});
@@ -45,21 +47,23 @@ export default function AccountBranches() {
         <h2 className="text-lg font-black flex items-center gap-2 text-white"><span className="grid h-9 w-9 place-items-center rounded-xl bg-cyan-400/10 border border-cyan-400/20"><UserPlus size={18} className="text-cyan-300"/></span> Criar conta</h2>
         <div className="grid gap-3 md:grid-cols-4">
           <input value={username} onChange={e=>setUsername(e.target.value)} placeholder="Nome de usuário" className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/>
-          <input value={password} onChange={e=>setPassword(e.target.value)} type="password" placeholder="Senha (4 dígitos)" inputMode="numeric" maxLength={4} pattern="[0-9]{4}" className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/>
-          <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="E-mail (opcional)" className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/>
-          <select value={accountType} onChange={e=>setAccountType(e.target.value as any)} className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"><option value="staff">Conta subordinada</option><option value="master">Outra conta master</option></select>
+          <input value={password} onChange={e=>setPassword(e.target.value)} type="password" placeholder={isTrader?"Senha do trader (mínimo 8 caracteres)":"Senha (4 dígitos)"} inputMode={isTrader?"text":"numeric"} maxLength={isTrader?128:4} className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/>
+          <input value={email} onChange={e=>setEmail(e.target.value)} type="email" placeholder={isTrader?"E-mail do trader (obrigatório — é o login dele)":"E-mail (opcional)"} className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/>
+          <select value={accountType} onChange={e=>setAccountType(e.target.value as any)} className="rounded-xl bg-black/60 border border-white/20 p-3 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"><option value="staff">Conta subordinada</option><option value="trader">Trader — só Renda Variável</option><option value="master">Outra conta master</option></select>
         </div>
         <button
           type="button"
-          disabled={create.isPending || username.trim().length < 3 || !/^\d{4}$/.test(password)}
+          disabled={create.isPending || username.trim().length < 3 || (isTrader ? (password.length < 8 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) : !/^\d{4}$/.test(password))}
           onClick={() => create.mutate()}
           className="rounded-xl bg-cyan-400 px-5 py-3 font-black text-black shadow-[0_0_24px_rgba(0,229,255,.18)] hover:bg-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
           {create.isPending ? "Criando…" : "Criar conta vinculada"}
         </button>
         <p className="text-xs leading-relaxed text-zinc-300">
-          Usuário: mínimo 3 caracteres · Senha: exatamente 4 dígitos · E-mail: opcional.
-          A empresa é herdada no servidor da conta master autenticada. Nenhuma conta subordinada precisa cadastrar outro estabelecimento.
+          {isTrader
+            ? "Trader (ex.: sócio): usuário mínimo 3 caracteres · e-mail obrigatório (é o login dele) · senha com pelo menos 8 caracteres. Ele entra vendo só Renda Variável — sem caixa, financeiro, estoque nem painel master."
+            : "Usuário: mínimo 3 caracteres · Senha: exatamente 4 dígitos · E-mail: opcional."}
+          {" "}A empresa é herdada no servidor da conta master autenticada, por isso a conta aparece na lista abaixo. Nenhuma conta subordinada precisa cadastrar outro estabelecimento.
         </p>
       </section>
       <section className="rounded-2xl border border-amber-400/25 bg-[#171208]/75 p-5 md:p-6 space-y-3 shadow-[0_12px_40px_rgba(0,0,0,.22)]">
@@ -74,7 +78,7 @@ export default function AccountBranches() {
       </section>
       <section className="rounded-2xl border border-white/10 bg-white/[.03] p-5">
         <h2 className="text-lg font-black mb-4 text-white">Contas cadastradas <span className="text-cyan-300">({accounts.length})</span></h2>
-        <div className="overflow-x-auto rounded-xl border border-white/10"><table className="w-full text-sm min-w-[900px]"><thead className="text-left text-zinc-300 bg-black/40 border-b border-white/10"><tr><th className="p-3">Conta</th><th className="p-3">Perfil</th><th className="p-3">Estabelecimento</th><th className="p-3">Status</th><th className="p-3">Sessões</th><th className="p-3">Último acesso / atividade</th><th className="p-3">Ações</th></tr></thead><tbody>{accounts.map(a=><tr key={a.id} className="border-b border-white/8 hover:bg-white/[.025] transition-colors"><td className="p-3 font-bold text-white">{a.username}<div className="text-xs text-zinc-500">{a.email||"—"} · #{a.id}</div></td><td className="p-3">{a.role}</td><td className="p-3">{a.enterpriseName||"Sem vínculo"}<div className="text-xs text-zinc-500">ID {a.enterpriseId??"—"}</div></td><td className="p-3"><span className={a.status==="active"?"text-emerald-400":"text-red-400"}>{a.status==="active"?"Ativa":"Suspensa"}</span></td><td className="p-3">{a.activeSessions??0} ativa(s)</td><td className="p-3">{a.lastLogin?new Date(a.lastLogin).toLocaleString():"Nunca"}<div className="text-xs text-zinc-500">{a.lastIp||"IP indisponível"}</div><div className="text-xs text-zinc-500 max-w-[180px] truncate">{a.lastDevice||"Dispositivo indisponível"}</div><div className="text-xs text-cyan-500/80">Atividade: {a.lastActivity?new Date(a.lastActivity).toLocaleString():"Sem registro"}</div></td><td className="p-3"><div className="flex gap-2"><button onClick={()=>openEditor(a)} className="rounded-lg border border-cyan-400/25 bg-cyan-400/5 px-3 py-2 font-bold text-white hover:bg-cyan-400/10 transition-colors">Gerir</button>{a.id!==accounts.find(x=>x.role==="owner"&&x.username.toLowerCase()==="skelletu")?.id&&<button title="Remover conta" onClick={()=>{if(confirm("Remover permanentemente esta conta?"))remove.mutate(a.id)}} className="rounded-lg border border-red-400/30 bg-red-400/5 p-2 text-red-300 hover:bg-red-400/10 transition-colors"><Trash2 size={15}/></button>}</div></td></tr>)}</tbody></table></div>
+        <div className="overflow-x-auto rounded-xl border border-white/10"><table className="w-full text-sm min-w-[900px]"><thead className="text-left text-zinc-300 bg-black/40 border-b border-white/10"><tr><th className="p-3">Conta</th><th className="p-3">Perfil</th><th className="p-3">Estabelecimento</th><th className="p-3">Status</th><th className="p-3">Sessões</th><th className="p-3">Último acesso / atividade</th><th className="p-3">Ações</th></tr></thead><tbody>{accounts.map(a=><tr key={a.id} className="border-b border-white/8 hover:bg-white/[.025] transition-colors"><td className="p-3 font-bold text-white">{a.username}<div className="text-xs text-zinc-500">{a.email||"—"} · #{a.id}</div></td><td className="p-3">{roleLabels[a.role]||a.role}</td><td className="p-3">{a.enterpriseName||"Sem vínculo"}<div className="text-xs text-zinc-500">ID {a.enterpriseId??"—"}</div></td><td className="p-3"><span className={a.status==="active"?"text-emerald-400":"text-red-400"}>{a.status==="active"?"Ativa":"Suspensa"}</span></td><td className="p-3">{a.activeSessions??0} ativa(s)</td><td className="p-3">{a.lastLogin?new Date(a.lastLogin).toLocaleString():"Nunca"}<div className="text-xs text-zinc-500">{a.lastIp||"IP indisponível"}</div><div className="text-xs text-zinc-500 max-w-[180px] truncate">{a.lastDevice||"Dispositivo indisponível"}</div><div className="text-xs text-cyan-500/80">Atividade: {a.lastActivity?new Date(a.lastActivity).toLocaleString():"Sem registro"}</div></td><td className="p-3"><div className="flex gap-2"><button onClick={()=>openEditor(a)} className="rounded-lg border border-cyan-400/25 bg-cyan-400/5 px-3 py-2 font-bold text-white hover:bg-cyan-400/10 transition-colors">Gerir</button>{a.id!==accounts.find(x=>x.role==="owner"&&x.username.toLowerCase()==="skelletu")?.id&&<button title="Remover conta" onClick={()=>{if(confirm("Remover permanentemente esta conta?"))remove.mutate(a.id)}} className="rounded-lg border border-red-400/30 bg-red-400/5 p-2 text-red-300 hover:bg-red-400/10 transition-colors"><Trash2 size={15}/></button>}</div></td></tr>)}</tbody></table></div>
       </section>
       {activeAccount&&<section className="rounded-2xl border border-cyan-400/30 bg-[#071018]/95 p-5 md:p-6 space-y-5 shadow-[0_16px_50px_rgba(0,229,255,.07)]">
         <div className="flex flex-wrap justify-between gap-3">
@@ -88,12 +92,24 @@ export default function AccountBranches() {
         <div className="grid gap-3 md:grid-cols-3">
           <label className="text-xs font-semibold text-zinc-300">Usuário<input value={editUsername} onChange={e=>setEditUsername(e.target.value)} className="mt-1 block w-full rounded-xl bg-black/60 border border-white/20 p-2.5 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/></label>
           <label className="text-xs font-semibold text-zinc-300">E-mail<input value={editEmail} onChange={e=>setEditEmail(e.target.value)} className="mt-1 block w-full rounded-xl bg-black/60 border border-white/20 p-2.5 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/></label>
-          <label className="text-xs font-semibold text-zinc-300">Nova senha (opcional)<input value={editPassword} onChange={e=>setEditPassword(e.target.value)} type="password" placeholder="Exatamente 4 dígitos" inputMode="numeric" maxLength={4} pattern="[0-9]{4}" className="mt-1 block w-full rounded-xl bg-black/60 border border-white/20 p-2.5 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/></label>
+          <label className="text-xs font-semibold text-zinc-300">Nova senha (opcional)<input value={editPassword} onChange={e=>setEditPassword(e.target.value)} type="password" placeholder={activeAccount.role==="trader"?"Mínimo 8 caracteres":"Exatamente 4 dígitos (trader: mínimo 8)"} maxLength={128} className="mt-1 block w-full rounded-xl bg-black/60 border border-white/20 p-2.5 text-white placeholder:text-zinc-500 outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/10"/></label>
         </div>
 
         <div className="flex flex-wrap gap-3">
           <label className="text-sm">Status <select id="account-status" defaultValue={activeAccount.status} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="active">Ativa</option><option value="suspended">Suspensa</option></select></label>
-          <label className="text-sm">Perfil <select id="account-role" defaultValue={activeAccount.role} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="barber">Subordinada</option><option value="admin">Administradora</option><option value="owner">Master</option></select></label>
+          <label className="text-sm">Perfil <select id="account-role" defaultValue={activeAccount.role} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="barber">Subordinada</option><option value="trader">Trader — só Renda Variável</option><option value="admin">Administradora</option><option value="owner">Master</option></select></label>
+          <button type="button" onClick={()=>{
+            const roleSelect=document.getElementById("account-role") as HTMLSelectElement|null;
+            if(roleSelect) roleSelect.value="trader";
+            setDraft(Object.fromEntries(modules.map(module=>[module,
+              module==="variable_income"
+                ? {access:"view",view:true,create:true,edit:true,delete:true,approve:true,administer:false}
+                : module==="dashboard"
+                  ? {access:"view",view:true,create:false,edit:false,delete:false,approve:false,administer:false}
+                  : {access:"none",view:false,create:false,edit:false,delete:false,approve:false,administer:false}
+            ])));
+            setMessage("Preset aplicado: perfil Trader, só Renda Variável (dashboard só visualizar). Clique em Salvar alterações para valer.");
+          }} className="rounded-xl border border-emerald-400/40 bg-emerald-400/5 px-4 py-2 font-black text-emerald-200 hover:bg-emerald-400/10 transition-colors">Só Renda Variável</button>
         </div>
 
         <div className="space-y-3">
