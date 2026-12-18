@@ -38,7 +38,11 @@ const j = (v: any) => { try { return JSON.parse(String(v || "{}")); } catch { re
 const dateIso = (value: any): string | null => {
   if (value === null || value === undefined || value === "") return null;
   const n = Number(value);
-  const d = Number.isFinite(n) ? (n > 0 ? new Date(n) : null) : new Date(String(value));
+  // user_sessions.created_at é Drizzle integer timestamp = SEGUNDOS;
+  // aura_account_audit usa Date.now() = ms. Sem normalizar, segundos
+  // viram jan/1970. Limiar 1e11 separa os dois (s até ano 5138).
+  const ms = Number.isFinite(n) && n > 0 && n < 1e11 ? n * 1000 : n;
+  const d = Number.isFinite(n) ? (n > 0 ? new Date(ms) : null) : new Date(String(value));
   return d && Number.isFinite(d.getTime()) ? d.toISOString() : null;
 };
 const defaults = defaultPermissionsForRole;
