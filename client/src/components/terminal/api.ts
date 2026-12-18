@@ -233,6 +233,7 @@ export interface AutomationHealth {
   monitor: { alive: boolean; lastCycleAt: string | null; running: boolean };
   risk: AutomationHealthRisk;
   positions: { openManaged: number };
+  testStrategy?: TestStrategyState | null;
   channel: ChannelState;
   accounts: AutomationHealthAccount[];
   selectedAccountId: string | null;
@@ -278,6 +279,32 @@ export const buscarLogsEstrategia = (asset?: string, limit = 120) =>
 export const buscarVeredito = (asset: StrategyAsset) =>
   get<{ verdict: StrategyVerdict | null }>(`/api/terminal/strategy/verdict${qs({ asset })}`);
 export const buscarEstadoEstrategia = () => get<StrategyState>("/api/terminal/strategy/state");
+
+// --- Estratégia de Teste (prova DEMO, paridade 17/12/2026) ---
+export interface TestStrategyManaged {
+  id: number | null; state: string; direction: string;
+  entry: number | null; tp1: number | null; tp2: number | null;
+  contractIds: string[]; openedAt: string | null; closedReason: string | null;
+}
+export interface TestStrategyState {
+  enabled: boolean; accountId: string | null; symbol: string;
+  stakeTotal: number; maxHoldMinutes: number; claimActive: boolean;
+  openManaged: TestStrategyManaged | null; lastManaged: TestStrategyManaged | null;
+}
+export interface TestStrategyRun {
+  ok: boolean; status: "disparada" | "ja_aberta" | "bloqueada" | "falhou";
+  reason: string; accountId: string | null; symbol: string;
+  guardReasons: string[]; sessionOpen: boolean; sessionBypassed: boolean;
+  operationIds: number[]; contractIds: string[];
+  managedId: number | null; managedState: string | null;
+  stakeTotal: number; latencyMs: number;
+}
+export const buscarEstrategiaTeste = () =>
+  get<TestStrategyState>("/api/terminal/strategy/test");
+export const rodarEstrategiaTeste = () =>
+  post<TestStrategyRun>("/api/terminal/strategy/test/run");
+export const definirEstrategiaTeste = (enabled: boolean) =>
+  put<TestStrategyState>("/api/terminal/strategy/test/enabled", { enabled });
 
 // --- Formatação (nunca inventa valor: sem dado vira "—") ---
 export const fmtNumero = (v: number | null | undefined, casas = 2): string =>

@@ -36,6 +36,13 @@ export interface MonitorOrderInput {
   moved: number;
   /** Distância entrada→stop vigente no início do ciclo. */
   riskDistance: number;
+  /**
+   * Fechamento por tempo da Estratégia de Teste (4min, paridade
+   * 17/12/2026): força o fechamento igual ao fim de sessão, depois das
+   * transições. A prova roda fora de sessão de propósito — para ela
+   * sessionEnding vem false e só este relógio fecha por tempo.
+   */
+  timeClose?: boolean;
 }
 
 export function planMonitorActions(input: MonitorOrderInput): MonitorAction[] {
@@ -53,6 +60,6 @@ export function planMonitorActions(input: MonitorOrderInput): MonitorAction[] {
     if (input.breakevenDone || breakevenNow) actions.push("trailing");
   }
 
-  if (input.tp2Hit || input.sessionEnding) actions.push("forced-close");
+  if (input.tp2Hit || input.sessionEnding || input.timeClose) actions.push("forced-close");
   return actions;
 }

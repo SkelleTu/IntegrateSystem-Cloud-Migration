@@ -50,7 +50,14 @@ import {
   binanceOrder,
   binanceTicker,
 } from "./binance.js";
-import { analyzeAsset, getAutomationHealth, getStrategyState } from "./engine.js";
+import {
+  analyzeAsset,
+  getAutomationHealth,
+  getStrategyState,
+  getTestStrategyState,
+  runTestStrategy,
+  setTestStrategyEnabled,
+} from "./engine.js";
 import {
   SYNC_FIELDS,
   applySyncFields,
@@ -1941,6 +1948,43 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       requireDb();
       const state = await getStrategyState(userId);
       res.json(state);
+    }),
+  );
+
+  // --- Estratégia de Teste (paridade 17/12/2026) ---------------------------
+  // Prova DEMO na mesma estrutura autônoma: sinal simples BTC 1M vs MA5,
+  // stake fixo USD 4 em 2 contratos, sessão desviada só nesta prova,
+  // fechamento por tempo em até 4min pelo monitor. Conta real nunca é
+  // tocada (engine força a conta demo da credencial). Idempotente:
+  // invocação duplicada devolve a prova ativa sem abrir outra.
+  router.get(
+    "/strategy/test",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await getTestStrategyState(userId));
+    }),
+  );
+
+  router.post(
+    "/strategy/test/run",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await runTestStrategy(userId));
+    }),
+  );
+
+  router.put(
+    "/strategy/test/enabled",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({ enabled: z.boolean() }),
+        req.body,
+      );
+      res.json(await setTestStrategyEnabled(userId, body.enabled));
     }),
   );
 
