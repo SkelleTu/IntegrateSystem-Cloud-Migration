@@ -67,14 +67,14 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // minusculo. Vazios vao para o fim da fila mesmo sendo os mais novos.
   // Maior primeiro: checkpoint com ~786 mil registros tem centenas de MB;
   // qualquer backup de banco vazio/seed e ordens de magnitude menor.
+  // AUDITORIA 18/12/2026 P0: recencia manda. Diario da manha NAO pode vencer
+  // canonico de 5 min atras (rollback silencioso). Tamanho so desempata;
+  // candidatos invalidos/vazios ja foram filtrados e quick_check/bizRows
+  // seguem barrando checkpoint ruim, caindo para o proximo mais novo.
   const candidates = [...validFiles].sort((a,b) => {
-    // Canonico pode ter sido sobrescrito por instancia vazia; diarios primeiro.
-    const aCanon = a.name === "sqlite-backup.db" ? 1 : 0;
-    const bCanon = b.name === "sqlite-backup.db" ? 1 : 0;
-    if (aCanon !== bCanon) return aCanon - bCanon;
-    const bySize = Number(b.size || 0) - Number(a.size || 0);
-    if (bySize !== 0) return bySize;
-    return String(b.modifiedTime || b.name).localeCompare(String(a.modifiedTime || a.name));
+    const byTime = String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || ""));
+    if (byTime !== 0) return byTime;
+    return Number(b.size || 0) - Number(a.size || 0);
   });
   if (!candidates.length) throw new Error("[DB FATAL] Nenhum backup SQLite reconhecido no Google Drive. Banco vazio não será criado.");
 

@@ -755,7 +755,8 @@ export async function registerRoutes(
     if(from){params.push(from);where.push(norm+" >= ?");}
     if(to){params.push(to);where.push(norm+" <= ?");}
     try{
-      const row=localRows("SELECT COALESCE(SUM(s.total_amount),0) revenue,COALESCE(SUM(si.cost_total),0) cogs,COUNT(si.id) tracked_items FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND "),params)[0]||{};
+      // AUDITORIA 18/12: receita 1x por venda (JOIN multiplicava por item).
+      const row=localRows("SELECT COALESCE((SELECT SUM(s2.total_amount) FROM sales s2 WHERE s2.id IN (SELECT si2.sale_id FROM sale_items si2 JOIN sales s ON s.id=si2.sale_id WHERE "+where.join(" AND ")+")),0) revenue,COALESCE(SUM(si.cost_total),0) cogs,COUNT(si.id) tracked_items FROM sales s JOIN sale_items si ON si.sale_id=s.id WHERE "+where.join(" AND "),[...params,...params])[0]||{};
       return res.json({revenue:Number(row.revenue||0),cogs:Number(row.cogs||0),grossProfit:Number(row.revenue||0)-Number(row.cogs||0),trackedItems:Number(row.tracked_items||0),source:"sqlite-local"});
     }catch(e:any){console.error("[COGS]",e?.message||e);return res.status(500).json({message:"Falha ao calcular lucro bruto."});}
   });
@@ -2279,6 +2280,8 @@ export async function registerRoutes(
     res.send("<html><body style='background:black;color:white;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;'>Conectando ao stream do Windows...</body></html>");
   });
 
+  // AUDITORIA 18/12 P0: nunca devolver segredo fiscal (PFX/senha/CSC).
+  const maskFiscalSecrets = (v: any) => v ? { ...v, certificadoA1: v.certificadoA1 ? "***" : v.certificadoA1, certificadoSenha: v.certificadoSenha ? "***" : v.certificadoSenha, cscToken: v.cscToken ? "***" : v.cscToken, hasCertificadoA1: Boolean(v.certificadoA1), hasCscToken: Boolean(v.cscToken) } : v;
   app.get("/api/fiscal/settings", isAuthenticated, async (req, res) => {
     const user = req.user as any;
     if (!hasAdminRole(user)) return res.status(403).json({ message: "Acesso restrito" });
@@ -2304,7 +2307,7 @@ export async function registerRoutes(
         simulacaoReal: false
       };
       const created = await storage.upsertFiscalSettings(defaultSettings as any);
-      return res.json(created);
+      return res.json(maskFiscalSecrets(created));
     }
     // Se já existe mas campos estão vazios, sincroniza com dados do estabelecimento
     // Verifica cada campo individualmente para não sobrescrever dados que o usuário preencheu manualmente
@@ -2328,10 +2331,10 @@ export async function registerRoutes(
           municipio: settings.municipio || enterprise.city || "",
           uf: settings.uf || enterprise.state || "SP",
         } as any);
-        return res.json(updated);
+        return res.json(maskFiscalSecrets(updated));
       }
     }
-    res.json(settings);
+    res.json(maskFiscalSecrets(settings));
   });
 
   app.post("/api/fiscal/settings", isAuthenticated, async (req, res) => {
@@ -2341,9 +2344,11 @@ export async function registerRoutes(
       const enterpriseId = user.enterpriseId || 1;
       const currentSettings = await storage.getFiscalSettings(enterpriseId);
       
+      const incoming = { ...(req.body || {}) };
+      for (const k of ["certificadoA1","certificadoSenha","cscToken"]) if (incoming[k] === "***") delete incoming[k];
       const dataToParse = { 
         ...currentSettings,
-        ...req.body, 
+        ...incoming, 
         enterpriseId: enterpriseId
       };
       
@@ -2354,7 +2359,7 @@ export async function registerRoutes(
 
       const data = insertFiscalSettingsSchema.parse(dataToParse);
       const settings = await storage.upsertFiscalSettings(data);
-      res.json(settings);
+      res.json(maskFiscalSecrets(settings));
     } catch (err) {
       console.error("Erro ao salvar configurações fiscais:", err);
       res.status(400).json({ message: "Dados fiscais inválidos" });
