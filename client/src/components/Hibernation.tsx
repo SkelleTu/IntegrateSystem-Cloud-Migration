@@ -8,7 +8,7 @@ const EVENT = "aura:hibernation";
 type HibDetail = { hibernating: boolean; epoch?: string };
 function emit(detail: HibDetail) { window.dispatchEvent(new CustomEvent<HibDetail>(EVENT, { detail })); }
 function navigationType(): string {
-  try { return performance.getEntriesByType("navigation")[0]?.type || "navigate"; } catch { return "navigate"; }
+  try { return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "navigate"; } catch { return "navigate"; }
 }
 
 export function useHibernating() {
