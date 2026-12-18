@@ -1238,7 +1238,7 @@ export default function InventoryPage() {
       headers: { "Content-Type": "application/json" },
       credentials: "include",
       body: JSON.stringify({
-        ...productForm,
+        ...Object.fromEntries(Object.entries(productForm).filter(([, v]) => v !== "")),
         minStock: Number(productForm.minStock) || 5,
         salePrice: productForm.salePrice || undefined,
       }),
@@ -1254,7 +1254,8 @@ export default function InventoryPage() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ ...firstBatchForm }),
+      body: JSON.stringify(Object.fromEntries(
+        Object.entries(firstBatchForm).filter(([, v]) => v !== ""))),
     });
     if (!batchRes.ok) {
       const err = await batchRes.json();
