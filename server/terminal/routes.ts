@@ -53,10 +53,13 @@ import {
 import {
   analyzeAsset,
   getAutomationHealth,
+  getCopyTestState,
   getStrategyState,
   getTestStrategyState,
   runTestStrategy,
+  setCopyTestConfig,
   setTestStrategyEnabled,
+  startCopyTestRun,
 } from "./engine.js";
 import {
   SYNC_FIELDS,
@@ -1904,6 +1907,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         `SELECT *
            FROM terminal_strategy_analyses
           WHERE user_id = $1 AND asset = $2
+            AND (strategy IS NULL OR strategy NOT LIKE 'Cópia de teste%')
           ORDER BY created_at DESC, id DESC
           LIMIT 1`,
         [userId, asset],
@@ -1972,6 +1976,64 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const userId = userIdOf(req);
       requireDb();
       res.json(await runTestStrategy(userId));
+    }),
+  );
+
+  // --- Cópia de teste — sessões alternáveis (18/12/2026) ------------------
+  // Cópia fiel de Bit Action BTC/ETH e Sola Action SOL (mesma análise/
+  // checklist/estrutura), aba própria, modo de sessão alternável com
+  // efeito imediato e log (normal 04-07/09:30-12/14-17 BRT, janela de
+  // teste operável agora ~1min, sempre operável só na cópia), DEMO
+  // apenas em camadas, teto duro USD 4, interruptor próprio (default
+  // desligada). SOL só analisa (sem Deriv, sem Binance na cópia).
+  // Trocar modo/ligar dispara rodada da cópia na hora (janela de 1min
+  // precisa começar já); a resposta volta imediata com o estado.
+  router.get(
+    "/strategy/copy-test",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await getCopyTestState(userId));
+    }),
+  );
+
+  router.put(
+    "/strategy/copy-test/config",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          enabled: z.boolean().optional(),
+          sessionMode: z
+            .enum(["normal", "janela-teste", "sempre-operavel"])
+            .optional(),
+        }),
+        req.body,
+      );
+      const state = await setCopyTestConfig(userId, body);
+      // Efeito imediato visível: ligada, a cópia roda agora (na janela
+      // de teste, dentro do ~1min recém-armado).
+      let run: Awaited<ReturnType<typeof startCopyTestRun>> | null = null;
+      if (state.enabled) {
+        run = await startCopyTestRun(userId);
+      }
+      res.json({ ...state, runStarted: run?.started ?? false, runReason: run?.reason ?? null });
+    }),
+  );
+
+  router.post(
+    "/strategy/copy-test/run",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          asset: z.enum(["BTC", "ETH", "SOL"]).optional(),
+        }),
+        req.body ?? {},
+      );
+      res.json(await startCopyTestRun(userId, body.asset));
     }),
   );
 

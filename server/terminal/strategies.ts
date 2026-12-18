@@ -62,6 +62,14 @@ export interface AnalyzeInput {
   m1: Candle[];
   asset: string;
   now?: Date;
+  /**
+   * Sessão alternativa SÓ para a cópia de teste rotulada (sessões
+   * alternáveis, 18/12/2026). Sem este campo, vale a sessão normal de
+   * Brasília — as estratégias originais nunca passam override e o
+   * comportamento delas é idêntico ao de antes. Checklist/stop/RR e
+   * todas as outras regras são os mesmos com ou sem override.
+   */
+  sessionOverride?: SessionState;
 }
 
 // ---------------------------------------------------------------------------
@@ -640,7 +648,7 @@ export function analyzeTimeframes(input: AnalyzeInput): AnalysisResult {
   const now = input.now ?? new Date();
   const asset = normalizeAsset(input.asset) ?? input.asset.toUpperCase();
   const strategy = strategyForAsset(input.asset);
-  const session = isSessionOpen(now);
+  const session = input.sessionOverride ?? isSessionOpen(now);
 
   const h4 = sorted(input.h4);
   const h1 = sorted(input.h1);
@@ -923,7 +931,9 @@ export function analyzeTimeframes(input: AnalyzeInput): AnalysisResult {
   // Motivo de espera mais específico possível (nunca forçar trade).
   let missingTrigger: string | null = null;
   if (!session.open) {
-    missingTrigger = `fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h); próxima abertura em ~${minutesToNextSession(now)} min`;
+    missingTrigger = input.sessionOverride
+      ? `sessão da cópia fechada (${session.label})`
+      : `fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h); próxima abertura em ~${minutesToNextSession(now)} min`;
   } else if (!bias) {
     missingTrigger = `sem viés HTF operável: ${biasDetail}`;
   } else if (!htfAligned || !m15Aligned) {

@@ -239,6 +239,16 @@ const DDL: string[] = [
      managed_position_id int,
      updated_at timestamptz NOT NULL DEFAULT now()
    )`,
+  // Cópia de teste — sessões alternáveis (18/12/2026): interruptor próprio
+  // (default DESLIGADA) + modo de sessão da cópia + fim da janela de teste
+  // de ~1min. Só a cópia lê isto; as originais nunca consultam esta tabela.
+  `CREATE TABLE IF NOT EXISTS terminal_copy_test_strategy (
+     user_id int PRIMARY KEY,
+     enabled boolean NOT NULL DEFAULT false,
+     session_mode text NOT NULL DEFAULT 'normal',
+     window_ends_at timestamptz,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
   `CREATE TABLE IF NOT EXISTS terminal_sync_mode (
      user_id int PRIMARY KEY,
      mirror_mode boolean NOT NULL DEFAULT false,

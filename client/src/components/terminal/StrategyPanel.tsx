@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, Bot, Check, Eraser, Loader2, Play, RefreshCw, Save, ShieldAlert, X } from "lucide-react";
 import {
-  analisarAtivo, buscarConfigEstrategia, buscarEstadoEstrategia, buscarEstrategiaTeste, buscarLogsEstrategia,
-  buscarSaudeAutomacao, buscarVeredito, definirEstrategiaTeste, fmtHora, fmtMs, fmtNumero, rodarEstrategiaTeste,
+  analisarAtivo, buscarConfigEstrategia, buscarCopiaTeste, buscarEstadoEstrategia, buscarEstrategiaTeste, buscarLogsEstrategia,
+  buscarSaudeAutomacao, buscarVeredito, definirCopiaTeste, definirEstrategiaTeste, fmtHora, fmtMs, fmtNumero, rodarCopiaTeste, rodarEstrategiaTeste,
   rotuloErro, salvarConfigEstrategia,
-  type AutomationHealth, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState,
+  type AutomationHealth, type CopySessionMode, type CopyTestState, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState,
   type StrategyVerdict, type TestStrategyState,
 } from "./api";
 
@@ -146,7 +146,227 @@ function TestStrategyCard({ onDone }: { onDone?: () => void }) {
   );
 }
 
+// Cópia de teste — sessões alternáveis (18/12/2026): aba própria com
+// cópia fiel de Bit Action BTC/ETH e Sola Action SOL (mesma análise,
+// checklist 7/7, stop/RR e estrutura), DEMO apenas, teto USD 4,
+// interruptor próprio e modo de sessão alternável com efeito imediato.
+const MODOS_COPIA: { mode: CopySessionMode; titulo: string; detalhe: string }[] = [
+  {
+    mode: "normal",
+    titulo: "Sessões normais",
+    detalhe: "04h–07h, 09h30–12h e 14h–17h (Brasília) — igual às originais.",
+  },
+  {
+    mode: "janela-teste",
+    titulo: "Janela de teste agora (~1 min)",
+    detalhe: "Operável já, por cerca de 1 minuto, só na cópia DEMO. Selecionar de novo rearma.",
+  },
+  {
+    mode: "sempre-operavel",
+    titulo: "Sempre operável",
+    detalhe: "Sessão da cópia sempre aberta (só a cópia na DEMO; originais seguem normais).",
+  },
+];
+
+function CopyTestCard({ onDone }: { onDone?: () => void }) {
+  const [st, setSt] = useState<CopyTestState | null>(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [logsCopia, setLogsCopia] = useState<StrategyLog[]>([]);
+  const [agora, setAgora] = useState(Date.now());
+
+  const carregar = useCallback(async () => {
+    try { setSt(await buscarCopiaTeste()); } catch { /* aba complementar */ }
+    try {
+      const r = await buscarLogsEstrategia(undefined, 200);
+      setLogsCopia((r.logs ?? []).filter((l) => l.message.includes("Cópia de teste")).slice(-12));
+    } catch { /* logs são complementares */ }
+  }, []);
+  useEffect(() => {
+    void carregar();
+    const id = window.setInterval(() => { if (!document.hidden) void carregar(); }, 5000);
+    const tick = window.setInterval(() => setAgora(Date.now()), 1000);
+    return () => { window.clearInterval(id); window.clearInterval(tick); };
+  }, [carregar]);
+
+  const aplicar = async (input: { enabled?: boolean; sessionMode?: CopySessionMode }, texto: string) => {
+    setOcupado(true); setMsg(null);
+    try {
+      const novo = await definirCopiaTeste(input);
+      setSt(novo);
+      setMsg(novo.runReason ? `${texto} ${novo.runReason}` : texto);
+      onDone?.();
+    } catch (e) {
+      setMsg(`Não foi possível aplicar na cópia: ${rotuloErro(e)}`);
+    } finally { setOcupado(false); void carregar(); }
+  };
+
+  const rodar = async () => {
+    setOcupado(true); setMsg(null);
+    try {
+      const r = await rodarCopiaTeste();
+      setSt(r.state);
+      setMsg(r.reason);
+      onDone?.();
+    } catch (e) {
+      setMsg(`Cópia de teste não disparou: ${rotuloErro(e)}`);
+    } finally { setOcupado(false); void carregar(); }
+  };
+
+  const segundosJanela = st?.windowEndsAt
+    ? Math.max(0, Math.ceil((new Date(st.windowEndsAt).getTime() - agora) / 1000))
+    : 0;
+
+  return (
+    <section aria-label="Cópia de teste — sessões alternáveis"
+      className="rounded-lg border border-emerald-400/30 bg-emerald-400/[0.05] p-3">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <h3 className="text-xs font-black uppercase italic tracking-wide text-white">
+          Cópia de teste — sessões alternáveis
+        </h3>
+        <span className="rounded bg-emerald-400/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-emerald-200">
+          cópia · DEMO · teto USD 4
+        </span>
+        <span className={`ml-auto text-[11px] font-bold ${!st ? "text-zinc-500" : st.enabled ? "text-emerald-300" : "text-red-300"}`}>
+          {!st ? "verificando…" : st.enabled ? (st.running ? "ligada · rodando agora" : "ligada") : "desligada"}
+        </span>
+      </div>
+      <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+        Cópia fiel da <strong className="text-zinc-100">Bit Action (BTC/ETH)</strong> e da{" "}
+        <strong className="text-zinc-100">Sola Action (SOL)</strong>: mesma análise, checklist 7/7,
+        stop ≤ 1,5%, RR ≥ 1:2, guardas de risco, claim único, 2 contratos divididos e monitoramento
+        (parcial, break-even, trailing). Só na conta <strong className="text-zinc-100">DEMO</strong>
+        {st?.accountId ? <> ({st.accountId})</> : null} — a real nunca é tocada — com{" "}
+        <strong className="text-zinc-100">teto duro de USD 4 no total</strong> e interruptor próprio.
+        As estratégias originais ficam intactas, nas sessões normais.
+      </p>
+      <p className="mt-1 text-[11px] leading-relaxed text-amber-200/90">
+        SOL honesto: a Sola Action analisa e grava veredito na cópia, mas{" "}
+        <strong>não executa</strong> — SOL não existe na Deriv e a cópia não usa Binance
+        (para nunca tocar conta real). BTC e ETH executam na DEMO.
+      </p>
+
+      <div className="mt-2 flex items-center justify-between gap-3 rounded-md border border-white/10 bg-black/40 px-3 py-2.5">
+        <span className="text-xs">
+          <strong className="text-white">Interruptor da cópia</strong><br />
+          <span className="text-zinc-500">
+            {st?.enabled
+              ? "Ligada: analisa/executa na DEMO conforme o modo de sessão abaixo."
+              : "Desligada: nenhuma nova análise/execução da cópia (posição aberta segue gerenciada)."}
+          </span>
+        </span>
+        <button type="button" disabled={ocupado || !st}
+          onClick={() => void aplicar({ enabled: !st?.enabled }, st?.enabled ? "Cópia desligada com efeito imediato." : "Cópia ligada com efeito imediato.")}
+          aria-pressed={Boolean(st?.enabled)}
+          className={`flex-none rounded-lg px-3 py-2.5 text-[11px] font-black uppercase italic tracking-wide transition disabled:opacity-50 ${st?.enabled ? "border border-red-400/40 bg-red-500/10 text-red-200" : "bg-emerald-400 text-black hover:brightness-110"}`}>
+          {st?.enabled ? "Desligar cópia" : "Ligar cópia"}
+        </button>
+      </div>
+
+      <fieldset className="mt-2">
+        <legend className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          Modo de sessão da cópia (efeito imediato, registrado em log)
+        </legend>
+        <div className="grid grid-cols-1 gap-2 min-[520px]:grid-cols-3" role="radiogroup" aria-label="Modo de sessão da cópia">
+          {MODOS_COPIA.map(({ mode, titulo, detalhe }) => {
+            const ativo = st?.sessionMode === mode;
+            return (
+              <button key={mode} type="button" role="radio" aria-checked={ativo} disabled={ocupado || !st}
+                onClick={() => void aplicar({ sessionMode: mode }, `Modo da cópia: ${titulo} — valendo já.`)}
+                className={`rounded-lg border p-2.5 text-left transition disabled:opacity-50 ${ativo ? "border-emerald-400/70 bg-emerald-400/15 shadow-[0_0_14px_rgba(52,211,153,.25)]" : "border-white/10 bg-white/[0.03] hover:border-emerald-400/40"}`}>
+                <span className={`block text-xs font-black ${ativo ? "text-emerald-200" : "text-white"}`}>
+                  {ativo ? "● " : "○ "}{titulo}
+                </span>
+                <span className="mt-0.5 block text-[11px] leading-relaxed text-zinc-400">{detalhe}</span>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      {st && (
+        <p className="mt-2 text-[11px] leading-relaxed text-zinc-300" aria-live="polite">
+          Sessão da cópia agora:{" "}
+          <strong className={st.sessionOpen ? "text-emerald-300" : "text-zinc-400"}>
+            {st.sessionOpen ? "ABERTA" : "FECHADA"}
+          </strong>{" "}
+          — {st.sessionLabel}
+          {st.sessionMode === "janela-teste" && segundosJanela > 0 && (
+            <> · <strong className="tabular-nums text-emerald-200">fecha em {segundosJanela}s</strong></>
+          )}
+          {st.sessionMode === "janela-teste" && segundosJanela === 0 && (
+            <> · selecione “Janela de teste agora” de novo para rearmar ~1 min</>
+          )}
+        </p>
+      )}
+
+      <button type="button" onClick={() => void rodar()} disabled={ocupado || !st?.enabled}
+        className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-400 px-3 py-2.5 text-[11px] font-black uppercase italic tracking-wide text-black transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50">
+        {ocupado || st?.running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+        {st?.running ? "Cópia rodando agora (BTC → ETH → SOL)…" : "Rodar cópia agora (BTC → ETH → SOL, DEMO)"}
+      </button>
+      {msg && <p role="status" className="mt-1.5 text-[11px] leading-relaxed text-zinc-300">{msg}</p>}
+
+      {st && st.openPositions.length > 0 && (
+        <div className="mt-2">
+          <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Posições abertas da cópia (DEMO)</h4>
+          <ul className="space-y-1 text-[11px] tabular-nums text-amber-200">
+            {st.openPositions.map((pos) => (
+              <li key={String(pos.id)} className="rounded-md border border-white/10 bg-black/40 px-2 py-1.5">
+                #{pos.id ?? "—"} · {pos.direction.toUpperCase()} {pos.asset} · entrada {fmtNumero(pos.entry)}
+                {" · alvo 1 "}{fmtNumero(pos.tp1)}{" · alvo 2 "}{fmtNumero(pos.tp2)}
+                {pos.contractIds.length > 0 && <> · contratos {pos.contractIds.map((id) => `#${id}`).join(" e ")}</>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="mt-2">
+        <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Últimos vereditos da cópia</h4>
+        <ul className="space-y-1.5">
+          {["BTC", "ETH", "SOL"].map((asset) => {
+            const v = st?.lastVerdicts.find((x) => x.asset === asset);
+            const info = st?.assets.find((x) => x.asset === asset);
+            return (
+              <li key={asset} className="rounded-md border border-white/10 bg-black/40 p-2 text-xs leading-relaxed">
+                <span className="font-black text-white">{asset}</span>{" "}
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${info?.tradable ? "bg-emerald-400/20 text-emerald-200" : "bg-amber-400/20 text-amber-200"}`}>
+                  {info?.tradable ? "executa na DEMO" : "só análise"}
+                </span>{" "}
+                {v ? (
+                  <>
+                    <span className="font-bold text-cyan-200">{v.verdict || "—"}</span>
+                    <span className="text-zinc-500"> · {fmtHora(v.createdAt)} · sessão da cópia {v.sessionOpen ? "aberta" : "fechada"}</span>
+                    {v.summary && <span className="block text-zinc-300">{v.summary}</span>}
+                  </>
+                ) : <span className="text-zinc-500">sem veredito da cópia ainda — ligue e rode agora.</span>}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+
+      {logsCopia.length > 0 && (
+        <div className="mt-2">
+          <h4 className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Logs recentes da cópia</h4>
+          <div className="max-h-40 overflow-y-auto rounded-md border border-white/10 bg-black/60 p-2 font-mono text-[11px] leading-relaxed">
+            {logsCopia.map((l) => (
+              <p key={String(l.id)} className="whitespace-pre-wrap break-words">
+                <span className="text-zinc-600">{fmtHora(l.createdAt)}</span>{" "}
+                <span className="font-bold text-violet-300">[{l.asset}]</span>{" "}
+                <span className={classeNivel(l.level)}>{l.message}</span>
+              </p>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () => void }) {
+  const [aba, setAba] = useState<"originais" | "copia">("originais");
   const [ativo, setAtivo] = useState<StrategyAsset>("BTC");
   const [analisando, setAnalisando] = useState<StrategyAsset | null>(null);
   const [veredito, setVeredito] = useState<StrategyVerdict | null>(null);
@@ -282,6 +502,20 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3 text-sm text-zinc-200">
+      <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="Estratégias originais ou cópia de teste">
+        <button type="button" role="tab" aria-selected={aba === "originais"} onClick={() => setAba("originais")}
+          className={`rounded-lg px-3 py-2.5 text-xs font-black uppercase italic tracking-wide transition ${aba === "originais" ? "bg-[#00e5ff] text-black shadow-[0_0_18px_rgba(0,229,255,.45)]" : "border border-cyan-400/30 bg-cyan-400/10 text-cyan-100 hover:bg-cyan-400/20"}`}>
+          Bit Action · Sola Action
+        </button>
+        <button type="button" role="tab" aria-selected={aba === "copia"} onClick={() => setAba("copia")}
+          className={`rounded-lg px-3 py-2.5 text-xs font-black uppercase italic tracking-wide transition ${aba === "copia" ? "bg-emerald-400 text-black shadow-[0_0_18px_rgba(52,211,153,.4)]" : "border border-emerald-400/30 bg-emerald-400/10 text-emerald-100 hover:bg-emerald-400/20"}`}>
+          Cópia de teste — sessões alternáveis
+        </button>
+      </div>
+      {aba === "copia" ? (
+        <CopyTestCard onDone={() => { void carregarLogs(); void carregarEstado(); void carregarSaude(); onAnalyzeDone?.(); }} />
+      ) : (
+      <>
       <div className="flex items-start gap-2 rounded-lg border border-amber-400/30 bg-amber-400/10 p-2.5 text-xs leading-relaxed text-amber-100">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
         <p><strong>Execução automática, sem confirmação:</strong> quando o sinal valida no checklist, a ordem é enviada sozinha — na conta <strong>demo e na real</strong>. Confira capital, risco e a conta selecionada antes de ativar.</p>
@@ -370,6 +604,12 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
                 <dd className="font-bold text-white">
                   {saude.testStrategy
                     ? `${saude.testStrategy.enabled ? "ativada" : "desativada"}${saude.testStrategy.openManaged ? ` · prova aberta #${saude.testStrategy.openManaged.id ?? "—"}` : saude.testStrategy.lastManaged?.state === "closed" ? ` · última prova #${saude.testStrategy.lastManaged.id ?? "—"} encerrada` : ""}`
+                    : "—"}
+                </dd></div>
+              <div><dt className="text-zinc-500">Cópia de teste</dt>
+                <dd className="font-bold text-white">
+                  {saude.copyTest
+                    ? `${saude.copyTest.enabled ? "ligada" : "desligada"} · ${saude.copyTest.sessionModeLabel} · sessão ${saude.copyTest.sessionOpen ? "aberta" : "fechada"}${saude.copyTest.openPositions.length ? ` · ${saude.copyTest.openPositions.length} posição(ões) DEMO` : ""}`
                     : "—"}
                 </dd></div>
               <div><dt className="text-zinc-500">Conta selecionada</dt><dd className="truncate font-bold text-white">{saude.selectedAccountId || "—"}</dd></div>
@@ -611,6 +851,8 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
             ))}
         </div>
       </section>
+      </>
+      )}
     </div>
   );
 }

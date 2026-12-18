@@ -42,6 +42,19 @@
 //   selecionada se for real), stake fixo USD 4 (2x USD 2, x100), guarda
 //   de sessão desviada só nesta prova rotulada, toggle próprio
 //   (setTestStrategyEnabled). Ver testStrategy.ts.
+// - Cópia de teste — sessões alternáveis (18/12/2026): cópia fiel de Bit
+//   Action BTC/ETH e Sola Action SOL (mesma análise/checklist/estrutura),
+//   aba própria, modo de sessão alternável (normal 04-07/09:30-12/14-17
+//   BRT, janela de teste operável agora ~1min, sempre operável só na
+//   cópia), DEMO apenas em várias camadas, teto duro de stake USD 4,
+//   interruptor próprio (default desligada). SOL na cópia é só análise
+//   (não existe na Deriv; Binance não é usada p/ nunca tocar conta real).
+//   Originais intactas. Ver copyTest.ts.
+// - Análise robusta (18/12/2026, IA interna estourou 12x em sessão):
+//   timeout 45s + retry 30s com jitter, breaker POR SÍMBOLO, orçamento
+//   justo por tarefa, cache curto de candles entre original/cópia/retry,
+//   payload compacto medido e fallback determinístico gravado por ativo
+//   quando a análise pesada falha de vez (sem sinal, sem ordem).
 // - getAutomationHealth(userId): estado das rodadas/monitor/risco e
 //   últimos vereditos gravados, para diagnóstico sem ler log.
 // - getStrategyState(userId): guardas de risco do dia (máx. 5 operações,
@@ -81,16 +94,36 @@ import {
   ANALYSIS_RETRY_TIMEOUT_MS,
   ANALYSIS_ROUND_BUDGET_MS,
   ANALYSIS_TIMEOUT_MS,
-  AnalysisCircuitBreaker,
   FULL_CANDLE_LIMITS,
   LIGHT_CANDLE_LIMITS,
+  PerSymbolCircuitBreaker,
+  allocateTaskDeadlineMs,
+  buildFallbackVerdict,
   buildGuardVerdict,
   compactCandle,
+  compactPayloadBytes,
   deterministicBlockReasons,
   retryJitterMs,
   summarizeCandles,
   type CandleLimits,
 } from "./analysisGuard.js";
+import {
+  COPY_TEST_NAME,
+  COPY_TEST_STAKE_CAP_USD,
+  COPY_TEST_WINDOW_MS,
+  clampCopyStake,
+  copyAssetTradability,
+  copyGuardReasons,
+  copyModeFromKey,
+  copySessionModeLabel,
+  copySignalKey,
+  copyStrategyName,
+  evaluateCopySession,
+  isCopySessionMode,
+  isCopyTestPosition,
+  type CopySessionMode,
+  type CopySessionState,
+} from "./copyTest.js";
 import { planMonitorActions } from "./monitorOrder.js";
 import {
   TEST_STRATEGY_CLAIM_STALE_MS,
@@ -196,7 +229,17 @@ async function log(
 ): Promise<void> {
   console.log(`[terminal][${asset}][${level}] ${message}`);
   try {
-    await (logStrategy as AnyFn)(userId, asset, level, message);
+    // Teto de 3s na escrita do log (18/12/2026): banco lento não pode
+    // comer o timeout da análise (eram ~15 inserts sequenciais por
+    // ativo). A escrita abandonada pode concluir depois; o console já
+    // tem a linha na hora.
+    await Promise.race([
+      (logStrategy as AnyFn)(userId, asset, level, message),
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3000);
+        timer.unref?.();
+      }),
+    ]);
   } catch {
     // Log no banco é best-effort; nunca derrubar o engine por causa dele.
   }
@@ -363,14 +406,24 @@ const SP_DAY_START =
 
 export async function getStrategyState(
   userId: UserId,
-  options?: { testStrategy?: boolean },
+  options?: {
+    testStrategy?: boolean;
+    /** Cópia de teste: sessão avaliada pelo modo alternável da cópia. */
+    copyTestSession?: CopySessionState;
+  },
 ): Promise<StrategyState> {
   // Estratégia de Teste: só a guarda de sessão é desviada (prova rotulada
   // na DEMO) e o toggle próprio substitui o da automação; stake fixo não
   // depende de banca/capital. Risco do dia, pausa, limites, espelho e
   // guardas não verificáveis continuam barrando exatamente igual.
+  // Cópia de teste: a sessão é a do modo alternável (normal/janela de
+  // teste/sempre operável, só na cópia DEMO) e o interruptor próprio
+  // substitui o da automação; stake com teto não depende de banca.
+  // Risco do dia, pausa, limites, espelho e guardas não verificáveis
+  // continuam barrando exatamente igual nas duas.
   const testStrategy = options?.testStrategy === true;
-  const session = isSessionOpen(new Date());
+  const copyTest = options?.copyTestSession !== undefined;
+  const session = options?.copyTestSession ?? isSessionOpen(new Date());
   const reasons: string[] = [];
   let opsToday = 0;
   let lossesToday = 0;
@@ -457,8 +510,8 @@ export async function getStrategyState(
   }
 
   const settings = await loadSettings(userId);
-  if (!settings && !testStrategy) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
-  else if (settings && !settings.enabled && !testStrategy) reasons.push("automação desativada — ative nas configurações da estratégia");
+  if (!settings && !testStrategy && !copyTest) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
+  else if (settings && !settings.enabled && !testStrategy && !copyTest) reasons.push("automação desativada — ative nas configurações da estratégia");
 
   // Banca atual + limite de perda diária recomendado (3% da banca).
   // No manual, a base é o capital explícito; no automático, o saldo ao vivo
@@ -472,7 +525,7 @@ export async function getStrategyState(
       : settings.capital;
     const recommended = recommendedFromBankroll(bankroll, settings.riskPct);
     dailyLossLimit = recommended.dailyLossLimit;
-    if (!testStrategy && settings.autoConfig && recommended.status === "aguardando-banca") {
+    if (!testStrategy && !copyTest && settings.autoConfig && recommended.status === "aguardando-banca") {
       reasons.push("aguardando banca: conecte uma corretora com saldo na conta selecionada para a autoconfiguração dimensionar");
     }
     if (dailyLossLimit !== null && pnlToday <= -dailyLossLimit) {
@@ -482,7 +535,13 @@ export async function getStrategyState(
     }
   }
 
-  if (!session.open && !testStrategy) reasons.push("fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)");
+  if (!session.open && !testStrategy) {
+    reasons.push(
+      copyTest
+        ? `sessão da cópia fechada (${session.label})`
+        : "fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)",
+    );
+  }
   if (opsToday >= MAX_OPS_PER_DAY)
     reasons.push(`limite de ${MAX_OPS_PER_DAY} operações no dia atingido (${opsToday})`);
   if (lossesToday >= MAX_LOSSES_PER_DAY)
@@ -542,7 +601,33 @@ function closedOnly(candles: Candle[], intervalMs: number, now: Date): Candle[] 
   });
 }
 
+// Cache curto de candles (18/12/2026): original, cópia e retry da mesma
+// rodada reusam o mesmo payload compacto em vez de buscar 2-3x na rede —
+// menos contenção/timeout, mesma vela fechada para as duas estratégias.
+// TTL curto (30s) para o preço de referência não envelhecer.
+const candleCache = new Map<string, { atMs: number; value: TimeframeCandles }>();
+const CANDLE_CACHE_TTL_MS = 30_000;
+
 async function fetchCandles(
+  asset: AssetCode,
+  now: Date,
+  limits: CandleLimits = FULL_CANDLE_LIMITS,
+): Promise<TimeframeCandles> {
+  const cacheKey = `${asset}|${limits.h4},${limits.h1},${limits.m15},${limits.m5},${limits.m1}`;
+  const cached = candleCache.get(cacheKey);
+  if (cached && now.getTime() - cached.atMs <= CANDLE_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const fresh = await fetchCandlesUncached(asset, now, limits);
+  // Só cacheia payload utilizável (algum timeframe com velas); falha de
+  // rede não fica grudada no cache envenenando o retry.
+  if (fresh.h4.length + fresh.h1.length + fresh.m15.length + fresh.m5.length > 0) {
+    candleCache.set(cacheKey, { atMs: now.getTime(), value: fresh });
+  }
+  return fresh;
+}
+
+async function fetchCandlesUncached(
   asset: AssetCode,
   now: Date,
   limits: CandleLimits = FULL_CANDLE_LIMITS,
@@ -637,7 +722,12 @@ async function executeOnDeriv(
   cred: DerivCredential,
   signal: Signal,
   stake: number,
-  options?: { forcedAccountId?: string; fixedMultiplier?: number },
+  options?: {
+    forcedAccountId?: string;
+    fixedMultiplier?: number;
+    /** Rótulo da trava DEMO (Estratégia de Teste / cópia de teste). */
+    demoOnlyLabel?: string;
+  },
 ): Promise<ExecutionOutcome> {
   const symbol = derivSymbol(signal.asset);
   if (!symbol) throw new Error(`${signal.asset} não existe na Deriv`);
@@ -648,7 +738,7 @@ async function executeOnDeriv(
   if (!accountId) throw new Error("conta Deriv não resolvida a partir da credencial");
   if (options?.forcedAccountId && !isDemoAccountId(accountId)) {
     throw new Error(
-      `${TEST_STRATEGY_NAME} recusada fora da conta DEMO: conta alvo ${accountId} não é demo. A conta real nunca é tocada por ela.`,
+      `${options.demoOnlyLabel ?? TEST_STRATEGY_NAME} recusada fora da conta DEMO: conta alvo ${accountId} não é demo. A conta real nunca é tocada por ela.`,
     );
   }
 
@@ -841,20 +931,35 @@ async function executeSignal(
   signal: Signal,
   settings: StrategySettingsRow,
   isAbandoned?: () => boolean,
-  options?: { testStrategy?: boolean; forcedAccountId?: string },
+  options?: { testStrategy?: boolean; copyTest?: boolean; forcedAccountId?: string },
 ): Promise<ExecuteSignalResult> {
   const asset = signal.asset;
   const testStrategy = options?.testStrategy === true;
+  const copyTest = options?.copyTest === true;
+  // Trava DEMO em camadas (prova e cópia): sem Binance, conta demo
+  // forçada e reconferida aqui e de novo em executeOnDeriv/monitor.
+  const demoOnly = testStrategy || copyTest;
+  const demoLabel = copyTest ? COPY_TEST_NAME : TEST_STRATEGY_NAME;
   const derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
-  const binanceCred = testStrategy ? null : await loadBinanceCredential(userId);
+  const binanceCred = demoOnly ? null : await loadBinanceCredential(userId);
 
-  if (testStrategy && !derivCred) {
-    const reason = `${TEST_STRATEGY_NAME} não disparou: Deriv não conectada — a prova só roda na conta DEMO da Deriv, sem fallback. Nenhuma ordem enviada.`;
+  if (copyTest && asset === "SOL") {
+    const reason = `${COPY_TEST_NAME} não executa SOL: ${copyAssetTradability("SOL").reason} Nenhuma ordem enviada.`;
     await log(userId, asset, "warn", reason);
     return notExecuted(reason);
   }
-  if (testStrategy && !options?.forcedAccountId) {
-    const reason = `${TEST_STRATEGY_NAME} não disparou: conta DEMO não resolvida — nenhuma ordem enviada.`;
+  if (demoOnly && !derivCred) {
+    const reason = `${demoLabel} não disparou: Deriv não conectada — só roda na conta DEMO da Deriv, sem fallback. Nenhuma ordem enviada.`;
+    await log(userId, asset, "warn", reason);
+    return notExecuted(reason);
+  }
+  if (demoOnly && !options?.forcedAccountId) {
+    const reason = `${demoLabel} não disparou: conta DEMO não resolvida — nenhuma ordem enviada.`;
+    await log(userId, asset, "error", reason);
+    return notExecuted(reason);
+  }
+  if (demoOnly && !isDemoAccountId(options?.forcedAccountId)) {
+    const reason = `${demoLabel} recusada fora da conta DEMO: conta alvo ${options?.forcedAccountId} não é demo. A conta real nunca é tocada. Nenhuma ordem enviada.`;
     await log(userId, asset, "error", reason);
     return notExecuted(reason);
   }
@@ -869,7 +974,14 @@ async function executeSignal(
 
   let stake: number;
   let capitalLabel: string;
-  if (testStrategy) {
+  if (copyTest) {
+    // Cópia: teto duro minúsculo, nunca % da banca/autoconfiguração. O
+    // multiplicador segue a regra original (stop consome ~o stake da
+    // metade) — mesma estrutura da Bit Action, só o tamanho é de teste.
+    stake = clampCopyStake(COPY_TEST_STAKE_CAP_USD);
+    capitalLabel = `stake com TETO de USD ${stake.toFixed(2)} no total (2 contratos de USD ${(stake / 2).toFixed(2)}), conta DEMO ${options?.forcedAccountId} (conta real intocada)`;
+    await log(userId, asset, "info", `${COPY_TEST_NAME}: ${capitalLabel}.`);
+  } else if (testStrategy) {
     // Stake fixo da prova: nunca % da banca, nunca autoconfiguração.
     stake = TEST_STRATEGY_STAKE_TOTAL;
     capitalLabel = `stake FIXO USD ${stake.toFixed(2)} em 2 contratos de USD ${TEST_STRATEGY_HALF_STAKE.toFixed(2)} x${TEST_STRATEGY_MULTIPLIER}, conta DEMO ${options?.forcedAccountId} (conta real intocada)`;
@@ -955,9 +1067,11 @@ async function executeSignal(
   }
 
   await log(userId, asset, "signal",
-    testStrategy
-      ? `EXECUÇÃO AUTOMÁTICA ${TEST_STRATEGY_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação — prova da estrutura autônoma, conta real intocada): ${signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing) + fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min. Enviando proposal + buy dos dois contratos…`
-      : `EXECUTANDO AUTOMATICAMENTE (sem confirmação): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} stake ${stake} (${capitalLabel}) via ${derivCred ? "Deriv" : "Binance"}`);
+    copyTest
+      ? `EXECUÇÃO AUTOMÁTICA ${COPY_TEST_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação, conta real intocada): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da estratégia original: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing). Enviando proposal + buy dos dois contratos…`
+      : testStrategy
+        ? `EXECUÇÃO AUTOMÁTICA ${TEST_STRATEGY_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação — prova da estrutura autônoma, conta real intocada): ${signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing) + fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min. Enviando proposal + buy dos dois contratos…`
+        : `EXECUTANDO AUTOMATICAMENTE (sem confirmação): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} stake ${stake} (${capitalLabel}) via ${derivCred ? "Deriv" : "Binance"}`);
 
   // Grava posição gerenciada + operações divididas (uma por contrato na
   // Deriv, como no interno; Binance é uma ordem só). Usado também na
@@ -1005,6 +1119,7 @@ async function executeSignal(
             contractIds: outcome.contractIds,
             multiplier: outcome.multiplier,
             testStrategy,
+            copyTest,
             reason: signal.reason,
           },
         });
@@ -1020,25 +1135,30 @@ async function executeSignal(
   try {
     const outcome = derivCred
       ? await executeOnDeriv(userId, derivCred, signal, stake, {
-          forcedAccountId: testStrategy ? options?.forcedAccountId : undefined,
+          forcedAccountId: demoOnly ? options?.forcedAccountId : undefined,
           fixedMultiplier: testStrategy ? TEST_STRATEGY_MULTIPLIER : undefined,
+          demoOnlyLabel: demoOnly ? demoLabel : undefined,
         })
       : await executeOnBinance(binanceCred as BinanceCredential, signal, stake);
 
     const { positionId, operationIds } = await recordOutcome(outcome);
     await log(userId, asset, "signal",
-      testStrategy
-        ? `${TEST_STRATEGY_NAME} ABRIU na DEMO pela estrutura autônoma: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`
-        : `execução concluída via ${outcome.broker}: ${outcome.detail}`);
+      copyTest
+        ? `${COPY_TEST_NAME} ABRIU na DEMO pela mesma estrutura da original: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1 e trailing.`
+        : testStrategy
+          ? `${TEST_STRATEGY_NAME} ABRIU na DEMO pela estrutura autônoma: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`
+          : `execução concluída via ${outcome.broker}: ${outcome.detail}`);
     return {
       executed: true,
       contractIds: outcome.contractIds,
       operationIds,
       positionId,
       accountId: outcome.accountId,
-      reason: testStrategy
-        ? `${TEST_STRATEGY_NAME} disparada na DEMO pela mesma estrutura autônoma`
-        : "execução disparada",
+      reason: copyTest
+        ? `${COPY_TEST_NAME} disparada na DEMO pela mesma estrutura da original`
+        : testStrategy
+          ? `${TEST_STRATEGY_NAME} disparada na DEMO pela mesma estrutura autônoma`
+          : "execução disparada",
     };
   } catch (error) {
     // O claim permanece: o mesmo sinal não será reexecutado (anti-duplicação
@@ -1183,6 +1303,7 @@ async function guardVerdictAnalysis(
   now: Date,
   blockReasons: string[],
   abandoned: () => boolean,
+  sessionOpenOverride?: boolean,
 ): Promise<AnalysisResult> {
   const session = isSessionOpen(now);
   let summary;
@@ -1194,9 +1315,10 @@ async function guardVerdictAnalysis(
   }
   const analysis = buildGuardVerdict({
     asset,
-    sessionOpen: session.open,
+    sessionOpen: sessionOpenOverride ?? session.open,
     blockReasons,
     summary,
+    strategyOverride: strategy,
   });
   if (abandoned()) {
     console.warn(`[terminal][${asset}] tentativa abandonada descartada antes de gravar/executar`);
@@ -1305,7 +1427,7 @@ export async function analyzeAsset(
     (c) => Number.isFinite(c.volume) && c.volume > 0,
   );
   await log(userId, asset, "info",
-    `${strategy} ${asset}: fonte ${candles.source}; candles fechados 4H=${candles.h4.length} 1H=${candles.h1.length} 15M=${candles.m15.length} 5M=${candles.m5.length} 1M=${candles.m1.length}; preço ${fmt(analysis.price)}`);
+    `${strategy} ${asset}: fonte ${candles.source}; candles fechados 4H=${candles.h4.length} 1H=${candles.h1.length} 15M=${candles.m15.length} 5M=${candles.m5.length} 1M=${candles.m1.length}; payload compacto ~${Math.round(compactPayloadBytes(candles) / 1024)} KB; preço ${fmt(analysis.price)}`);
   await log(userId, asset, "info", `volume disponível na fonte: ${volumeAvailable ? "SIM" : "NÃO"}`);
   await log(userId, asset, "info",
     `sessão: ${session.open ? `ABERTA (${session.label}, fecha em ${session.minutesToClose} min)` : "FECHADA (fora de 04h–07h, 09h30–12h, 14h–17h Brasília)"}`);
@@ -1646,6 +1768,23 @@ export async function runTestStrategy(userId: UserId): Promise<TestStrategyRun> 
   let managedCreated = false;
   try {
     // Conta DEMO da credencial, nunca a selecionada se for real.
+    try {
+      const openRows = await query<Row>(
+        `SELECT id FROM terminal_positions
+          WHERE user_id = $1 AND status = 'open' AND asset = $2 AND strategy LIKE $3
+          LIMIT 1`,
+        [userId, asset, `${COPY_TEST_NAME}%`],
+      );
+      if (openRows && openRows.length > 0) {
+        await log(userId, asset, "warn",
+          `${COPY_TEST_NAME} já tem posição DEMO aberta em ${asset} (#${pickNumber(asRecord(openRows[0]), ["id"]) ?? "—"}) — sinal não empilha, nenhuma ordem nova enviada`);
+        return false;
+      }
+    } catch (error) {
+      await log(userId, asset, "error",
+        `${COPY_TEST_NAME} não disparou: não foi possível verificar posição aberta da cópia (${error instanceof Error ? error.message : "erro"}) — nenhuma ordem enviada`);
+      return false;
+    }
     const cred = await loadDerivCredential(userId);
     const demo = pickDemoAccount(cred?.accounts);
     if (!cred || !demo) {
@@ -1781,6 +1920,493 @@ export async function runTestStrategy(userId: UserId): Promise<TestStrategyRun> 
     return finish({ status: "falhou", reason });
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cópia de teste — sessões alternáveis (18/12/2026): cópia fiel de Bit
+// Action BTC/ETH e Sola Action SOL na MESMA estrutura (analyzeTimeframes
+// com checklist 7/7/stop/RR idênticos -> guardas de risco -> claim ->
+// 2 contratos -> posição gerenciada -> monitor). Só mudam: modo de
+// sessão alternável (normal / janela de teste ~1min / sempre operável,
+// só na cópia), DEMO forçada em camadas, teto duro de stake USD 4 e
+// interruptor próprio (default desligada). SOL só analisa (sem Deriv,
+// sem Binance na cópia). Originais nunca leem esta configuração.
+// ---------------------------------------------------------------------------
+
+export interface CopyTestVerdict {
+  asset: string;
+  strategy: string | null;
+  verdict: string | null;
+  summary: string | null;
+  sessionOpen: boolean;
+  createdAt: string | null;
+}
+
+export interface CopyTestOpenPosition {
+  id: number | null;
+  asset: string;
+  direction: string;
+  entry: number | null;
+  tp1: number | null;
+  tp2: number | null;
+  contractIds: string[];
+  openedAt: string | null;
+}
+
+export interface CopyTestState {
+  name: string;
+  enabled: boolean;
+  sessionMode: CopySessionMode;
+  sessionModeLabel: string;
+  sessionOpen: boolean;
+  sessionLabel: string;
+  windowEndsAt: string | null;
+  windowSecondsRemaining: number;
+  /** Conta DEMO que a cópia usaria (null = sem demo na credencial). */
+  accountId: string | null;
+  stakeCapUsd: number;
+  running: boolean;
+  assets: ReturnType<typeof copyAssetTradability>[];
+  openPositions: CopyTestOpenPosition[];
+  lastVerdicts: CopyTestVerdict[];
+  updatedAt: string | null;
+}
+
+interface CopyConfig {
+  enabled: boolean;
+  sessionMode: CopySessionMode;
+  windowEndsAtMs: number | null;
+  updatedAt: string | null;
+}
+
+const copyRunningUsers = new Set<string>();
+
+async function loadCopyConfig(userId: UserId): Promise<CopyConfig> {
+  const fallback: CopyConfig = {
+    enabled: false,
+    sessionMode: "normal",
+    windowEndsAtMs: null,
+    updatedAt: null,
+  };
+  if (!terminalDbAvailable()) return fallback;
+  try {
+    await ensureTerminalTables();
+    const rows = await query<Row>(
+      "SELECT enabled, session_mode, window_ends_at, updated_at FROM terminal_copy_test_strategy WHERE user_id = $1 LIMIT 1",
+      [userId],
+    );
+    if (!rows || rows.length === 0) return fallback;
+    const row = asRecord(rows[0]);
+    const windowRaw = row.window_ends_at;
+    const windowMs =
+      windowRaw instanceof Date
+        ? windowRaw.getTime()
+        : Date.parse(String(windowRaw ?? ""));
+    return {
+      enabled: pickBool(row, ["enabled"]) ?? false,
+      sessionMode: isCopySessionMode(row.session_mode) ? row.session_mode : "normal",
+      windowEndsAtMs: Number.isFinite(windowMs) ? windowMs : null,
+      updatedAt: dateValueToIso(row.updated_at),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getCopyTestState(userId: UserId): Promise<CopyTestState> {
+  const config = await loadCopyConfig(userId);
+  const session = evaluateCopySession({
+    mode: config.sessionMode,
+    windowEndsAtMs: config.windowEndsAtMs,
+  });
+  const cred = await loadDerivCredential(userId).catch(() => null);
+  const demo = pickDemoAccount(cred?.accounts);
+
+  let openPositions: CopyTestOpenPosition[] = [];
+  let lastVerdicts: CopyTestVerdict[] = [];
+  if (terminalDbAvailable()) {
+    try {
+      await ensureTerminalTables();
+      const rows = await query<Row>(
+        `SELECT * FROM terminal_positions
+          WHERE user_id = $1 AND status = 'open' AND strategy LIKE $2
+          ORDER BY opened_at DESC, id DESC LIMIT 10`,
+        [userId, `${COPY_TEST_NAME}%`],
+      );
+      openPositions = (rows ?? []).map((raw) => {
+        const row = asRecord(raw);
+        const pos = rowToPosition(row);
+        return {
+          id: pickNumber(row, ["id"]),
+          asset: pickString(row, ["asset"]) ?? pos?.asset ?? "—",
+          direction: pos?.direction ?? "buy",
+          entry: pos?.entryPrice ?? null,
+          tp1: pos?.tp1Price ?? null,
+          tp2: pos?.tp2Price ?? null,
+          contractIds: pos?.contractIds ?? [],
+          openedAt: dateValueToIso(row.opened_at),
+        };
+      });
+    } catch {
+      openPositions = [];
+    }
+    try {
+      const rows = await query<Row>(
+        `SELECT DISTINCT ON (asset)
+                asset, strategy, verdict, summary, session_open, created_at
+           FROM terminal_strategy_analyses
+          WHERE user_id = $1 AND strategy LIKE $2
+          ORDER BY asset, created_at DESC, id DESC`,
+        [userId, `${COPY_TEST_NAME}%`],
+      );
+      lastVerdicts = (rows ?? []).map((raw) => {
+        const row = asRecord(raw);
+        return {
+          asset: pickString(row, ["asset"]) ?? "—",
+          strategy: pickString(row, ["strategy"]),
+          verdict: pickString(row, ["verdict"]),
+          summary: pickString(row, ["summary"]),
+          sessionOpen: pickBool(row, ["session_open"]) ?? false,
+          createdAt: dateValueToIso(row.created_at),
+        };
+      });
+    } catch {
+      lastVerdicts = [];
+    }
+  }
+
+  return {
+    name: COPY_TEST_NAME,
+    enabled: config.enabled,
+    sessionMode: config.sessionMode,
+    sessionModeLabel: copySessionModeLabel(config.sessionMode),
+    sessionOpen: session.open,
+    sessionLabel: session.label,
+    windowEndsAt: session.windowEndsAt,
+    windowSecondsRemaining: session.windowSecondsRemaining,
+    accountId: demo?.id ?? null,
+    stakeCapUsd: COPY_TEST_STAKE_CAP_USD,
+    running: copyRunningUsers.has(String(userId)),
+    assets: ASSETS.map((asset) => copyAssetTradability(asset)),
+    openPositions,
+    lastVerdicts,
+    updatedAt: config.updatedAt,
+  };
+}
+
+/**
+ * Alterna interruptor/modo da cópia com efeito IMEDIATO (próxima análise
+ * já lê daqui; a rota dispara uma rodada da cópia na hora quando ligada)
+ * e LOG visível de cada troca. Selecionar "janela-teste" (re)arma a
+ * janela operável agora por ~1 minuto a partir deste instante.
+ */
+export async function setCopyTestConfig(
+  userId: UserId,
+  input: { enabled?: boolean; sessionMode?: CopySessionMode },
+): Promise<CopyTestState> {
+  await ensureTerminalTables();
+  const current = await loadCopyConfig(userId);
+  const enabled = input.enabled ?? current.enabled;
+  const sessionMode = input.sessionMode ?? current.sessionMode;
+  const windowEndsAtMs =
+    sessionMode === "janela-teste"
+      ? input.sessionMode === "janela-teste"
+        ? Date.now() + COPY_TEST_WINDOW_MS
+        : current.windowEndsAtMs
+      : null;
+  await query(
+    `INSERT INTO terminal_copy_test_strategy (user_id, enabled, session_mode, window_ends_at, updated_at)
+     VALUES ($1, $2, $3, $4, now())
+     ON CONFLICT (user_id) DO UPDATE SET
+       enabled = EXCLUDED.enabled,
+       session_mode = EXCLUDED.session_mode,
+       window_ends_at = EXCLUDED.window_ends_at,
+       updated_at = now()`,
+    [
+      userId,
+      enabled,
+      sessionMode,
+      windowEndsAtMs === null ? null : new Date(windowEndsAtMs).toISOString(),
+    ],
+  );
+  const session = evaluateCopySession({ mode: sessionMode, windowEndsAtMs });
+  await log(userId, "BTC", "warn",
+    `${COPY_TEST_NAME}: configuração alterada com efeito imediato — ` +
+      `${enabled ? "LIGADA" : "DESLIGADA (interruptor próprio; nenhuma nova análise/execução da cópia, posição já aberta segue gerenciada)"}; ` +
+      `modo de sessão: ${copySessionModeLabel(sessionMode)}; sessão da cópia agora: ${session.open ? "ABERTA" : "FECHADA"} (${session.label}). ` +
+      `DEMO apenas, teto de stake USD ${COPY_TEST_STAKE_CAP_USD.toFixed(2)} no total, conta real intocada, estratégias originais inalteradas.`);
+  return getCopyTestState(userId);
+}
+
+export interface AnalyzeCopyOptions {
+  isAbandoned?: () => boolean;
+  guardBlockReasons?: string[];
+  circuitBreakerReason?: string;
+}
+
+/**
+ * Análise de um ativo na CÓPIA: mesma analyzeTimeframes/checklist da
+ * original (só a sessão vem do modo alternável), mesmas guardas de
+ * risco do dia, execução DEMO com teto. SOL grava veredito e não executa.
+ */
+export async function analyzeCopyAsset(
+  userId: UserId,
+  assetInput: string,
+  options: AnalyzeCopyOptions = {},
+): Promise<AnalysisResult | null> {
+  const asset = normalizeAsset(assetInput);
+  if (!asset) return null;
+  const strategy = copyStrategyName(asset);
+  const now = new Date();
+  const abandoned = (): boolean => options.isAbandoned?.() === true;
+
+  const config = await loadCopyConfig(userId);
+  if (!config.enabled) {
+    await log(userId, asset, "warn",
+      `${COPY_TEST_NAME} DESLIGADA — análise da cópia não disparou (interruptor próprio). Nenhuma ordem enviada.`);
+    return null;
+  }
+  const session = evaluateCopySession({
+    mode: config.sessionMode,
+    windowEndsAtMs: config.windowEndsAtMs,
+    now,
+  });
+
+  // Pré-checagem determinística antes da análise pesada (igual à original).
+  let blockReasons = options.guardBlockReasons;
+  if (blockReasons === undefined) {
+    try {
+      const state = await Promise.race([
+        getStrategyState(userId, { copyTestSession: session }),
+        new Promise<never>((_resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("timeout de 20s lendo guardas de risco")),
+            20 * 1000,
+          );
+          timer.unref?.();
+        }),
+      ]);
+      blockReasons = deterministicBlockReasons(state, {
+        maxOpsPerDay: MAX_OPS_PER_DAY,
+        maxLossesPerDay: MAX_LOSSES_PER_DAY,
+      });
+    } catch (error) {
+      blockReasons = [
+        `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+      ];
+    }
+  }
+  // Modo alternado para aberto depois da leitura da rodada: guardas
+  // recomputadas na hora (efeito imediato do toggle, sem esperar rodada).
+  if (
+    session.open &&
+    blockReasons.some((r) => r.includes("sessão da cópia fechada"))
+  ) {
+    blockReasons = undefined;
+    try {
+      const state = await getStrategyState(userId, { copyTestSession: session });
+      blockReasons = deterministicBlockReasons(state, {
+        maxOpsPerDay: MAX_OPS_PER_DAY,
+        maxLossesPerDay: MAX_LOSSES_PER_DAY,
+      });
+    } catch (error) {
+      blockReasons = [
+        `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+      ];
+    }
+  }
+  // Janela de teste pode ter expirado entre a leitura da rodada e agora.
+  if (!session.open && !blockReasons.some((r) => r.includes("sessão da cópia"))) {
+    blockReasons = [...blockReasons, `sessão da cópia fechada (${session.label})`];
+  }
+  const skipReasons = [
+    ...blockReasons,
+    ...(options.circuitBreakerReason ? [options.circuitBreakerReason] : []),
+  ];
+  if (skipReasons.length > 0) {
+    return guardVerdictAnalysis(
+      userId, asset, strategy, now, skipReasons, abandoned, session.open,
+    );
+  }
+
+  let candles: TimeframeCandles;
+  try {
+    candles = await fetchCandles(asset, now);
+  } catch (error) {
+    await log(userId, asset, "error",
+      `${COPY_TEST_NAME}: falha ao buscar candles (${error instanceof Error ? error.message : "erro"}) — análise da cópia abortada neste ciclo`);
+    return null;
+  }
+
+  const analysis = analyzeTimeframes({
+    h4: candles.h4,
+    h1: candles.h1,
+    m15: candles.m15,
+    m5: candles.m5,
+    m1: candles.m1,
+    asset,
+    now,
+    sessionOverride: session,
+  });
+  // Rotula como cópia sem tocar na lógica: estratégia, chave de claim
+  // (independente da original) e motivo carregam modo/DEMO/teto.
+  analysis.strategy = strategy;
+  analysis.summary =
+    `[${COPY_TEST_NAME} · ${copySessionModeLabel(config.sessionMode)} · DEMO · teto USD ${COPY_TEST_STAKE_CAP_USD.toFixed(2)}] ` +
+    analysis.summary;
+  if (analysis.signal) {
+    analysis.signal = {
+      ...analysis.signal,
+      strategy,
+      signalKey: copySignalKey(analysis.signal.signalKey, config.sessionMode),
+      reason:
+        `[${COPY_TEST_NAME} · ${copySessionModeLabel(config.sessionMode)} · conta DEMO · teto USD ${COPY_TEST_STAKE_CAP_USD.toFixed(2)}] ` +
+        analysis.signal.reason,
+    };
+  }
+
+  if (abandoned()) {
+    console.warn(`[terminal][${asset}] tentativa da cópia abandonada descartada antes de gravar/executar`);
+    return analysis;
+  }
+
+  await log(userId, asset, "info",
+    `${strategy}: fonte ${candles.source}; candles fechados 4H=${candles.h4.length} 1H=${candles.h1.length} 15M=${candles.m15.length} 5M=${candles.m5.length} 1M=${candles.m1.length}; payload compacto ~${Math.round(compactPayloadBytes(candles) / 1024)} KB; preço ${fmt(analysis.price)}`);
+  await log(userId, asset, "info",
+    `sessão da cópia: ${session.open ? `ABERTA (${session.label})` : `FECHADA (${session.label})`} — modo ${copySessionModeLabel(config.sessionMode)}; original segue nas sessões normais`);
+  await log(userId, asset, "info", `viés: ${analysis.bias ?? "neutro"} — ${analysis.summary}`);
+  for (const item of analysis.checklist) {
+    await log(userId, asset, "info",
+      `checklist cópia [${item.ok ? "SIM" : "NÃO"}] ${item.label} — ${item.detail}`);
+  }
+  if (analysis.signal) {
+    await log(userId, asset, "signal", `SINAL CÓPIA: ${analysis.signal.reason}`);
+  } else {
+    await log(userId, asset, "info",
+      `sem sinal na cópia: ${analysis.missingTrigger ?? analysis.verdict}`);
+  }
+  if (abandoned()) return analysis;
+  await storeAnalysis(userId, asset, strategy, analysis);
+
+  const signal = analysis.signal;
+  if (!signal) {
+    await log(userId, asset, "info",
+      `resultado final cópia: ${analysis.verdict} — nenhuma ordem enviada`);
+    return analysis;
+  }
+
+  const tradability = copyAssetTradability(asset);
+  if (!tradability.tradable) {
+    await log(userId, asset, "warn",
+      `sinal válido na cópia SEM execução: ${tradability.reason}`);
+    return analysis;
+  }
+  if (abandoned()) return analysis;
+
+  // Guardas frescas + sessão da cópia ainda aberta + conta DEMO, tudo
+  // reconferido dentro da trava de execução (janela de ~1min pode
+  // expirar entre o sinal e a ordem: expirada = sem ordem).
+  const settings =
+    (await loadSettings(userId)) ??
+    { capital: null, riskPct: 1, autoConfig: true, enabled: true };
+  const executed = await withUserExecutionLock(userId, async () => {
+    if (abandoned()) {
+      await log(userId, asset, "warn",
+        `${COPY_TEST_NAME}: execução abortada — tentativa abandonada por timeout/rodada substituída, nenhuma ordem enviada`);
+      return false;
+    }
+    const freshConfig = await loadCopyConfig(userId);
+    if (!freshConfig.enabled) {
+      await log(userId, asset, "warn",
+        `${COPY_TEST_NAME} desligada durante a análise — sinal não executado, nenhuma ordem enviada`);
+      return false;
+    }
+    const freshSession = evaluateCopySession({
+      mode: freshConfig.sessionMode,
+      windowEndsAtMs: freshConfig.windowEndsAtMs,
+    });
+    if (!freshSession.open) {
+      await log(userId, asset, "warn",
+        `${COPY_TEST_NAME}: sessão da cópia fechou antes da ordem (${freshSession.label}) — sinal não executado, nenhuma ordem enviada`);
+      return false;
+    }
+    const freshState = await getStrategyState(userId, {
+      copyTestSession: freshSession,
+    });
+    if (!freshState.canTrade) {
+      await log(userId, asset, "warn",
+        `sinal da cópia BLOQUEADO pelas guardas: ${freshState.reasons.join("; ")}`);
+      return false;
+    }
+    const cred = await loadDerivCredential(userId);
+    const demo = pickDemoAccount(cred?.accounts);
+    const guardReasons = copyGuardReasons(signal, demo?.id ?? null);
+    if (!cred || !demo || guardReasons.length > 0) {
+      await log(userId, asset, "error",
+        `${COPY_TEST_NAME} não disparou: ${guardReasons.join(" ") || "nenhuma conta DEMO na credencial Deriv"} Nenhuma ordem enviada.`);
+      return false;
+    }
+    return (
+      await executeSignal(userId, signal, settings, options.isAbandoned, {
+        copyTest: true,
+        forcedAccountId: demo.id,
+      })
+    ).executed;
+  });
+  await log(userId, asset, executed ? "signal" : "warn",
+    `resultado final cópia: ${executed ? "SINAL EXECUTADO NA DEMO (teto USD " + COPY_TEST_STAKE_CAP_USD.toFixed(2) + ")" : "sinal não executado (ver motivo acima)"}`);
+  return analysis;
+}
+
+export interface CopyTestRun {
+  ok: boolean;
+  started: boolean;
+  reason: string;
+  state: CopyTestState;
+}
+
+/**
+ * Dispara uma rodada da cópia AGORA (BTC -> ETH -> SOL em sequência, com
+ * timeout/retry/breaker por símbolo e fallback determinístico — mesmo
+ * caminho robusto da rodada automática). Retorna na hora com o estado;
+ * a rodada roda em segundo plano e os vereditos/logs aparecem na aba.
+ * É o que torna a janela de teste de ~1min operável de verdade.
+ */
+export async function startCopyTestRun(
+  userId: UserId,
+  asset?: AssetCode,
+): Promise<CopyTestRun> {
+  const state = await getCopyTestState(userId);
+  if (!state.enabled) {
+    const reason = `${COPY_TEST_NAME} DESLIGADA — ligue o interruptor da cópia para rodar. Nenhuma ordem enviada.`;
+    await log(userId, asset ?? "BTC", "warn", reason);
+    return { ok: false, started: false, reason, state };
+  }
+  const key = String(userId);
+  if (copyRunningUsers.has(key)) {
+    return {
+      ok: true,
+      started: false,
+      reason: `${COPY_TEST_NAME} já está rodando — acompanhe os vereditos/logs na aba.`,
+      state,
+    };
+  }
+  const assets = asset ? [asset] : ASSETS;
+  const reason =
+    `${COPY_TEST_NAME} rodando agora (${assets.join(" -> ")}), modo ${state.sessionModeLabel}, ` +
+    `sessão da cópia ${state.sessionOpen ? "ABERTA" : "FECHADA"} (${state.sessionLabel}), ` +
+    `DEMO apenas, teto USD ${COPY_TEST_STAKE_CAP_USD.toFixed(2)}.`;
+  await log(userId, assets[0], "warn", reason);
+  void runCopyAssets(userId, assets, {
+    roundDeadlineMs:
+      Date.now() + assets.length * (ANALYSIS_TIMEOUT_MS + ANALYSIS_RETRY_TIMEOUT_MS + 5000),
+    generation: analysisRoundGeneration,
+    manual: true,
+  }).catch((error) => {
+    console.error("[terminal] erro na rodada manual da cópia:", error instanceof Error ? error.message : error);
+  });
+  return { ok: true, started: true, reason, state: await getCopyTestState(userId) };
+}
+
 
 // ---------------------------------------------------------------------------
 // Monitoramento de posições abertas
@@ -1978,6 +2604,14 @@ async function closePositionFraction(
   riskDistanceOverride?: number,
 ): Promise<boolean> {
   try {
+    if (
+      (isCopyTestPosition(pos) || isTestStrategyPosition(pos)) &&
+      pos.broker !== "deriv"
+    ) {
+      throw new Error(
+        "posição DEMO de teste/cópia fora da Deriv — fechamento recusado, Binance nunca é usada por ela",
+      );
+    }
     if (pos.broker === "deriv") {
       const cred = await loadDerivCredential(pos.userId);
       if (!cred) throw new Error("credencial Deriv não encontrada para fechar posição");
@@ -1985,9 +2619,14 @@ async function closePositionFraction(
       // demo/real no painel não pode mandar o sell para a conta errada).
       // Prova de teste: só fecha com account_id DEMO gravado — sem ele
       // ou com conta real, recusa em vez de tocar a conta real.
-      if (isTestStrategyPosition(pos) && !isDemoAccountId(pos.accountId)) {
+      const demoOnlyLabel = isCopyTestPosition(pos)
+        ? COPY_TEST_NAME
+        : isTestStrategyPosition(pos)
+          ? TEST_STRATEGY_NAME
+          : null;
+      if (demoOnlyLabel && !isDemoAccountId(pos.accountId)) {
         throw new Error(
-          `${TEST_STRATEGY_NAME}: fechamento recusado — posição sem conta DEMO gravada (${pos.accountId ?? "sem account_id"}); a conta real nunca é tocada pela prova.`,
+          `${demoOnlyLabel}: fechamento recusado — posição sem conta DEMO gravada (${pos.accountId ?? "sem account_id"}); a conta real nunca é tocada.`,
         );
       }
       const accountId = pos.accountId ?? (await resolveDerivAccount(cred));
@@ -2095,9 +2734,15 @@ async function monitorPosition(
   // transições parcial/break-even/trailing do mesmo ciclo).
   const isTest = isTestStrategyPosition(pos);
   const timeClose = isTest && testTimeCloseDue(pos.openedAtMs);
-  const sessionEnding = isTest
-    ? false
-    : !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
+  // Cópia aberta em janela-teste/sempre-operável: o fim da janela NÃO
+  // força fechamento (quem fecha é stop/TP/trailing, como na original
+  // dentro da sessão). Cópia em modo normal fecha 5min antes do fim da
+  // sessão, idêntico à original.
+  const copyMode = isCopyTestPosition(pos) ? copyModeFromKey(pos.signalKey) : null;
+  const sessionEnding =
+    isTest || (copyMode !== null && copyMode !== "normal")
+      ? false
+      : !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
 
   // Ordem do ciclo (monitorOrder.ts): stop fecha tudo; parcial TP1 /
   // break-even / trailing ANTES do fechamento forçado (TP2 ou fim de
@@ -2288,10 +2933,9 @@ let lastRoundStartedAtMs: number | null = null;
 let lastRoundCompletedAtMs: number | null = null;
 let lastRoundError: string | null = null;
 let analysisRecoveries = 0;
-// Circuit breaker da análise pesada (17/12/2026): abre após falhas
-// finais consecutivas, veredito determinístico no resto da rodada,
-// half-open (sonda) na rodada seguinte.
-const analysisCircuitBreaker = new AnalysisCircuitBreaker();
+// Circuit breaker da análise pesada POR SÍMBOLO (18/12/2026; antes
+// global): BTC estourando timeout não pula ETH/SOL nem a cópia.
+const analysisCircuitBreaker = new PerSymbolCircuitBreaker();
 
 let monitorRunning = false;
 let monitorLastCycleAtMs: number | null = null;
@@ -2315,32 +2959,102 @@ function dateValueToIso(value: unknown): string | null {
   return null;
 }
 
+type AnalysisKind = "original" | "copia";
+
+function breakerKey(kind: AnalysisKind, asset: AssetCode): string {
+  return kind === "copia" ? `copia:${asset}` : asset;
+}
+
+/**
+ * Fallback determinístico gravado quando a análise pesada falha de vez
+ * (18/12/2026): veredito sem sinal + resumo dos candles leves, com teto
+ * próprio de 8s para o fallback não virar outro timeout. Nunca executa.
+ */
+async function storeFallbackVerdict(
+  userId: UserId,
+  asset: AssetCode,
+  kind: AnalysisKind,
+  failureReason: string,
+): Promise<void> {
+  const strategy =
+    kind === "copia" ? copyStrategyName(asset) : strategyForAsset(asset);
+  let summary;
+  try {
+    const candles = await Promise.race([
+      fetchCandles(asset, new Date(), LIGHT_CANDLE_LIMITS),
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("timeout de 8s no resumo do fallback")),
+          8000,
+        );
+        timer.unref?.();
+      }),
+    ]);
+    summary = summarizeCandles(candles);
+  } catch {
+    summary = summarizeCandles({ h4: [], h1: [], m15: [], m5: [], m1: [] });
+  }
+  let sessionOpen = isSessionOpen(new Date()).open;
+  if (kind === "copia") {
+    const config = await loadCopyConfig(userId).catch(() => null);
+    if (config) {
+      sessionOpen = evaluateCopySession({
+        mode: config.sessionMode,
+        windowEndsAtMs: config.windowEndsAtMs,
+      }).open;
+    }
+  }
+  const analysis = buildFallbackVerdict({
+    asset,
+    sessionOpen,
+    failureReason,
+    summary,
+    strategyOverride: strategy,
+  });
+  await log(userId, asset, "error",
+    `fallback determinístico ${strategy} ${asset}: análise pesada indisponível (${failureReason}) — veredito sem sinal gravado, nenhuma ordem enviada, próxima rodada sonda de novo`);
+  await storeAnalysis(userId, asset, strategy, analysis);
+}
+
 /**
  * Uma tentativa de análise com timeout duro. Ao estourar, a tentativa é
  * marcada abandonada: se o await travado (DB/log/corretora sem timeout)
- * um dia destravar, analyzeAsset descarta antes de gravar/executar e
+ * um dia destravar, a análise descarta antes de gravar/executar e
  * executeSignal reconfere antes do claim — retry nunca duplica ordem.
+ * Rodada manual da cópia não é abandonada pela geração da rodada
+ * automática (só pelo próprio timeout).
  */
-async function analyzeAssetAttempt(
+async function analyzeAttempt(
   userId: UserId,
   asset: AssetCode,
+  kind: AnalysisKind,
   timeoutMs: number,
   roundGeneration: number,
   allowExecution: boolean,
   guardBlockReasons: string[],
   circuitBreakerReason?: string,
+  manual = false,
 ): Promise<AnalysisResult | null> {
   const token = { abandoned: false };
-  const attempt = analyzeAsset(userId, asset, {
-    isAbandoned: () =>
-      token.abandoned || roundGeneration !== analysisRoundGeneration,
-    allowExecution,
-    executionBlockReason: allowExecution
-      ? undefined
-      : "modo espelho ligado — quem executa é o ambiente interno (fonte única); Aura pública só analisa e grava",
-    guardBlockReasons,
-    circuitBreakerReason,
-  });
+  const isAbandoned = (): boolean =>
+    token.abandoned ||
+    (!manual && roundGeneration !== analysisRoundGeneration);
+  const attempt =
+    kind === "copia"
+      ? analyzeCopyAsset(userId, asset, {
+          isAbandoned,
+          guardBlockReasons,
+          circuitBreakerReason,
+        })
+      : analyzeAsset(userId, asset, {
+          isAbandoned,
+          allowExecution,
+          executionBlockReason: allowExecution
+            ? undefined
+            : "modo espelho ligado — quem executa é o ambiente interno (fonte única); Aura pública só analisa e grava",
+          guardBlockReasons,
+          circuitBreakerReason,
+        });
   // A tentativa abandonada pode rejeitar muito depois do timeout.
   void attempt.catch(() => undefined);
 
@@ -2352,7 +3066,7 @@ async function analyzeAssetAttempt(
         timer = setTimeout(() => {
           token.abandoned = true;
           const error = new Error(
-            `timeout de ${Math.round(timeoutMs / 1000)}s analisando ${asset}`,
+            `timeout de ${Math.round(timeoutMs / 1000)}s analisando ${kind === "copia" ? "cópia " : ""}${asset}`,
           );
           error.name = "AnalysisTimeoutError";
           reject(error);
@@ -2366,77 +3080,208 @@ async function analyzeAssetAttempt(
 }
 
 /**
- * Um ativo por vez (sequencial BTC -> ETH -> SOL, sem contenção
- * paralela): 60s + 1 retry de 45s após jitter, sempre dentro do
- * orçamento da rodada. Retorna true se gravou veredito (inclusive o
- * determinístico da guarda/breaker); false alimenta o circuit breaker.
- * Nunca lança: falha de um ativo não impede os seguintes.
+ * Uma tarefa por vez (sequencial, sem contenção paralela): 45s + 1 retry
+ * de 30s após jitter, dentro do prazo JUSTO da tarefa (fatia do
+ * orçamento da rodada — um símbolo travando não come o tempo dos
+ * outros). Falha final grava fallback determinístico e alimenta o
+ * breaker DAQUELE símbolo. Nunca lança.
  */
-async function analyzeAssetWithRetry(
-  userId: UserId,
-  asset: AssetCode,
-  roundDeadlineMs: number,
-  roundGeneration: number,
-  allowExecution: boolean,
-  guardBlockReasons: string[],
-  circuitBreakerReason?: string,
-): Promise<boolean> {
+async function analyzeWithRetry(input: {
+  userId: UserId;
+  asset: AssetCode;
+  kind: AnalysisKind;
+  taskDeadlineMs: number;
+  roundGeneration: number;
+  allowExecution: boolean;
+  guardBlockReasons: string[];
+  circuitBreakerReason?: string;
+  manual?: boolean;
+}): Promise<boolean> {
+  const { userId, asset, kind } = input;
+  const label = kind === "copia" ? `cópia ${asset}` : asset;
   const attemptTimeouts = [ANALYSIS_TIMEOUT_MS, ANALYSIS_RETRY_TIMEOUT_MS];
+  let lastFailure = "sem resultado";
   for (let attemptIndex = 0; attemptIndex < attemptTimeouts.length; attemptIndex++) {
     if (attemptIndex > 0) {
-      // Jitter antes do retry, sem furar o orçamento da rodada.
       const jitterMs = retryJitterMs();
-      if (roundDeadlineMs - Date.now() > jitterMs) {
+      if (input.taskDeadlineMs - Date.now() > jitterMs) {
         await new Promise((resolve) => setTimeout(resolve, jitterMs));
       }
     }
-    const remainingMs = roundDeadlineMs - Date.now();
+    const remainingMs = input.taskDeadlineMs - Date.now();
     if (remainingMs <= 0) {
-      const message = `orçamento da rodada (~5min30s) esgotado antes de analisar ${asset} — ativo pulado nesta rodada`;
-      console.error(`[terminal] ${message}`);
-      if (roundGeneration === analysisRoundGeneration) lastRoundError = message;
-      return false;
+      lastFailure = `orçamento justo da tarefa esgotado antes de analisar ${label}`;
+      console.error(`[terminal] ${lastFailure} — fallback determinístico`);
+      break;
     }
     try {
-      const result = await analyzeAssetAttempt(
+      const result = await analyzeAttempt(
         userId,
         asset,
+        kind,
         Math.min(attemptTimeouts[attemptIndex], remainingMs),
-        roundGeneration,
-        allowExecution,
-        guardBlockReasons,
-        circuitBreakerReason,
+        input.roundGeneration,
+        input.allowExecution,
+        input.guardBlockReasons,
+        input.circuitBreakerReason,
+        input.manual,
       );
       if (result !== null) return true;
-      // null = análise nem gravou (ex.: candles indisponíveis): retry.
+      lastFailure = `análise de ${label} sem resultado (candles indisponíveis)`;
       if (attemptIndex === 0) {
         console.error(
-          `[terminal] análise de ${asset} sem resultado; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter`,
+          `[terminal] ${lastFailure}; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter`,
         );
         continue;
       }
-      const message = `análise de ${asset} sem resultado após retry`;
-      console.error(`[terminal] ${message}`);
-      if (roundGeneration === analysisRoundGeneration) {
-        lastRoundError = message;
-      }
-      return false;
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erro desconhecido";
+      lastFailure = error instanceof Error ? error.message : "erro desconhecido";
       if (attemptIndex === 0) {
         console.error(
-          `[terminal] ${message}; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter para ${asset} (tentativa anterior abandonada, sem execução tardia)`,
+          `[terminal] ${lastFailure}; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter para ${label} (tentativa anterior abandonada, sem execução tardia)`,
         );
         continue;
       }
-      console.error(`[terminal] erro analisando ${asset}: ${message}`);
-      if (roundGeneration === analysisRoundGeneration) {
-        lastRoundError = `${asset}: ${message}`;
-      }
-      return false;
+      console.error(`[terminal] erro analisando ${label}: ${lastFailure}`);
     }
   }
+  if (input.roundGeneration === analysisRoundGeneration) {
+    lastRoundError = `${label}: ${lastFailure}`;
+  }
+  // Rodada nunca fica sem veredito do ativo: fallback determinístico
+  // (sem sinal/sem ordem), isolado por símbolo.
+  await storeFallbackVerdict(userId, asset, kind, lastFailure).catch(() => undefined);
   return false;
+}
+
+/** Guardas determinísticas de um usuário p/ original ou cópia (1 leitura). */
+async function guardReasonsFor(
+  userId: UserId,
+  kind: AnalysisKind,
+): Promise<{ mirrorMode: boolean; guardBlockReasons: string[] }> {
+  try {
+    const copySession =
+      kind === "copia"
+        ? await loadCopyConfig(userId).then((config) =>
+            evaluateCopySession({
+              mode: config.sessionMode,
+              windowEndsAtMs: config.windowEndsAtMs,
+            }),
+          )
+        : undefined;
+    const state = await Promise.race([
+      getStrategyState(
+        userId,
+        copySession ? { copyTestSession: copySession } : undefined,
+      ),
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("timeout de 20s lendo guardas de risco")),
+          20 * 1000,
+        );
+        timer.unref?.();
+      }),
+    ]);
+    return {
+      mirrorMode: state.mirrorMode,
+      guardBlockReasons: deterministicBlockReasons(state, {
+        maxOpsPerDay: MAX_OPS_PER_DAY,
+        maxLossesPerDay: MAX_LOSSES_PER_DAY,
+      }),
+    };
+  } catch (error) {
+    return {
+      mirrorMode: true, // na dúvida, não executa
+      guardBlockReasons: [
+        `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+      ],
+    };
+  }
+}
+
+/**
+ * Roda as tarefas de um tipo (original ou cópia) para um usuário:
+ * sequencial BTC -> ETH -> SOL, prazo justo por tarefa, breaker por
+ * símbolo, fallback por ativo. Retorna quantas tarefas restam no
+ * orçamento global (para a alocação justa entre usuários/tipos).
+ */
+async function runAssetTasks(input: {
+  userId: UserId;
+  kind: AnalysisKind;
+  assets: AssetCode[];
+  roundDeadlineMs: number;
+  generation: number;
+  tasksRemaining: number;
+  manual?: boolean;
+}): Promise<number> {
+  let tasksRemaining = input.tasksRemaining;
+  const { mirrorMode, guardBlockReasons } = await guardReasonsFor(
+    input.userId,
+    input.kind,
+  );
+  for (const asset of input.assets) {
+    if (!input.manual && input.generation !== analysisRoundGeneration) {
+      return tasksRemaining; // watchdog substituiu a rodada
+    }
+    const key = breakerKey(input.kind, asset);
+    const breakerOpen = analysisCircuitBreaker.shouldSkip(key, input.generation);
+    const circuitBreakerReason = breakerOpen
+      ? `circuit breaker de ${asset} aberto após falhas consecutivas deste símbolo — veredito determinístico nesta rodada, half-open na próxima (outros símbolos não são pulados)`
+      : undefined;
+    if (breakerOpen) {
+      console.error(
+        `[terminal] circuit breaker de ${key} aberto: análise pesada pulada só neste símbolo, veredito determinístico`,
+      );
+    }
+    const taskDeadlineMs = allocateTaskDeadlineMs({
+      nowMs: Date.now(),
+      roundDeadlineMs: input.roundDeadlineMs,
+      tasksRemaining,
+    });
+    tasksRemaining = Math.max(0, tasksRemaining - 1);
+    const ok = await analyzeWithRetry({
+      userId: input.userId,
+      asset,
+      kind: input.kind,
+      taskDeadlineMs,
+      roundGeneration: input.generation,
+      allowExecution: !mirrorMode,
+      guardBlockReasons,
+      circuitBreakerReason,
+      manual: input.manual,
+    });
+    // Veredito determinístico (guarda/breaker) não é falha da análise
+    // pesada: só ela alimenta/fecha o breaker daquele símbolo.
+    if (guardBlockReasons.length === 0 && !breakerOpen) {
+      if (ok) analysisCircuitBreaker.recordSuccess(key);
+      else analysisCircuitBreaker.recordFailure(key, input.generation);
+    }
+  }
+  return tasksRemaining;
+}
+
+/** Rodada manual da cópia (botão/modo alternado): mesma robustez. */
+async function runCopyAssets(
+  userId: UserId,
+  assets: AssetCode[],
+  input: { roundDeadlineMs: number; generation: number; manual: boolean },
+): Promise<void> {
+  const key = String(userId);
+  if (copyRunningUsers.has(key)) return;
+  copyRunningUsers.add(key);
+  try {
+    await runAssetTasks({
+      userId,
+      kind: "copia",
+      assets,
+      roundDeadlineMs: input.roundDeadlineMs,
+      generation: input.generation,
+      tasksRemaining: assets.length,
+      manual: input.manual,
+    });
+  } finally {
+    copyRunningUsers.delete(key);
+  }
 }
 
 async function runAnalysisCycle(force = false): Promise<void> {
@@ -2463,85 +3308,68 @@ async function runAnalysisCycle(force = false): Promise<void> {
   const roundDeadlineMs = nowMs + ANALYSIS_ROUND_BUDGET_MS;
 
   try {
-    // Rodada 24h, mas a guarda determinística decide ANTES da análise
-    // pesada (17/12/2026): fora de sessão/limite diário/pausa/guardas
-    // não verificáveis => IA não chamada, veredito determinístico
-    // gravado. Dentro da sessão: BTC -> ETH -> SOL em sequência, sem
-    // contenção paralela, orçamento da rodada e circuit breaker.
-    // Executar continua barrado pelas guardas de getStrategyState
-    // (sessão, espelho, risco, enabled) e, no espelho, também por
-    // allowExecution=false.
+    // Rodada 24h a cada 15min: originais (usuários com automação ligada)
+    // e cópia de teste (interruptor próprio ligado) na mesma rodada
+    // sequencial, com cache de candles compartilhado, prazo justo por
+    // tarefa e breaker por símbolo. Guarda determinística decide ANTES
+    // da análise pesada; executar segue barrado por sessão/espelho/
+    // risco/enabled (original) e sessão da cópia/DEMO/teto (cópia).
     await ensureTerminalTables();
     const rows = await query<Row>(
-      "SELECT user_id FROM terminal_strategy_settings WHERE enabled = true",
+      `SELECT COALESCE(s.user_id, c.user_id) AS user_id,
+              COALESCE(s.enabled, false) AS settings_enabled,
+              COALESCE(c.enabled, false) AS copy_enabled
+         FROM terminal_strategy_settings s
+         FULL OUTER JOIN terminal_copy_test_strategy c ON c.user_id = s.user_id
+        WHERE s.enabled = true OR c.enabled = true`,
       [],
     );
-    for (const rawRow of rows ?? []) {
+    const users = (rows ?? [])
+      .map((raw) => {
+        const row = asRecord(raw);
+        return {
+          userId: row.user_id as UserId,
+          settingsEnabled: pickBool(row, ["settings_enabled"]) ?? false,
+          copyEnabled: pickBool(row, ["copy_enabled"]) ?? false,
+        };
+      })
+      .filter((u) => u.userId !== undefined && u.userId !== null);
+    let tasksRemaining = users.reduce(
+      (sum, u) =>
+        sum +
+        (u.settingsEnabled ? ASSETS.length : 0) +
+        (u.copyEnabled ? ASSETS.length : 0),
+      0,
+    );
+    for (const user of users) {
       if (generation !== analysisRoundGeneration) return; // watchdog substituiu
-      const userId = asRecord(rawRow).user_id as UserId;
-      if (userId === undefined || userId === null) continue;
-      // Uma leitura de guardas por usuário/rodada (não por ativo): é ela
-      // que alimenta a pré-checagem determinística dos três ativos.
-      let mirrorMode = true; // na dúvida, não executa (nunca duplicar o interno)
-      let guardBlockReasons: string[];
-      try {
-        // Teto de 20s na leitura das guardas: ela não pode comer o
-        // orçamento da rodada nem travar a pré-checagem (watchdog é a
-        // última linha, não a primeira).
-        const state = await Promise.race([
-          getStrategyState(userId),
-          new Promise<never>((_resolve, reject) => {
-            const timer = setTimeout(
-              () => reject(new Error("timeout de 20s lendo guardas de risco")),
-              20 * 1000,
-            );
-            timer.unref?.();
-          }),
-        ]);
-        mirrorMode = state.mirrorMode;
-        guardBlockReasons = deterministicBlockReasons(state, {
-          maxOpsPerDay: MAX_OPS_PER_DAY,
-          maxLossesPerDay: MAX_LOSSES_PER_DAY,
-        });
-      } catch (error) {
-        guardBlockReasons = [
-          `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
-        ];
-      }
-      for (const asset of ASSETS) {
-        if (generation !== analysisRoundGeneration) return; // watchdog substituiu
-        if (roundDeadlineMs - Date.now() <= 0) {
-          const message =
-            `orçamento da rodada (~5min30s) esgotado antes de ${asset} — ` +
-            `restante da rodada pulado (sequencial BTC -> ETH -> SOL)`;
-          console.error(`[terminal] ${message}`);
-          lastRoundError = message;
-          break;
-        }
-        const breakerOpen = analysisCircuitBreaker.shouldSkip(generation);
-        const circuitBreakerReason = breakerOpen
-          ? "circuit breaker da análise aberto após falhas consecutivas — veredito determinístico nesta rodada, half-open na próxima"
-          : undefined;
-        if (breakerOpen) {
-          console.error(
-            `[terminal] circuit breaker aberto: análise pesada de ${asset} pulada, veredito determinístico (half-open na próxima rodada)`,
-          );
-        }
-        const ok = await analyzeAssetWithRetry(
-          userId,
-          asset,
+      if (user.settingsEnabled) {
+        tasksRemaining = await runAssetTasks({
+          userId: user.userId,
+          kind: "original",
+          assets: ASSETS,
           roundDeadlineMs,
           generation,
-          !mirrorMode,
-          guardBlockReasons,
-          circuitBreakerReason,
-        );
-        // Veredito determinístico (guarda/breaker) não é falha da IA:
-        // só a análise pesada alimenta/fecha o breaker.
-        if (guardBlockReasons.length === 0 && !breakerOpen) {
-          if (ok) analysisCircuitBreaker.recordSuccess();
-          else analysisCircuitBreaker.recordFailure(generation);
+          tasksRemaining,
+        });
+      }
+      if (generation !== analysisRoundGeneration) return;
+      if (user.copyEnabled && !copyRunningUsers.has(String(user.userId))) {
+        copyRunningUsers.add(String(user.userId));
+        try {
+          tasksRemaining = await runAssetTasks({
+            userId: user.userId,
+            kind: "copia",
+            assets: ASSETS,
+            roundDeadlineMs,
+            generation,
+            tasksRemaining,
+          });
+        } finally {
+          copyRunningUsers.delete(String(user.userId));
         }
+      } else if (user.copyEnabled) {
+        tasksRemaining = Math.max(0, tasksRemaining - ASSETS.length);
       }
     }
   } catch (error) {
@@ -2557,6 +3385,7 @@ async function runAnalysisCycle(force = false): Promise<void> {
     }
   }
 }
+
 
 /**
  * Watchdog de 1min: rodada rodando há mais de 6min30s sem concluir é
@@ -2617,6 +3446,11 @@ export interface AutomationHealth {
       consecutiveFailures: number;
       threshold: number;
     };
+    /** Breaker por símbolo (BTC/ETH/SOL/copia:*): isolamento 18/12/2026. */
+    circuitBreakersBySymbol: Record<
+      string,
+      { state: "closed" | "open" | "half-open"; consecutiveFailures: number; threshold: number }
+    >;
     lastVerdicts: Array<{
       asset: string;
       strategy: string | null;
@@ -2637,6 +3471,8 @@ export interface AutomationHealth {
   };
   /** Estratégia de Teste (prova DEMO): toggle, claim e prova aberta/última. */
   testStrategy: TestStrategyState | null;
+  /** Cópia de teste — sessões alternáveis: modo, sessão, DEMO, vereditos. */
+  copyTest: CopyTestState | null;
 }
 
 export async function getAutomationHealth(
@@ -2658,8 +3494,9 @@ export async function getAutomationHealth(
                 asset, strategy, verdict, summary, session_open, created_at
            FROM terminal_strategy_analyses
           WHERE user_id = $1 AND asset IN ('BTC', 'ETH', 'SOL')
+            AND (strategy IS NULL OR strategy NOT LIKE $2)
           ORDER BY asset, created_at DESC, id DESC`,
-        [userId],
+        [userId, `${COPY_TEST_NAME}%`],
       );
       const byAsset = new Map<string, Row>();
       for (const rawRow of rows ?? []) {
@@ -2719,6 +3556,7 @@ export async function getAutomationHealth(
   }
 
   const testStrategy = await getTestStrategyState(userId).catch(() => null);
+  const copyTest = await getCopyTestState(userId).catch(() => null);
 
   return {
     generatedAt: new Date(nowMs).toISOString(),
@@ -2733,7 +3571,8 @@ export async function getAutomationHealth(
           : toIso(lastRoundStartedAtMs + ANALYSIS_ROUND_INTERVAL_MS),
       stuck,
       recoveries: analysisRecoveries,
-      circuitBreaker: analysisCircuitBreaker.snapshot(analysisRoundGeneration),
+      circuitBreaker: analysisCircuitBreaker.aggregate(analysisRoundGeneration),
+      circuitBreakersBySymbol: analysisCircuitBreaker.snapshot(analysisRoundGeneration),
       lastVerdicts,
     },
     monitor: {
@@ -2747,6 +3586,7 @@ export async function getAutomationHealth(
     risk,
     positions: { openManaged },
     testStrategy,
+    copyTest,
   };
 }
 

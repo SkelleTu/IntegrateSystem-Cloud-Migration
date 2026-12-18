@@ -26,6 +26,16 @@
  *    circuit breaker após falhas consecutivas (pula a análise pesada,
  *    veredito determinístico, half-open na rodada seguinte).
  *
+ * Paridade 18/12/2026 (manhã: IA interna estourou 12x em sessão, timeout
+ * de 45s no BTC): timeout da 1ª tentativa cai para 45s e o retry para
+ * 30s (falha rápida em vez de comer a rodada), circuit breaker POR
+ * SÍMBOLO (BTC travando não pula ETH/SOL), orçamento justo por tarefa
+ * (um ativo não consome o tempo dos seguintes), payload compacto medido
+ * em bytes e fallback determinístico gravado quando a análise pesada
+ * falha de vez — a rodada nunca fica sem veredito por ativo e nenhum
+ * fallback autoriza ordem (signal sempre null, checklist não avaliado).
+ * Checklist 7/7, stop <= 1,5%, RR >= 1:2 e guardas de risco intactos.
+ *
  * Este módulo é puro (sem I/O, sem banco, sem corretora): nenhuma ordem é
  * colocada aqui e conta demo/real não são tocadas.
  */
@@ -33,10 +43,15 @@
 import type { AnalysisResult, Candle, ChecklistItem } from "./types.js";
 import { detectTrend, strategyForAsset, type AssetCode } from "./strategies.js";
 
-/** Timeout da análise pesada por ativo (antes: 150s). */
-export const ANALYSIS_TIMEOUT_MS = 60 * 1000;
-/** Timeout do único retry por ativo (antes: 90s). */
-export const ANALYSIS_RETRY_TIMEOUT_MS = 45 * 1000;
+/**
+ * Timeout da análise pesada por ativo: 45s (18/12/2026 — mesmo teto em
+ * que a IA interna estourou 12x no BTC; antes 60s, originalmente 150s).
+ * Estourar rápido + retry curto + fallback determinístico vale mais que
+ * esperar: a rodada dos outros símbolos continua.
+ */
+export const ANALYSIS_TIMEOUT_MS = 45 * 1000;
+/** Timeout do único retry por ativo (antes: 45s; originalmente 90s). */
+export const ANALYSIS_RETRY_TIMEOUT_MS = 30 * 1000;
 /** Orçamento total da rodada: sequencial BTC->ETH->SOL dentro dele. */
 export const ANALYSIS_ROUND_BUDGET_MS = 5 * 60 * 1000 + 30 * 1000;
 /** Falhas finais consecutivas que abrem o circuit breaker. */
@@ -89,6 +104,8 @@ export interface DeterministicGuardState {
   dailyLossLimit: number | null;
   /** false = guardas não verificáveis (banco fora/erro): bloqueia tudo. */
   guardsVerified: boolean;
+  /** Motivo de sessão fechada customizado (cópia de teste); padrão: sessões normais. */
+  sessionBlockReason?: string;
 }
 
 export interface DeterministicGuardLimits {
@@ -112,7 +129,10 @@ export function deterministicBlockReasons(
     reasons.push("guardas de risco não verificáveis — execução bloqueada por segurança");
   }
   if (!state.sessionOpen) {
-    reasons.push("fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)");
+    reasons.push(
+      state.sessionBlockReason ??
+        "fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)",
+    );
   }
   if (state.opsToday >= limits.maxOpsPerDay) {
     reasons.push(
@@ -269,8 +289,10 @@ export function buildGuardVerdict(input: {
   sessionOpen: boolean;
   blockReasons: string[];
   summary: DeterministicSummary;
+  /** Nome gravado no veredito (cópia de teste); padrão: estratégia original. */
+  strategyOverride?: string;
 }): AnalysisResult {
-  const strategy = strategyForAsset(input.asset);
+  const strategy = input.strategyOverride ?? strategyForAsset(input.asset);
   const reason = input.blockReasons.join("; ");
   const notEvaluated = "não avaliado — IA não chamada (guarda determinística já bloqueia)";
   const checklist: ChecklistItem[] = [
@@ -384,4 +406,141 @@ export class AnalysisCircuitBreaker {
       threshold: this.threshold,
     };
   }
+}
+
+/**
+ * Fallback determinístico (18/12/2026): a análise pesada falhou de vez
+ * (timeout/erro mesmo com retry, ou candles indisponíveis). Grava o
+ * mesmo veredito sem sinal da guarda — checklist presente e NÃO
+ * avaliado, signal null, nenhuma ordem — com o motivo da falha e o
+ * resumo determinístico dos candles leves. É o que impede a rodada de
+ * ficar sem veredito (e o próximo ciclo de repetir o timeout em
+ * silêncio) sem enfraquecer checklist/guarda nenhuma.
+ */
+export function buildFallbackVerdict(input: {
+  asset: AssetCode;
+  sessionOpen: boolean;
+  failureReason: string;
+  summary: DeterministicSummary;
+  strategyOverride?: string;
+}): AnalysisResult {
+  const verdict = buildGuardVerdict({
+    asset: input.asset,
+    sessionOpen: input.sessionOpen,
+    blockReasons: [
+      `análise pesada indisponível (${input.failureReason}) — fallback determinístico, sem sinal`,
+    ],
+    summary: input.summary,
+    strategyOverride: input.strategyOverride,
+  });
+  return {
+    ...verdict,
+    verdict: "SEM TRADE (fallback determinístico)",
+    missingTrigger:
+      `análise pesada indisponível nesta rodada (${input.failureReason}); ` +
+      "fallback determinístico gravado, próxima rodada tenta de novo (half-open do breaker por símbolo)",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Isolamento por símbolo: breaker e orçamento próprios (18/12/2026)
+// ---------------------------------------------------------------------------
+
+/**
+ * Circuit breaker POR SÍMBOLO (chave livre: "BTC", "ETH", "SOL",
+ * "copia:BTC", ...). Antes o breaker era global: BTC estourando o
+ * timeout 12x numa manhã abria o breaker e pulava ETH/SOL junto —
+ * contenção cruzada. Agora cada símbolo abre/fecha o seu: falha de um
+ * nunca pula a análise pesada do outro, e o half-open sonda por símbolo.
+ */
+export class PerSymbolCircuitBreaker {
+  private readonly breakers = new Map<string, AnalysisCircuitBreaker>();
+
+  constructor(private readonly threshold: number = CIRCUIT_BREAKER_THRESHOLD) {}
+
+  private forKey(key: string): AnalysisCircuitBreaker {
+    let breaker = this.breakers.get(key);
+    if (!breaker) {
+      breaker = new AnalysisCircuitBreaker(this.threshold);
+      this.breakers.set(key, breaker);
+    }
+    return breaker;
+  }
+
+  shouldSkip(key: string, round: number): boolean {
+    return this.forKey(key).shouldSkip(round);
+  }
+
+  recordSuccess(key: string): void {
+    this.forKey(key).recordSuccess();
+  }
+
+  recordFailure(key: string, round: number): void {
+    this.forKey(key).recordFailure(round);
+  }
+
+  snapshot(
+    round: number,
+  ): Record<string, { state: CircuitBreakerState; consecutiveFailures: number; threshold: number }> {
+    const out: Record<
+      string,
+      { state: CircuitBreakerState; consecutiveFailures: number; threshold: number }
+    > = {};
+    for (const [key, breaker] of this.breakers) out[key] = breaker.snapshot(round);
+    return out;
+  }
+
+  /** Agregado p/ compatibilidade da saúde: aberto se algum símbolo abriu. */
+  aggregate(round: number): {
+    state: CircuitBreakerState;
+    consecutiveFailures: number;
+    threshold: number;
+  } {
+    const snaps = Object.values(this.snapshot(round));
+    const state: CircuitBreakerState = snaps.some((s) => s.state === "open")
+      ? "open"
+      : snaps.some((s) => s.state === "half-open")
+        ? "half-open"
+        : "closed";
+    return {
+      state,
+      consecutiveFailures: Math.max(0, ...snaps.map((s) => s.consecutiveFailures)),
+      threshold: this.threshold,
+    };
+  }
+}
+
+/**
+ * Orçamento justo por tarefa dentro da rodada: o prazo desta tarefa é a
+ * sua fatia igual do tempo restante (incluindo ela), nunca o orçamento
+ * inteiro — BTC travando no timeout+retry não deixa ETH/SOL (nem a
+ * cópia) sem tempo. Tarefas rápidas devolvem o excedente às seguintes
+ * (a fatia é recalculada a cada tarefa).
+ */
+export function allocateTaskDeadlineMs(input: {
+  nowMs: number;
+  roundDeadlineMs: number;
+  /** Tarefas restantes incluindo a atual (>= 1). */
+  tasksRemaining: number;
+}): number {
+  const remaining = Math.max(0, input.roundDeadlineMs - input.nowMs);
+  const tasks = Math.max(1, Math.floor(input.tasksRemaining));
+  return input.nowMs + Math.floor(remaining / tasks);
+}
+
+/**
+ * Tamanho estimado (bytes) do payload compacto de candles que a análise
+ * pesada consome: tuplas [time, o, h, l, c, v] arredondadas, sem campos
+ * nomeados nem precisão inútil. Serve de prova/medição do payload enxuto
+ * no log da rodada (18/12/2026).
+ */
+export function compactPayloadBytes(candles: TimeframeCandlesLike): number {
+  const payload = {
+    h4: compactCandles(candles.h4, FULL_CANDLE_LIMITS.h4),
+    h1: compactCandles(candles.h1, FULL_CANDLE_LIMITS.h1),
+    m15: compactCandles(candles.m15, FULL_CANDLE_LIMITS.m15),
+    m5: compactCandles(candles.m5, FULL_CANDLE_LIMITS.m5),
+    m1: compactCandles(candles.m1, FULL_CANDLE_LIMITS.m1),
+  };
+  return JSON.stringify(payload).length;
 }
