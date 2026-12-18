@@ -33,6 +33,15 @@
 //   stop, fechamento no stop/TP2 e 5min antes do fim da sessão). Ordem
 //   do ciclo em monitorOrder.ts: transições (parcial/break-even/trailing)
 //   antes do fechamento forçado TP2/sessão, no mesmo ciclo.
+// - Estratégia de Teste (paridade 17/12/2026, provada no interno 23:31):
+//   runTestStrategy(userId) — sinal simples determinístico (fechamento 1M
+//   do cryBTCUSD vs MA5, sem IA) na MESMA estrutura (guardas -> claim
+//   único no ledger + claim singleton -> 2 operações divididas -> buy ->
+//   posição gerenciada -> monitor parcial/break-even/trailing + tempo
+//   4min). DEMO apenas (conta demo da credencial, nunca a real nem a
+//   selecionada se for real), stake fixo USD 4 (2x USD 2, x100), guarda
+//   de sessão desviada só nesta prova rotulada, toggle próprio
+//   (setTestStrategyEnabled). Ver testStrategy.ts.
 // - getAutomationHealth(userId): estado das rodadas/monitor/risco e
 //   últimos vereditos gravados, para diagnóstico sem ler log.
 // - getStrategyState(userId): guardas de risco do dia (máx. 5 operações,
@@ -83,6 +92,20 @@ import {
   type CandleLimits,
 } from "./analysisGuard.js";
 import { planMonitorActions } from "./monitorOrder.js";
+import {
+  TEST_STRATEGY_CLAIM_STALE_MS,
+  TEST_STRATEGY_HALF_STAKE,
+  TEST_STRATEGY_MAX_HOLD_MS,
+  TEST_STRATEGY_MULTIPLIER,
+  TEST_STRATEGY_NAME,
+  TEST_STRATEGY_STAKE_TOTAL,
+  TEST_STRATEGY_SYMBOL,
+  buildTestSignal,
+  isDemoAccountId,
+  isTestStrategyPosition,
+  pickDemoAccount,
+  testTimeCloseDue,
+} from "./testStrategy.js";
 import {
   cachedCurrentBankroll,
   currentBankroll,
@@ -188,6 +211,8 @@ interface DerivCredential {
   appId: string | number;
   accountId: string | null;
   wantsDemo: boolean | null;
+  /** Contas da credencial (id/tipo) — a Estratégia de Teste escolhe a DEMO daqui. */
+  accounts: Array<{ id: string; type: string; balance: number | null }>;
 }
 
 interface BinanceCredential {
@@ -215,7 +240,16 @@ async function loadDerivCredential(userId: UserId): Promise<DerivCredential | nu
     const wantsDemo =
       demoFlag ??
       (accountType ? /demo|virtual|test/i.test(accountType) : null);
-    return { pat, appId, accountId, wantsDemo };
+    const accounts = Array.isArray(cred.accounts)
+      ? (cred.accounts as Row[])
+          .map((a) => ({
+            id: pickString(asRecord(a), ["id", "account_id", "loginid"]) ?? "",
+            type: pickString(asRecord(a), ["type", "account_type"]) ?? "",
+            balance: pickNumber(asRecord(a), ["balance"]),
+          }))
+          .filter((a) => a.id.length > 0)
+      : [];
+    return { pat, appId, accountId, wantsDemo, accounts };
   } catch {
     return null;
   }
@@ -327,7 +361,15 @@ export interface StrategyState {
 const SP_DAY_START =
   "(date_trunc('day', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')";
 
-export async function getStrategyState(userId: UserId): Promise<StrategyState> {
+export async function getStrategyState(
+  userId: UserId,
+  options?: { testStrategy?: boolean },
+): Promise<StrategyState> {
+  // Estratégia de Teste: só a guarda de sessão é desviada (prova rotulada
+  // na DEMO) e o toggle próprio substitui o da automação; stake fixo não
+  // depende de banca/capital. Risco do dia, pausa, limites, espelho e
+  // guardas não verificáveis continuam barrando exatamente igual.
+  const testStrategy = options?.testStrategy === true;
   const session = isSessionOpen(new Date());
   const reasons: string[] = [];
   let opsToday = 0;
@@ -415,8 +457,8 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
   }
 
   const settings = await loadSettings(userId);
-  if (!settings) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
-  else if (!settings.enabled) reasons.push("automação desativada — ative nas configurações da estratégia");
+  if (!settings && !testStrategy) reasons.push("sem settings da estratégia (terminal_strategy_settings) para o usuário");
+  else if (settings && !settings.enabled && !testStrategy) reasons.push("automação desativada — ative nas configurações da estratégia");
 
   // Banca atual + limite de perda diária recomendado (3% da banca).
   // No manual, a base é o capital explícito; no automático, o saldo ao vivo
@@ -430,7 +472,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
       : settings.capital;
     const recommended = recommendedFromBankroll(bankroll, settings.riskPct);
     dailyLossLimit = recommended.dailyLossLimit;
-    if (settings.autoConfig && recommended.status === "aguardando-banca") {
+    if (!testStrategy && settings.autoConfig && recommended.status === "aguardando-banca") {
       reasons.push("aguardando banca: conecte uma corretora com saldo na conta selecionada para a autoconfiguração dimensionar");
     }
     if (dailyLossLimit !== null && pnlToday <= -dailyLossLimit) {
@@ -440,7 +482,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
     }
   }
 
-  if (!session.open) reasons.push("fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)");
+  if (!session.open && !testStrategy) reasons.push("fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h)");
   if (opsToday >= MAX_OPS_PER_DAY)
     reasons.push(`limite de ${MAX_OPS_PER_DAY} operações no dia atingido (${opsToday})`);
   if (lossesToday >= MAX_LOSSES_PER_DAY)
@@ -572,6 +614,15 @@ interface ExecutionOutcome {
   contractIds: string[];
   multiplier: number | null;
   detail: string;
+  /** Conta onde a ordem saiu (a prova DEMO grava e só fecha nela). */
+  accountId: string | null;
+}
+
+/** Erro de execução com contratos já abertos (compra dividida parcial). */
+interface PartialExecutionError extends Error {
+  contractIds?: string[];
+  accountId?: string | null;
+  multiplier?: number | null;
 }
 
 /**
@@ -586,19 +637,31 @@ async function executeOnDeriv(
   cred: DerivCredential,
   signal: Signal,
   stake: number,
+  options?: { forcedAccountId?: string; fixedMultiplier?: number },
 ): Promise<ExecutionOutcome> {
   const symbol = derivSymbol(signal.asset);
   if (!symbol) throw new Error(`${signal.asset} não existe na Deriv`);
-  const accountId = await resolveDerivAccount(cred);
+  // Estratégia de Teste: conta forçada é a DEMO da credencial, conferida
+  // aqui de novo (defesa em profundidade) — conta real nunca recebe a
+  // ordem da prova, mesmo se o painel estiver com ela selecionada.
+  const accountId = options?.forcedAccountId ?? (await resolveDerivAccount(cred));
   if (!accountId) throw new Error("conta Deriv não resolvida a partir da credencial");
+  if (options?.forcedAccountId && !isDemoAccountId(accountId)) {
+    throw new Error(
+      `${TEST_STRATEGY_NAME} recusada fora da conta DEMO: conta alvo ${accountId} não é demo. A conta real nunca é tocada por ela.`,
+    );
+  }
 
   const stopPct = Math.abs(signal.entry - signal.stop) / signal.entry;
-  const multiplier = Math.min(500, Math.max(10, Math.floor(0.99 / Math.max(stopPct, 0.0001))));
+  const multiplier =
+    options?.fixedMultiplier ??
+    Math.min(500, Math.max(10, Math.floor(0.99 / Math.max(stopPct, 0.0001))));
   const half = round2(stake / 2);
   const targets = [signal.tp1, signal.tp2];
   const contractIds: string[] = [];
   const details: string[] = [];
 
+  try {
   for (let i = 0; i < 2; i++) {
     const tpDistancePct = Math.abs(targets[i] - signal.entry) / signal.entry;
     const takeProfit = round2(half * multiplier * tpDistancePct);
@@ -651,6 +714,16 @@ async function executeOnDeriv(
       `contrato ${i + 1}/2 ${signal.direction === "buy" ? "MULTUP" : "MULTDOWN"} ${symbol} stake ${half} x${multiplier} TP ${takeProfit} SL ${stopLoss} (alvo ${fmt(targets[i])})`,
     );
   }
+  } catch (error) {
+    // Compra dividida parcial: quem chamou precisa saber que já existe
+    // contrato aberto para gravar a posição gerenciada e o monitor
+    // fechar — nunca deixar contrato órfão sem monitoramento.
+    const err = (error instanceof Error ? error : new Error(String(error))) as PartialExecutionError;
+    err.contractIds = contractIds;
+    err.accountId = accountId;
+    err.multiplier = multiplier;
+    throw err;
+  }
 
   return {
     broker: "deriv",
@@ -659,6 +732,7 @@ async function executeOnDeriv(
     contractIds,
     multiplier,
     detail: details.join("; "),
+    accountId,
   };
 }
 
@@ -687,6 +761,7 @@ async function executeOnBinance(
     contractIds: [],
     multiplier: null,
     detail: `market ${signal.direction === "buy" ? "BUY" : "SELL"} ${symbol} quoteOrderQty ${round2(stake)} USDT${executedQty ? `, quantidade ${executedQty}` : ""}`,
+    accountId: null,
   };
 }
 
@@ -706,16 +781,20 @@ async function persistPosition(
   signal: Signal,
   outcome: ExecutionOutcome,
   stake: number,
-): Promise<void> {
-  await query(
+): Promise<number | null> {
+  const rows = await query<Row>(
     `INSERT INTO terminal_positions
-       (user_id, asset, strategy, broker, direction, entry_price, stop_price,
-        tp1_price, tp2_price, stake, quantity, contract_ids, signal_key,
-        status, partial_done, breakeven_done, opened_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'open',false,false,now(),now())`,
+       (user_id, asset, symbol, account_id, strategy, broker, direction,
+        entry_price, stop_price, tp1_price, tp2_price, stake, quantity,
+        contract_ids, signal_key, status, partial_done, breakeven_done,
+        opened_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'open',false,false,now(),now())
+     RETURNING id`,
     [
       userId,
       signal.asset,
+      outcome.broker === "deriv" ? derivSymbol(signal.asset) : binanceSymbol(signal.asset),
+      outcome.accountId,
       signal.strategy,
       outcome.broker,
       signal.direction,
@@ -729,155 +808,268 @@ async function persistPosition(
       signal.signalKey,
     ],
   );
+  return pickNumber(asRecord(rows?.[0]), ["id"]);
 }
 
+export interface ExecuteSignalResult {
+  executed: boolean;
+  contractIds: string[];
+  operationIds: number[];
+  positionId: number | null;
+  accountId: string | null;
+  reason: string;
+}
+
+const notExecuted = (reason: string): ExecuteSignalResult => ({
+  executed: false,
+  contractIds: [],
+  operationIds: [],
+  positionId: null,
+  accountId: null,
+  reason,
+});
+
+/**
+ * Pipeline único sinal -> claim no ledger -> operações divididas -> buy
+ * -> posição gerenciada (monitor assume). A Estratégia de Teste entra
+ * aqui com testStrategy=true: só mudam sinal/conta/dimensionamento
+ * (DEMO forçada, stake fixo USD 4, x100, sem fallback Binance, sem
+ * banca) — claim, divisão em 2 contratos e monitoramento são os mesmos.
+ */
 async function executeSignal(
   userId: UserId,
   signal: Signal,
   settings: StrategySettingsRow,
   isAbandoned?: () => boolean,
-): Promise<boolean> {
+  options?: { testStrategy?: boolean; forcedAccountId?: string },
+): Promise<ExecuteSignalResult> {
   const asset = signal.asset;
+  const testStrategy = options?.testStrategy === true;
   const derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
-  const binanceCred = await loadBinanceCredential(userId);
+  const binanceCred = testStrategy ? null : await loadBinanceCredential(userId);
 
+  if (testStrategy && !derivCred) {
+    const reason = `${TEST_STRATEGY_NAME} não disparou: Deriv não conectada — a prova só roda na conta DEMO da Deriv, sem fallback. Nenhuma ordem enviada.`;
+    await log(userId, asset, "warn", reason);
+    return notExecuted(reason);
+  }
+  if (testStrategy && !options?.forcedAccountId) {
+    const reason = `${TEST_STRATEGY_NAME} não disparou: conta DEMO não resolvida — nenhuma ordem enviada.`;
+    await log(userId, asset, "error", reason);
+    return notExecuted(reason);
+  }
   if (asset === "SOL" && !binanceCred) {
     await log(userId, asset, "warn", "sinal válido, mas SOL só executa na Binance e não há credencial Binance — sem execução");
-    return false;
+    return notExecuted("SOL sem credencial Binance");
   }
   if (!derivCred && !binanceCred) {
     await log(userId, asset, "warn", "sinal válido, mas nenhuma credencial (Deriv/Binance) encontrada — sem execução");
-    return false;
+    return notExecuted("nenhuma credencial encontrada");
   }
 
-  // Autoconfiguração pela banca (13/12/2026): no automático, o capital é o
-  // saldo atual ao vivo da conta selecionada na corretora de execução,
-  // recalculado a cada sinal (conexão, troca demo/real, operação fechada).
-  // No manual explícito, vale o capital informado. Banca zerada/ausente =
-  // aguardando banca: aborta sem inventar valor.
-  const executionBroker: "deriv" | "binance" = derivCred ? "deriv" : "binance";
-  let capital: number | null;
-  let capitalSource: string;
-  if (settings.autoConfig) {
-    const found = await currentBankroll(Number(userId), executionBroker);
-    capital = found?.balance ?? null;
-    capitalSource = found
-      ? `banca atual da conta selecionada (${found.broker})`
-      : "aguardando banca";
-    if (capital !== null) invalidateBankroll(Number(userId));
+  let stake: number;
+  let capitalLabel: string;
+  if (testStrategy) {
+    // Stake fixo da prova: nunca % da banca, nunca autoconfiguração.
+    stake = TEST_STRATEGY_STAKE_TOTAL;
+    capitalLabel = `stake FIXO USD ${stake.toFixed(2)} em 2 contratos de USD ${TEST_STRATEGY_HALF_STAKE.toFixed(2)} x${TEST_STRATEGY_MULTIPLIER}, conta DEMO ${options?.forcedAccountId} (conta real intocada)`;
+    await log(userId, asset, "info",
+      `${TEST_STRATEGY_NAME}: ${capitalLabel}; fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min pelo monitor.`);
   } else {
-    capital = settings.capital;
-    capitalSource = "capital manual explícito";
-  }
-  if (capital === null || capital <= 0) {
-    await log(userId, asset, "error",
-      settings.autoConfig
+    // Autoconfiguração pela banca (13/12/2026): no automático, o capital é o
+    // saldo atual ao vivo da conta selecionada na corretora de execução,
+    // recalculado a cada sinal (conexão, troca demo/real, operação fechada).
+    // No manual explícito, vale o capital informado. Banca zerada/ausente =
+    // aguardando banca: aborta sem inventar valor.
+    const executionBroker: "deriv" | "binance" = derivCred ? "deriv" : "binance";
+    let capital: number | null;
+    let capitalSource: string;
+    if (settings.autoConfig) {
+      const found = await currentBankroll(Number(userId), executionBroker);
+      capital = found?.balance ?? null;
+      capitalSource = found
+        ? `banca atual da conta selecionada (${found.broker})`
+        : "aguardando banca";
+      if (capital !== null) invalidateBankroll(Number(userId));
+    } else {
+      capital = settings.capital;
+      capitalSource = "capital manual explícito";
+    }
+    if (capital === null || capital <= 0) {
+      const reason = settings.autoConfig
         ? "execução abortada: aguardando banca — nenhuma corretora conectada com saldo na conta selecionada"
-        : "execução abortada: capital manual não definido (null/zero) nas settings da estratégia");
-    return false;
-  }
+        : "execução abortada: capital manual não definido (null/zero) nas settings da estratégia";
+      await log(userId, asset, "error", reason);
+      return notExecuted(reason);
+    }
 
-  const recommended = recommendedFromBankroll(capital, settings.riskPct);
-  const sizing = stakeForSignal({
-    capital,
-    riskPct: settings.riskPct,
-    entry: signal.entry,
-    stop: signal.stop,
-    broker: executionBroker,
-  });
-  if (!sizing) {
-    await log(userId, asset, "error",
-      `execução abortada: não foi possível dimensionar stake (capital ${fmt(capital)}, entrada ${fmt(signal.entry)}, stop ${fmt(signal.stop)})`);
-    return false;
+    const recommended = recommendedFromBankroll(capital, settings.riskPct);
+    const sizing = stakeForSignal({
+      capital,
+      riskPct: settings.riskPct,
+      entry: signal.entry,
+      stop: signal.stop,
+      broker: executionBroker,
+    });
+    if (!sizing) {
+      const reason = `execução abortada: não foi possível dimensionar stake (capital ${fmt(capital)}, entrada ${fmt(signal.entry)}, stop ${fmt(signal.stop)})`;
+      await log(userId, asset, "error", reason);
+      return notExecuted(reason);
+    }
+    stake = sizing.stake;
+    if (stake < 1) {
+      const reason = `execução abortada: stake calculado ${stake} abaixo do mínimo operacional (capital ${fmt(capital)}, risco ${settings.riskPct}%)`;
+      await log(userId, asset, "error", reason);
+      return notExecuted(reason);
+    }
+    capitalLabel = `capital ${fmt(capital)} x ${settings.riskPct}%`;
+    await log(userId, asset, "info",
+      `autoconfiguração (${settings.autoConfig ? "automático" : "manual"}): capital ${fmt(capital)} (${capitalSource}), risco ${recommended.riskPct}% = ${fmt(sizing.riskAmount)}, stop ${(sizing.stopDistancePct * 100).toFixed(2)}%, stake ${stake} via ${executionBroker}, limite de perda diária ${fmt(recommended.dailyLossLimit ?? 0)}`);
   }
-  const stake = sizing.stake;
-  if (stake < 1) {
-    await log(userId, asset, "error", `execução abortada: stake calculado ${stake} abaixo do mínimo operacional (capital ${fmt(capital)}, risco ${settings.riskPct}%)`);
-    return false;
-  }
-  await log(userId, asset, "info",
-    `autoconfiguração (${settings.autoConfig ? "automático" : "manual"}): capital ${fmt(capital)} (${capitalSource}), risco ${recommended.riskPct}% = ${fmt(sizing.riskAmount)}, stop ${(sizing.stopDistancePct * 100).toFixed(2)}%, stake ${stake} via ${executionBroker}, limite de perda diária ${fmt(recommended.dailyLossLimit ?? 0)}`);
 
   if (!terminalDbAvailable()) {
-    await log(userId, asset, "error", "execução abortada: banco indisponível, claim idempotente impossível — não arriscar duplicar ordem");
-    return false;
+    const reason = "execução abortada: banco indisponível, claim idempotente impossível — não arriscar duplicar ordem";
+    await log(userId, asset, "error", reason);
+    return notExecuted(reason);
   }
   // Último ponto antes do claim/ordem: tentativa abandonada por timeout
   // (ou rodada substituída pelo watchdog) nunca executa tarde. Depois do
   // claim quem protege contra duplicação é o signal_key único.
   if (isAbandoned?.()) {
-    await log(userId, asset, "warn", "execução abortada: tentativa abandonada por timeout/rodada substituída — nenhuma ordem enviada");
-    return false;
+    const reason = "execução abortada: tentativa abandonada por timeout/rodada substituída — nenhuma ordem enviada";
+    await log(userId, asset, "warn", reason);
+    return notExecuted(reason);
   }
   let claimed = false;
   try {
     claimed = await claimSignal(userId, signal.signalKey);
   } catch (error) {
-    await log(userId, asset, "error",
-      `execução abortada: claim idempotente falhou (${error instanceof Error ? error.message : "erro"}) — não executar sem garantia anti-duplicação`);
-    return false;
+    const reason = `execução abortada: claim idempotente falhou (${error instanceof Error ? error.message : "erro"}) — não executar sem garantia anti-duplicação`;
+    await log(userId, asset, "error", reason);
+    return notExecuted(reason);
   }
   if (!claimed) {
-    await log(userId, asset, "info", `sinal já executado antes (signal_key ${signal.signalKey}) — não duplicar`);
-    return false;
+    const reason = `sinal já executado antes (signal_key ${signal.signalKey}) — não duplicar`;
+    await log(userId, asset, "info", reason);
+    return notExecuted(reason);
   }
 
   await log(userId, asset, "signal",
-    `EXECUTANDO AUTOMATICAMENTE (sem confirmação): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} stake ${stake} (capital ${fmt(capital)} x ${settings.riskPct}%) via ${derivCred ? "Deriv" : "Binance"}`);
+    testStrategy
+      ? `EXECUÇÃO AUTOMÁTICA ${TEST_STRATEGY_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação — prova da estrutura autônoma, conta real intocada): ${signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing) + fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min. Enviando proposal + buy dos dois contratos…`
+      : `EXECUTANDO AUTOMATICAMENTE (sem confirmação): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} stake ${stake} (${capitalLabel}) via ${derivCred ? "Deriv" : "Binance"}`);
 
-  try {
-    const outcome = derivCred
-      ? await executeOnDeriv(userId, derivCred, signal, stake)
-      : await executeOnBinance(binanceCred as BinanceCredential, signal, stake);
-
+  // Grava posição gerenciada + operações divididas (uma por contrato na
+  // Deriv, como no interno; Binance é uma ordem só). Usado também na
+  // compra parcial: contrato aberto nunca fica sem monitoramento.
+  const recordOutcome = async (
+    outcome: ExecutionOutcome,
+  ): Promise<{ positionId: number | null; operationIds: number[] }> => {
+    let positionId: number | null = null;
     try {
-      await persistPosition(userId, signal, outcome, stake);
+      positionId = await persistPosition(userId, signal, outcome, stake);
     } catch (error) {
-      // A ordem já foi enviada: registrar o erro alto, mas a operação abaixo
-      // ainda guarda o rastro; monitoramento em memória segue via logs.
       await log(userId, asset, "error",
         `posição executada mas falhou ao gravar em terminal_positions (${error instanceof Error ? error.message : "erro"}) — verificar manualmente: ${outcome.detail}`);
     }
+    const operationIds: number[] = [];
     try {
-      await (recordOperation as AnyFn)({
-        userId,
-        user_id: userId,
-        asset,
-        strategy: signal.strategy,
-        broker: outcome.broker,
-        direction: signal.direction,
-        side: signal.direction,
-        entry: outcome.entryPrice,
-        entryPrice: outcome.entryPrice,
-        entry_price: outcome.entryPrice,
-        stop: signal.stop,
-        stop_price: signal.stop,
-        tp1: signal.tp1,
-        tp1_price: signal.tp1,
-        tp2: signal.tp2,
-        tp2_price: signal.tp2,
-        stake,
-        quantity: outcome.quantity,
-        contractIds: outcome.contractIds,
-        contract_ids: outcome.contractIds,
-        signalKey: signal.signalKey,
-        signal_key: signal.signalKey,
-        status: "open",
-        reason: signal.reason,
-      });
+      const symbol =
+        outcome.broker === "deriv"
+          ? (derivSymbol(signal.asset) ?? signal.asset)
+          : binanceSymbol(signal.asset);
+      const legs =
+        outcome.contractIds.length > 0
+          ? outcome.contractIds.map((contractId) => ({
+              externalId: contractId,
+              stake: round2(stake / outcome.contractIds.length),
+            }))
+          : [{ externalId: null as string | null, stake }];
+      for (const leg of legs) {
+        const id = await recordOperation({
+          userId: Number(userId),
+          broker: outcome.broker,
+          accountId: outcome.accountId,
+          symbol,
+          strategy: signal.strategy,
+          direction: signal.direction,
+          stake: leg.stake,
+          status: "open",
+          externalId: leg.externalId,
+          meta: {
+            signalKey: signal.signalKey,
+            entry: outcome.entryPrice,
+            stop: signal.stop,
+            tp1: signal.tp1,
+            tp2: signal.tp2,
+            contractIds: outcome.contractIds,
+            multiplier: outcome.multiplier,
+            testStrategy,
+            reason: signal.reason,
+          },
+        });
+        operationIds.push(id);
+      }
     } catch (error) {
       await log(userId, asset, "error",
         `falhou ao registrar operação (${error instanceof Error ? error.message : "erro"}) — posição segue monitorada`);
     }
+    return { positionId, operationIds };
+  };
 
-    await log(userId, asset, "signal", `execução concluída via ${outcome.broker}: ${outcome.detail}`);
-    return true;
+  try {
+    const outcome = derivCred
+      ? await executeOnDeriv(userId, derivCred, signal, stake, {
+          forcedAccountId: testStrategy ? options?.forcedAccountId : undefined,
+          fixedMultiplier: testStrategy ? TEST_STRATEGY_MULTIPLIER : undefined,
+        })
+      : await executeOnBinance(binanceCred as BinanceCredential, signal, stake);
+
+    const { positionId, operationIds } = await recordOutcome(outcome);
+    await log(userId, asset, "signal",
+      testStrategy
+        ? `${TEST_STRATEGY_NAME} ABRIU na DEMO pela estrutura autônoma: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`
+        : `execução concluída via ${outcome.broker}: ${outcome.detail}`);
+    return {
+      executed: true,
+      contractIds: outcome.contractIds,
+      operationIds,
+      positionId,
+      accountId: outcome.accountId,
+      reason: testStrategy
+        ? `${TEST_STRATEGY_NAME} disparada na DEMO pela mesma estrutura autônoma`
+        : "execução disparada",
+    };
   } catch (error) {
     // O claim permanece: o mesmo sinal não será reexecutado (anti-duplicação
     // vale também para falha parcial — melhor perder o trade que duplicar).
+    const partial = error as PartialExecutionError;
+    const message = error instanceof Error ? error.message : "erro desconhecido";
+    if (partial.contractIds && partial.contractIds.length > 0) {
+      const outcome: ExecutionOutcome = {
+        broker: "deriv",
+        entryPrice: signal.entry,
+        quantity: null,
+        contractIds: partial.contractIds,
+        multiplier: partial.multiplier ?? null,
+        detail: `compra dividida parcial: ${partial.contractIds.length} contrato(s) aberto(s) antes da falha (${message})`,
+        accountId: partial.accountId ?? options?.forcedAccountId ?? null,
+      };
+      const { positionId, operationIds } = await recordOutcome(outcome);
+      await log(userId, asset, "error",
+        `execução parcial (${message}); contrato(s) ${partial.contractIds.join(", ")} gravado(s) na posição gerenciada #${positionId ?? "—"} para o monitor fechar — signal_key ${signal.signalKey} permanece reivindicado`);
+      return {
+        executed: true,
+        contractIds: partial.contractIds,
+        operationIds,
+        positionId,
+        accountId: outcome.accountId,
+        reason: `compra parcial registrada e monitorada (${message})`,
+      };
+    }
     await log(userId, asset, "error",
-      `execução falhou (${error instanceof Error ? error.message : "erro desconhecido"}); signal_key ${signal.signalKey} permanece reivindicado para não duplicar`);
-    return false;
+      `execução falhou (${message}); signal_key ${signal.signalKey} permanece reivindicado para não duplicar`);
+    return notExecuted(message);
   }
 }
 
@@ -1196,11 +1388,398 @@ export async function analyzeAsset(
         `sinal válido BLOQUEADO pelas guardas (rechecagem na execução): ${freshState.reasons.join("; ")}`);
       return false;
     }
-    return executeSignal(userId, signal, settings, options.isAbandoned);
+    return (await executeSignal(userId, signal, settings, options.isAbandoned)).executed;
   });
   await log(userId, asset, executed ? "signal" : "warn",
     `resultado final: ${executed ? "SINAL EXECUTADO AUTOMATICAMENTE" : "sinal não executado (ver motivo acima)"}`);
   return analysis;
+}
+
+// ---------------------------------------------------------------------------
+// Estratégia de Teste (paridade 17/12/2026): prova DEMO na mesma estrutura
+// autônoma. Claim singleton em terminal_test_strategy + claim único no
+// ledger (executeSignal) tornam a invocação duplicada idempotente: com
+// prova ativa, devolve a evidência existente e não abre nada de novo.
+// ---------------------------------------------------------------------------
+
+export interface TestStrategyManaged {
+  id: number | null;
+  state: string;
+  direction: string;
+  entry: number | null;
+  tp1: number | null;
+  tp2: number | null;
+  contractIds: string[];
+  openedAt: string | null;
+  closedReason: string | null;
+}
+
+export interface TestStrategyState {
+  enabled: boolean;
+  /** Conta DEMO que a prova usaria (null = sem demo na credencial). */
+  accountId: string | null;
+  symbol: string;
+  stakeTotal: number;
+  maxHoldMinutes: number;
+  claimActive: boolean;
+  openManaged: TestStrategyManaged | null;
+  lastManaged: TestStrategyManaged | null;
+}
+
+export interface TestStrategyRun {
+  ok: boolean;
+  status: "disparada" | "ja_aberta" | "bloqueada" | "falhou";
+  reason: string;
+  accountId: string | null;
+  symbol: string;
+  signal: {
+    direction: "buy" | "sell";
+    entry: number;
+    stop: number;
+    tp1: number;
+    tp2: number;
+    rr1: number;
+    rr2: number;
+    movingAverage: number;
+    reason: string;
+  } | null;
+  guardReasons: string[];
+  sessionOpen: boolean;
+  sessionBypassed: boolean;
+  claimKey: string | null;
+  operationIds: number[];
+  contractIds: string[];
+  managedId: number | null;
+  managedState: string | null;
+  stakeTotal: number;
+  latencyMs: number;
+  startedAt: string;
+  finishedAt: string;
+}
+
+function mapTestManaged(row: Row): TestStrategyManaged {
+  const pos = rowToPosition(row);
+  return {
+    id: pickNumber(row, ["id"]),
+    state: pickString(row, ["status"]) === "closed" ? "closed" : "open",
+    direction: pos?.direction ?? "buy",
+    entry: pos?.entryPrice ?? null,
+    tp1: pos?.tp1Price ?? null,
+    tp2: pos?.tp2Price ?? null,
+    contractIds: pos?.contractIds ?? [],
+    openedAt: dateValueToIso(row.opened_at),
+    closedReason: pickString(row, ["close_reason"]),
+  };
+}
+
+async function testManagedRows(userId: UserId): Promise<Row[]> {
+  if (!terminalDbAvailable()) return [];
+  await ensureTerminalTables();
+  return query<Row>(
+    `SELECT * FROM terminal_positions
+      WHERE user_id = $1 AND strategy = $2
+      ORDER BY opened_at DESC, id DESC LIMIT 5`,
+    [userId, TEST_STRATEGY_NAME],
+  );
+}
+
+async function openTestManaged(userId: UserId): Promise<TestStrategyManaged | null> {
+  const rows = await testManagedRows(userId);
+  const open = rows.find((r) => pickString(asRecord(r), ["status"]) !== "closed");
+  return open ? mapTestManaged(asRecord(open)) : null;
+}
+
+export async function getTestStrategyState(userId: UserId): Promise<TestStrategyState> {
+  let enabled = true;
+  let claimActive = false;
+  if (terminalDbAvailable()) {
+    try {
+      await ensureTerminalTables();
+      const rows = await query<Row>(
+        "SELECT enabled, claim_at FROM terminal_test_strategy WHERE user_id = $1 LIMIT 1",
+        [userId],
+      );
+      const row = asRecord(rows?.[0]);
+      if (rows && rows.length > 0) {
+        enabled = pickBool(row, ["enabled"]) ?? true;
+        const claimAt = row.claim_at;
+        const claimMs =
+          claimAt instanceof Date ? claimAt.getTime() : Date.parse(String(claimAt ?? ""));
+        claimActive =
+          Number.isFinite(claimMs) && Date.now() - claimMs <= TEST_STRATEGY_CLAIM_STALE_MS;
+      }
+    } catch {
+      // estado é diagnóstico; sem leitura, default ativada como no interno
+    }
+  }
+  const cred = await loadDerivCredential(userId).catch(() => null);
+  const demo = pickDemoAccount(cred?.accounts);
+  const rows = await testManagedRows(userId).catch(() => [] as Row[]);
+  const openRow = rows.find((r) => pickString(asRecord(r), ["status"]) !== "closed");
+  return {
+    enabled,
+    accountId: demo?.id ?? null,
+    symbol: TEST_STRATEGY_SYMBOL,
+    stakeTotal: TEST_STRATEGY_STAKE_TOTAL,
+    maxHoldMinutes: TEST_STRATEGY_MAX_HOLD_MS / 60000,
+    claimActive: claimActive || openRow !== undefined,
+    openManaged: openRow ? mapTestManaged(asRecord(openRow)) : null,
+    lastManaged: rows[0] ? mapTestManaged(asRecord(rows[0])) : null,
+  };
+}
+
+export async function setTestStrategyEnabled(
+  userId: UserId,
+  enabled: boolean,
+): Promise<TestStrategyState> {
+  await ensureTerminalTables();
+  await query(
+    `INSERT INTO terminal_test_strategy (user_id, enabled, updated_at)
+     VALUES ($1, $2, now())
+     ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
+    [userId, enabled],
+  );
+  await log(userId, "BTC", "info",
+    enabled
+      ? `${TEST_STRATEGY_NAME} ativada — pronta para rodar a prova na DEMO.`
+      : `${TEST_STRATEGY_NAME} desativada — nenhuma nova prova dispara (posição de prova já aberta segue gerenciada e fechada pelo monitor).`);
+  return getTestStrategyState(userId);
+}
+
+/** Claim singleton atômico; claim velho (>90s) sem prova aberta é retomado. */
+async function acquireTestClaim(userId: UserId): Promise<string | null> {
+  const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const rows = await query<Row>(
+    `INSERT INTO terminal_test_strategy (user_id, claim_run_id, claim_at, updated_at)
+     VALUES ($1, $2, now(), now())
+     ON CONFLICT (user_id) DO UPDATE SET
+       claim_run_id = EXCLUDED.claim_run_id, claim_at = now(),
+       managed_position_id = NULL, updated_at = now()
+     WHERE terminal_test_strategy.claim_at IS NULL
+        OR terminal_test_strategy.claim_at < now() - ($3::text || ' milliseconds')::interval
+     RETURNING claim_run_id`,
+    [userId, runId, String(TEST_STRATEGY_CLAIM_STALE_MS)],
+  );
+  return rows && rows.length > 0 ? runId : null;
+}
+
+async function releaseTestClaim(userId: UserId, runId: string): Promise<void> {
+  await query(
+    `UPDATE terminal_test_strategy
+        SET claim_run_id = NULL, claim_at = NULL, updated_at = now()
+      WHERE user_id = $1 AND claim_run_id = $2`,
+    [userId, runId],
+  ).catch(() => undefined);
+}
+
+export async function runTestStrategy(userId: UserId): Promise<TestStrategyRun> {
+  const startedAt = new Date();
+  const session = isSessionOpen(startedAt);
+  const base = {
+    accountId: null as string | null,
+    symbol: TEST_STRATEGY_SYMBOL,
+    signal: null as TestStrategyRun["signal"],
+    guardReasons: [] as string[],
+    sessionOpen: session.open,
+    sessionBypassed: !session.open,
+    claimKey: null as string | null,
+    operationIds: [] as number[],
+    contractIds: [] as string[],
+    managedId: null as number | null,
+    managedState: null as string | null,
+    stakeTotal: TEST_STRATEGY_STAKE_TOTAL,
+    startedAt: startedAt.toISOString(),
+  };
+  const finish = (partial: Partial<TestStrategyRun>): TestStrategyRun => ({
+    ok: false,
+    status: "falhou",
+    reason: "",
+    ...base,
+    ...partial,
+    latencyMs: Date.now() - startedAt.getTime(),
+    finishedAt: new Date().toISOString(),
+  });
+
+  if (!terminalDbAvailable()) {
+    const reason = `${TEST_STRATEGY_NAME} não disparou: banco do terminal indisponível — claim idempotente impossível, nenhuma ordem enviada.`;
+    return finish({ status: "bloqueada", reason, guardReasons: [reason] });
+  }
+  await ensureTerminalTables();
+
+  const state = await getTestStrategyState(userId);
+  base.accountId = state.accountId;
+  if (!state.enabled) {
+    const reason = `${TEST_STRATEGY_NAME} desativada — nenhuma ordem disparada. Reative para rodar a prova na DEMO.`;
+    await log(userId, "BTC", "warn", `${TEST_STRATEGY_NAME}: ${reason}`);
+    return finish({ status: "bloqueada", reason });
+  }
+  if (state.openManaged) {
+    const reason = `${TEST_STRATEGY_NAME} já tem uma prova ativa (posição gerenciada #${state.openManaged.id ?? "—"}) — invocação duplicada ignorada, nada foi aberto de novo.`;
+    await log(userId, "BTC", "warn", reason);
+    return finish({
+      ok: true,
+      status: "ja_aberta",
+      reason,
+      managedId: state.openManaged.id,
+      managedState: state.openManaged.state,
+      contractIds: state.openManaged.contractIds,
+    });
+  }
+
+  const runId = await acquireTestClaim(userId).catch(() => null);
+  if (!runId) {
+    const open = await openTestManaged(userId).catch(() => null);
+    const reason = open
+      ? `${TEST_STRATEGY_NAME} já tem uma prova ativa (posição gerenciada #${open.id ?? "—"}) — invocação duplicada ignorada, nada foi aberto de novo.`
+      : `${TEST_STRATEGY_NAME} já está rodando (claim ativo) — invocação duplicada ignorada, nada foi aberto de novo.`;
+    await log(userId, "BTC", "warn", reason);
+    return finish({
+      ok: open !== null,
+      status: "ja_aberta",
+      reason,
+      managedId: open?.id ?? null,
+      managedState: open?.state ?? null,
+      contractIds: open?.contractIds ?? [],
+    });
+  }
+
+  let managedCreated = false;
+  try {
+    // Conta DEMO da credencial, nunca a selecionada se for real.
+    const cred = await loadDerivCredential(userId);
+    const demo = pickDemoAccount(cred?.accounts);
+    if (!cred || !demo) {
+      const reason = `${TEST_STRATEGY_NAME} não disparou: nenhuma conta DEMO encontrada na credencial Deriv conectada (a prova nunca usa a conta real). Nenhuma ordem enviada.`;
+      await log(userId, "BTC", "error", reason);
+      await releaseTestClaim(userId, runId);
+      return finish({ status: "bloqueada", reason, guardReasons: [reason] });
+    }
+    base.accountId = demo.id;
+
+    await log(userId, "BTC", "info",
+      `${TEST_STRATEGY_NAME} acionada: sinal simples e determinístico em ${TEST_STRATEGY_SYMBOL} (último fechamento 1M vs média móvel curta de 5 velas, sem IA) pela MESMA estrutura autônoma da Bit Action — guardas, claim único no ledger, 2 operações divididas, posição gerenciada e monitoramento contínuo. Conta DEMO ${demo.id} apenas (conta real nunca tocada), stake fixo USD ${TEST_STRATEGY_STAKE_TOTAL.toFixed(2)} total. Buscando velas ao vivo…`);
+
+    // Guardas de risco/espelho (sessão desviada só aqui, logado abaixo).
+    const risk = await getStrategyState(userId, { testStrategy: true });
+    if (!risk.canTrade) {
+      const reason = `${TEST_STRATEGY_NAME} não disparou: ${risk.reasons.join("; ")}. Nenhuma ordem foi enviada.`;
+      await log(userId, "BTC", "warn", reason);
+      await releaseTestClaim(userId, runId);
+      return finish({ status: "bloqueada", reason, guardReasons: risk.reasons });
+    }
+
+    // Velas 1M ao vivo da Deriv (mesma fonte do símbolo operado), 1 retry.
+    let candles: Candle[] = [];
+    let fetchError = "";
+    for (let attempt = 0; attempt < 2 && candles.length < 5; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+      try {
+        const raw = await derivPublicCandles(TEST_STRATEGY_SYMBOL, 60, 10);
+        candles = closedOnly(raw, 60_000, new Date());
+      } catch (error) {
+        fetchError = error instanceof Error ? error.message : "erro desconhecido buscando velas";
+      }
+    }
+    const built = buildTestSignal(candles, demo.id, new Date());
+    if (!("signal" in built)) {
+      const reason = `${TEST_STRATEGY_NAME} não disparou: ${built.guardReasons.join(" ")}${fetchError ? ` (${fetchError})` : ""}`;
+      await log(userId, "BTC", "error", reason);
+      await releaseTestClaim(userId, runId);
+      return finish({ status: "falhou", reason, guardReasons: built.guardReasons });
+    }
+    const signalInfo: TestStrategyRun["signal"] = {
+      direction: built.signal.direction,
+      entry: built.signal.entry,
+      stop: built.signal.stop,
+      tp1: built.signal.tp1,
+      tp2: built.signal.tp2,
+      rr1: built.rr1,
+      rr2: built.rr2,
+      movingAverage: built.movingAverage,
+      reason: built.signal.reason,
+    };
+    base.signal = signalInfo;
+    await log(userId, "BTC", "info",
+      `${TEST_STRATEGY_NAME} — SINAL SIMPLES ${built.signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL}: entrada ${fmt(built.signal.entry)} · média curta ${fmt(built.movingAverage)} · stop ${fmt(built.signal.stop)} (0,12%) · alvo 1 ${fmt(built.signal.tp1)} (RR 1:${built.rr1.toFixed(1)}) · alvo 2 ${fmt(built.signal.tp2)} (RR 1:${built.rr2.toFixed(1)}). ${built.signal.reason}`);
+    await log(userId, "BTC", session.open ? "info" : "warn",
+      session.open
+        ? `${TEST_STRATEGY_NAME} — guarda de sessão: aprovada (dentro da janela de Brasília). Coerência aprovada, stop ${(built.stopPct * 100).toFixed(2)}% (máx. 1,5%), RR alvo 2 1:${built.rr2.toFixed(1)} (mín. 1:2), risco do dia livre (${risk.opsToday} operações, ${risk.lossesToday} losses), conta DEMO conferida (${demo.id}).`
+        : `${TEST_STRATEGY_NAME} — guarda de sessão DESVIADA só para esta prova rotulada na DEMO (fora das janelas 04h–07h, 09h30–12h, 14h–17h; a Bit Action segue bloqueada fora de sessão). Todas as outras guardas valem: coerência aprovada, stop ${(built.stopPct * 100).toFixed(2)}% (máx. 1,5%), RR alvo 2 1:${built.rr2.toFixed(1)} (mín. 1:2), risco do dia livre, frescor da vela, claim único e conta DEMO conferida (${demo.id}).`);
+    if (built.guardReasons.length > 0) {
+      const reason = `${TEST_STRATEGY_NAME} não disparou: ${built.guardReasons.join(" ")} Nenhuma ordem foi enviada.`;
+      await log(userId, "BTC", "warn", reason);
+      await releaseTestClaim(userId, runId);
+      return finish({ status: "bloqueada", reason, guardReasons: built.guardReasons });
+    }
+
+    const settings =
+      (await loadSettings(userId)) ??
+      { capital: null, riskPct: 1, autoConfig: true, enabled: true };
+    // Serializa com as execuções da Bit Action e reconfere prova aberta +
+    // guardas dentro da trava (nada abre duas vezes, limite não fura).
+    const result = await withUserExecutionLock(userId, async () => {
+      const open = await openTestManaged(userId);
+      if (open) return null;
+      const fresh = await getStrategyState(userId, { testStrategy: true });
+      if (!fresh.canTrade) {
+        return {
+          ...notExecuted(fresh.reasons.join("; ")),
+          guardReasons: fresh.reasons,
+        } as ExecuteSignalResult & { guardReasons?: string[] };
+      }
+      return executeSignal(userId, built.signal, settings, undefined, {
+        testStrategy: true,
+        forcedAccountId: demo.id,
+      });
+    });
+    if (result === null) {
+      const open = await openTestManaged(userId);
+      const reason = `${TEST_STRATEGY_NAME} já tem uma prova ativa (posição gerenciada #${open?.id ?? "—"}) — nada foi aberto de novo.`;
+      await log(userId, "BTC", "warn", reason);
+      return finish({
+        ok: true,
+        status: "ja_aberta",
+        reason,
+        managedId: open?.id ?? null,
+        managedState: open?.state ?? null,
+        contractIds: open?.contractIds ?? [],
+      });
+    }
+    if (!result.executed) {
+      const guardReasons =
+        (result as { guardReasons?: string[] }).guardReasons ?? [result.reason];
+      const reason = `${TEST_STRATEGY_NAME} não disparou: ${result.reason}. Nenhuma posição de prova foi aberta.`;
+      await log(userId, "BTC", "warn", reason);
+      await releaseTestClaim(userId, runId);
+      return finish({ status: "bloqueada", reason, guardReasons, claimKey: built.signal.signalKey });
+    }
+    managedCreated = true;
+    await query(
+      `UPDATE terminal_test_strategy SET managed_position_id = $3, updated_at = now()
+        WHERE user_id = $1 AND claim_run_id = $2`,
+      [userId, runId, result.positionId],
+    ).catch(() => undefined);
+    const reason =
+      result.contractIds.length > 0
+        ? `${TEST_STRATEGY_NAME} ABRIU na DEMO pela estrutura autônoma: contrato(s) ${result.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${result.operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${result.positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`
+        : `${TEST_STRATEGY_NAME} disparou na DEMO pela estrutura autônoma (operações ${result.operationIds.map((id) => `#${id}`).join(" e ")}, posição gerenciada #${result.positionId ?? "—"}); o monitoramento contínuo fecha por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`;
+    await log(userId, "BTC", "signal", reason);
+    return finish({
+      ok: true,
+      status: "disparada",
+      reason,
+      claimKey: built.signal.signalKey,
+      operationIds: result.operationIds,
+      contractIds: result.contractIds,
+      managedId: result.positionId,
+      managedState: "open",
+    });
+  } catch (error) {
+    const reason = `${TEST_STRATEGY_NAME} falhou antes de concluir: ${error instanceof Error ? error.message : "erro desconhecido"}.`;
+    await log(userId, "BTC", "error", reason);
+    if (!managedCreated) await releaseTestClaim(userId, runId);
+    return finish({ status: "falhou", reason });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,6 +1803,9 @@ interface ManagedPosition {
   signalKey: string | null;
   partialDone: boolean;
   breakevenDone: boolean;
+  /** Conta onde abriu (prova DEMO só fecha nela); null em linhas antigas. */
+  accountId: string | null;
+  openedAtMs: number | null;
 }
 
 // Estado em memória que sobrevive a falha de UPDATE no banco: impede fechar
@@ -1276,6 +1858,12 @@ function rowToPosition(row: Row): ManagedPosition | null {
     signalKey: pickString(row, ["signal_key", "signalKey"]),
     partialDone: pickBool(row, ["partial_done", "partialDone"]) ?? false,
     breakevenDone: pickBool(row, ["breakeven_done", "breakevenDone"]) ?? false,
+    accountId: pickString(row, ["account_id", "accountId"]),
+    openedAtMs: (() => {
+      const raw = row.opened_at ?? row.openedAt;
+      const ms = raw instanceof Date ? raw.getTime() : Date.parse(String(raw ?? ""));
+      return Number.isFinite(ms) ? ms : null;
+    })(),
   };
 }
 
@@ -1316,6 +1904,13 @@ function estimatePnl(
 ): number {
   const dir = pos.direction === "buy" ? 1 : -1;
   const move = dir * (exitPrice - pos.entryPrice);
+  if (isTestStrategyPosition(pos)) {
+    // Prova: stake fixo x100 — PnL real é stake x multiplicador x
+    // movimento%, não stake inteiro no stop (stop de 0,12% = USD 0,48).
+    return pos.entryPrice > 0
+      ? round2(pos.stake * fraction * TEST_STRATEGY_MULTIPLIER * (move / pos.entryPrice))
+      : 0;
+  }
   if (pos.broker === "binance" && pos.quantity !== null && pos.quantity > 0) {
     return round2(pos.quantity * fraction * move);
   }
@@ -1386,7 +1981,16 @@ async function closePositionFraction(
     if (pos.broker === "deriv") {
       const cred = await loadDerivCredential(pos.userId);
       if (!cred) throw new Error("credencial Deriv não encontrada para fechar posição");
-      const accountId = await resolveDerivAccount(cred);
+      // Fecha na conta onde abriu, não na selecionada agora (trocar
+      // demo/real no painel não pode mandar o sell para a conta errada).
+      // Prova de teste: só fecha com account_id DEMO gravado — sem ele
+      // ou com conta real, recusa em vez de tocar a conta real.
+      if (isTestStrategyPosition(pos) && !isDemoAccountId(pos.accountId)) {
+        throw new Error(
+          `${TEST_STRATEGY_NAME}: fechamento recusado — posição sem conta DEMO gravada (${pos.accountId ?? "sem account_id"}); a conta real nunca é tocada pela prova.`,
+        );
+      }
+      const accountId = pos.accountId ?? (await resolveDerivAccount(cred));
       if (!accountId) throw new Error("conta Deriv não resolvida para fechar posição");
       // Parcial fecha o 1º contrato (o do TP1); fechamento total fecha os
       // restantes (se a parcial já saiu, só o 2º).
@@ -1486,22 +2090,30 @@ async function monitorPosition(
   const stopHit = dir * (price - pos.stopPrice) <= 0;
   const tp2Hit = dir * (price - pos.tp2Price) >= 0;
   const tp1Hit = dir * (price - pos.tp1Price) >= 0;
-  const sessionEnding =
-    !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
+  // Estratégia de Teste roda fora de sessão de propósito: o fim de sessão
+  // NÃO fecha a prova; quem fecha é o relógio de 4min (depois das
+  // transições parcial/break-even/trailing do mesmo ciclo).
+  const isTest = isTestStrategyPosition(pos);
+  const timeClose = isTest && testTimeCloseDue(pos.openedAtMs);
+  const sessionEnding = isTest
+    ? false
+    : !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
 
   // Ordem do ciclo (monitorOrder.ts): stop fecha tudo; parcial TP1 /
   // break-even / trailing ANTES do fechamento forçado (TP2 ou fim de
   // sessão), que fecha o restante no mesmo ciclo. Antes o forçado
   // disparava primeiro e retornava, pulando as transições.
   const plan = planMonitorActions({
-    stopHit, tp1Hit, tp2Hit, sessionEnding,
+    stopHit, tp1Hit, tp2Hit, sessionEnding, timeClose,
     partialDone: pos.partialDone, breakevenDone: pos.breakevenDone,
     moved, riskDistance,
   });
   const forcedClose = plan.includes("forced-close");
   const forcedReason = tp2Hit
     ? `TP2 atingido em ${fmt(pos.tp2Price)}`
-    : "fechamento 5min antes do fim da sessão";
+    : timeClose
+      ? `tempo máximo da ${TEST_STRATEGY_NAME} atingido (${TEST_STRATEGY_MAX_HOLD_MS / 60000} min) — fechamento automático de prova na DEMO`
+      : "fechamento 5min antes do fim da sessão";
 
   // Fechamento total no stop: proteção máxima, nenhuma transição antes.
   if (plan.includes("close-stop")) {
@@ -2023,6 +2635,8 @@ export interface AutomationHealth {
   positions: {
     openManaged: number;
   };
+  /** Estratégia de Teste (prova DEMO): toggle, claim e prova aberta/última. */
+  testStrategy: TestStrategyState | null;
 }
 
 export async function getAutomationHealth(
@@ -2104,6 +2718,8 @@ export async function getAutomationHealth(
     };
   }
 
+  const testStrategy = await getTestStrategyState(userId).catch(() => null);
+
   return {
     generatedAt: new Date(nowMs).toISOString(),
     analysis: {
@@ -2130,6 +2746,7 @@ export async function getAutomationHealth(
     },
     risk,
     positions: { openManaged },
+    testStrategy,
   };
 }
 

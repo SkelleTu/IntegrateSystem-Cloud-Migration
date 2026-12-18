@@ -228,6 +228,17 @@ const DDL: string[] = [
      expires_at timestamptz NOT NULL,
      created_at timestamptz NOT NULL DEFAULT now()
    )`,
+  // Estratégia de Teste (paridade 17/12/2026): toggle próprio + claim
+  // singleton por usuário (invocação duplicada devolve a prova ativa,
+  // nunca abre outra). Default ativada, como no terminal interno.
+  `CREATE TABLE IF NOT EXISTS terminal_test_strategy (
+     user_id int PRIMARY KEY,
+     enabled boolean NOT NULL DEFAULT true,
+     claim_run_id text,
+     claim_at timestamptz,
+     managed_position_id int,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
   `CREATE TABLE IF NOT EXISTS terminal_sync_mode (
      user_id int PRIMARY KEY,
      mirror_mode boolean NOT NULL DEFAULT false,

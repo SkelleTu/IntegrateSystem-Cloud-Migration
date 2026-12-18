@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, Bot, Check, Eraser, Loader2, Play, RefreshCw, Save, ShieldAlert, X } from "lucide-react";
 import {
-  analisarAtivo, buscarConfigEstrategia, buscarEstadoEstrategia, buscarLogsEstrategia, buscarSaudeAutomacao,
-  buscarVeredito, fmtHora, fmtMs, fmtNumero, rotuloErro, salvarConfigEstrategia,
-  type AutomationHealth, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState, type StrategyVerdict,
+  analisarAtivo, buscarConfigEstrategia, buscarEstadoEstrategia, buscarEstrategiaTeste, buscarLogsEstrategia,
+  buscarSaudeAutomacao, buscarVeredito, definirEstrategiaTeste, fmtHora, fmtMs, fmtNumero, rodarEstrategiaTeste,
+  rotuloErro, salvarConfigEstrategia,
+  type AutomationHealth, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState,
+  type StrategyVerdict, type TestStrategyState,
 } from "./api";
 
 const ATIVOS: { asset: StrategyAsset; nome: string }[] = [
@@ -48,6 +50,101 @@ function linhasRisco(risco: AutomationHealth["risk"] | undefined): { rotulo: str
 
 const inputCls = "w-full rounded-md border border-white/10 bg-black/50 px-2.5 py-1.5 text-sm text-white outline-none focus:border-cyan-400/60";
 const rotuloCls = "mb-1 block text-[11px] font-semibold uppercase tracking-wider text-zinc-400";
+
+// Estratégia de Teste (paridade 17/12/2026): prova DEMO na mesma estrutura
+// autônoma — sinal simples BTC 1M vs MA5, stake fixo USD 4 em 2 contratos,
+// sessão desviada só nesta prova, monitor fecha em até 4min. Toggle próprio.
+function TestStrategyCard({ onDone }: { onDone?: () => void }) {
+  const [st, setSt] = useState<TestStrategyState | null>(null);
+  const [rodando, setRodando] = useState(false);
+  const [alternando, setAlternando] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const carregar = useCallback(async () => {
+    try { setSt(await buscarEstrategiaTeste()); } catch { /* card complementar */ }
+  }, []);
+  useEffect(() => {
+    void carregar();
+    const id = window.setInterval(() => { if (!document.hidden) void carregar(); }, 10000);
+    return () => window.clearInterval(id);
+  }, [carregar]);
+
+  const rodar = async () => {
+    setRodando(true); setMsg(null);
+    try {
+      const r = await rodarEstrategiaTeste();
+      setMsg(r.reason);
+      onDone?.();
+    } catch (e) {
+      setMsg(`Estratégia de Teste não concluiu: ${rotuloErro(e)}`);
+    } finally { setRodando(false); void carregar(); }
+  };
+  const alternar = async () => {
+    if (!st) return;
+    setAlternando(true);
+    try {
+      const novo = await definirEstrategiaTeste(!st.enabled);
+      setSt(novo);
+      setMsg(novo.enabled
+        ? "Estratégia de Teste ativada — pronta para rodar a prova na DEMO."
+        : "Estratégia de Teste desativada — nenhuma nova prova dispara.");
+    } catch (e) {
+      setMsg(`Não foi possível ${st.enabled ? "desativar" : "ativar"} a Estratégia de Teste: ${rotuloErro(e)}`);
+    } finally { setAlternando(false); }
+  };
+
+  const open = st?.openManaged ?? null;
+  return (
+    <section aria-label="Estratégia de Teste — prova na conta DEMO"
+      className="rounded-lg border border-violet-400/30 bg-violet-400/[0.06] p-3">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <h3 className="text-xs font-black uppercase italic tracking-wide text-white">Estratégia de Teste</h3>
+        <span className="rounded bg-violet-400/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-violet-200">prova · DEMO</span>
+        <span className={`ml-auto text-[11px] font-bold ${!st ? "text-zinc-500" : st.enabled ? "text-emerald-300" : "text-red-300"}`}>
+          {!st ? "verificando…" : st.enabled ? "ativada" : "desativada"}
+        </span>
+      </div>
+      <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+        Sinal bem simples no BTC (último fechamento de 1M vs média móvel curta de 5 velas, sem IA) na{" "}
+        <strong className="text-zinc-100">mesma estrutura autônoma da Bit Action</strong>: guardas, claim único,
+        2 contratos divididos, posição gerenciada e monitoramento contínuo (parcial de 50% no alvo 1, break-even após
+        1:1, trailing). Só na conta <strong className="text-zinc-100">DEMO</strong>{st?.accountId ? <> ({st.accountId})</> : null}{" "}
+        (a real nunca é tocada), stake fixo de USD 4 no total, fecha sozinha em até 4 minutos pelo monitor.
+        Só a guarda de sessão é desviada nesta prova rotulada — todas as outras valem.
+      </p>
+      {open && (
+        <p className="mt-1.5 text-[11px] font-semibold tabular-nums text-amber-200" aria-live="polite">
+          Prova aberta agora: posição gerenciada #{open.id ?? "—"} · {open.direction.toUpperCase()} BTC
+          {" · entrada "}{fmtNumero(open.entry)}{" · alvo 1 "}{fmtNumero(open.tp1)}{" · alvo 2 "}{fmtNumero(open.tp2)}
+          {" — o monitoramento fecha em até 4 min."}
+        </p>
+      )}
+      {!open && st?.lastManaged?.state === "closed" && (
+        <p className="mt-1.5 text-[11px] text-zinc-500">
+          Última prova encerrada (posição #{st.lastManaged.id ?? "—"}
+          {st.lastManaged.closedReason ? `: ${st.lastManaged.closedReason}` : ""}).
+        </p>
+      )}
+      <div className="mt-2 flex gap-2">
+        <button type="button" onClick={() => void rodar()} disabled={rodando || !st?.enabled}
+          className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-400 px-3 py-2.5 text-[11px] font-black uppercase italic tracking-wide text-black transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50">
+          {rodando ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+          {rodando
+            ? "Estratégia de Teste disparando na DEMO…"
+            : open
+              ? "Prova já aberta — acompanhar no monitoramento"
+              : "Rodar Estratégia de Teste agora (DEMO)"}
+        </button>
+        <button type="button" onClick={() => void alternar()} disabled={alternando || !st}
+          aria-label={st?.enabled ? "Desativar Estratégia de Teste" : "Ativar Estratégia de Teste"}
+          className="flex-none rounded-lg border border-white/15 bg-white/5 px-3 py-2.5 text-[11px] font-bold text-zinc-200 hover:text-white disabled:opacity-50">
+          {st?.enabled ? "Desativar" : "Ativar"}
+        </button>
+      </div>
+      {msg && <p role="status" className="mt-1.5 text-[11px] leading-relaxed text-zinc-300">{msg}</p>}
+    </section>
+  );
+}
 
 export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () => void }) {
   const [ativo, setAtivo] = useState<StrategyAsset>("BTC");
@@ -206,6 +303,8 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
       </div>
       <p className="-mt-1 text-[11px] text-zinc-500">Bit Action: BTC e ETH · Sola Action: SOL. Sessões (Brasília): 04h–07h, 09h30–12h e 14h–17h.</p>
 
+      <TestStrategyCard onDone={() => { void carregarLogs(); void carregarEstado(); void carregarSaude(); onAnalyzeDone?.(); }} />
+
       {/* Estado de risco / sessão */}
       <section aria-label="Estado de risco e sessão" className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
         <h3 className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-300"><Bot className="h-4 w-4 text-cyan-300" /> Risco e sessão</h3>
@@ -267,6 +366,12 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
               <div><dt className="text-zinc-500">Última rodada</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.analysis.lastRoundCompletedAt ?? saude.analysis.lastRoundStartedAt)}</dd></div>
               <div><dt className="text-zinc-500">Próxima rodada</dt><dd className="font-bold tabular-nums text-white">{fmtHora(saude.analysis.nextRoundAt)}</dd></div>
               <div><dt className="text-zinc-500">Posições gerenciadas</dt><dd className="font-bold tabular-nums text-white">{saude.positions.openManaged} aberta(s)</dd></div>
+              <div><dt className="text-zinc-500">Estratégia de Teste</dt>
+                <dd className="font-bold text-white">
+                  {saude.testStrategy
+                    ? `${saude.testStrategy.enabled ? "ativada" : "desativada"}${saude.testStrategy.openManaged ? ` · prova aberta #${saude.testStrategy.openManaged.id ?? "—"}` : saude.testStrategy.lastManaged?.state === "closed" ? ` · última prova #${saude.testStrategy.lastManaged.id ?? "—"} encerrada` : ""}`
+                    : "—"}
+                </dd></div>
               <div><dt className="text-zinc-500">Conta selecionada</dt><dd className="truncate font-bold text-white">{saude.selectedAccountId || "—"}</dd></div>
               <div><dt className="text-zinc-500">Canal de abertura</dt>
                 <dd className={saude.channel.ready ? "font-bold text-emerald-300" : saude.channel.preparing ? "font-bold text-cyan-200" : "font-bold text-red-300"}>
