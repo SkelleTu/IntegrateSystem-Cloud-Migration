@@ -1083,9 +1083,9 @@ export class DatabaseStorage implements IStorage {
           const deductQty = assertBaseQuantity(item.quantity);
           if (isStockExpired(batch.expiryDate)) throw stockError(`Lote ${batchId} vencido: venda bloqueada.`, 409, "BATCH_EXPIRED");
           if (batch.quantity < deductQty && !cashierAllowsSaleWithoutStock((sale as any).enterpriseId)) {
-            throw new Error(
-              `Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${deductQty}`
-            );
+            throw stockError(
+              `Estoque insuficiente para o lote ${batchId}: disponível ${batch.quantity}, solicitado ${deductQty}`,
+              409, "STOCK_INSUFFICIENT");
           }
 
           const updatedBatchRows = await database.update(batches)
@@ -2100,6 +2100,14 @@ export class DatabaseStorage implements IStorage {
   async createProduct(data: InsertProduct): Promise<Product> {
     this.logAction(`Novo produto: ${data.name}`);
     const now = new Date();
+    // ""/NaN nunca entra em coluna numérica (produto kg sem preço de venda
+    // quebrava o insert): normaliza antes de qualquer escrita.
+    const numOrNull = (v: any) => v === undefined || v === null || String(v).trim() === "" || !Number.isFinite(Number(v)) ? null : Number(v);
+    (data as any).salePrice = numOrNull((data as any).salePrice);
+    (data as any).minStock = numOrNull((data as any).minStock) ?? 5;
+    (data as any).packageQuantity = numOrNull((data as any).packageQuantity) ?? 1;
+    for (const k of ["brand","category","flavor","weight","description","imageUrl","ncm","cfop","codigoBalanca","codigoProduto"])
+      if (typeof (data as any)[k] === "string" && (data as any)[k].trim() === "") (data as any)[k] = null;
     const clean = withoutUndefined({ ...data, createdAt: now, updatedAt: now } as any);
 
     // sql.js is used as the local mirror. Its prepared binder is stricter than
@@ -2142,7 +2150,7 @@ export class DatabaseStorage implements IStorage {
     };
 
     if (neonDb) {
-      const [created] =( await neonDb.insert(products as any).values(clean as any).returning()) as any[];
+      const [created] = await neonDb.insert(products as any).values(clean as any).returning();
       if (!created) throw new Error("Neon não retornou o produto recém-criado.");
       // P0: PDV/estoque leem o SQLite — produto só no Neon some da tela.
       // Espelha local com o mesmo id e compensa no Neon se o espelho falhar.
@@ -2166,7 +2174,7 @@ export class DatabaseStorage implements IStorage {
     const requestedId = Number((data as any).id);
     if (dbRemote) {
       // Turso is written first so its generated ID can be mirrored exactly to sql.js.
-      await dbRemote.insert(products).values(clean as any);
+      await dbRemote.insert(products as any).values(clean as any);
       if (Number.isFinite(requestedId) && requestedId > 0) {
         productId = requestedId;
       } else {
@@ -2184,7 +2192,7 @@ export class DatabaseStorage implements IStorage {
       } catch (localError) {
         // Compensate the remote insert if local mirroring fails, preventing a silent split.
         try {
-          await dbRemote.delete(products).where(eq(products.id, productId));
+          await dbRemote.delete(products as any).where(eq(products.id, productId));
         } catch (rollbackError) {
           console.error("[DB CONSISTENCY] Falha ao reverter produto no Turso após falha local:", rollbackError);
         }
@@ -2232,7 +2240,7 @@ export class DatabaseStorage implements IStorage {
         } as any);
       // batch_logs é histórico: nunca apaga junto (antes sumia na exclusão).
       await database.delete(batches).where(eq(batches.productId, id));
-      await database.delete(products).where(eq(products.id, id));
+      await database.delete(products as any).where(eq(products.id, id));
       return { batchIds: lots.map((l: any) => Number(l.id)) };
     });
   }
@@ -2290,7 +2298,7 @@ export class DatabaseStorage implements IStorage {
       }
       // Historico imutavel: batch_logs nunca apaga junto.
       for (const lot of scopedBatches) await database.delete(batches).where(eq(batches.id, lot.id));
-      for (const prod of scopedProducts) await database.delete(products).where(eq(products.id, prod.id));
+      for (const prod of scopedProducts) await database.delete(products as any).where(eq(products.id, prod.id));
       return {
         productIds: scopedProducts.map((x: any) => Number(x.id)),
         batchIds: scopedBatches.map((x: any) => Number(x.id)),
@@ -2340,10 +2348,10 @@ export class DatabaseStorage implements IStorage {
       if (productCollision || batchCollision)
         throw stockError("Snapshot conflita com produto/lote de outra empresa; restauração bloqueada.", 409, "SNAPSHOT_ID_CONFLICT");
       for (const lot of scopedBatches) await database.delete(batches).where(eq(batches.id, lot.id));
-      for (const prod of scopedProducts) await database.delete(products).where(eq(products.id, prod.id));
+      for (const prod of scopedProducts) await database.delete(products as any).where(eq(products.id, prod.id));
       for (const prod of savedProducts) {
         const { totalQuantity: _t, availableQuantity: _a, expiredQuantity: _e, nearestExpiry: _n, batchSkus: _b, enterprise_id: _entSnake, ...rest } = prod;
-        await database.insert(products).values({
+        await database.insert(products as any).values({
           ...rest, id: Number(prod.id),
           enterpriseId: enterpriseId ?? prod.enterpriseId ?? null,
           createdAt: toDate(prod.createdAt) || new Date(), updatedAt: new Date(),

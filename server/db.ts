@@ -612,7 +612,14 @@ export async function multiWrite<T>(
       .join(" | ");
 
     const remoteFailedOnly = failures.length === 1 && dbRemote && dbs[failures[0].index] === dbRemote;
-    if (!remoteFailedOnly) throw new Error(`Falha na gravação simultânea do banco de dados. ${details}`);
+    if (!remoteFailedOnly) {
+      // Preserva status/code do erro original (ex.: FEFO insuficiente 409
+      // virava 500 genérico na matriz 18/12).
+      const reason: any = failures[0]?.result.status === "rejected" ? (failures[0].result as PromiseRejectedResult).reason : null;
+      throw Object.assign(
+        new Error(`Falha na gravação simultânea do banco de dados. ${details}`),
+        { status: reason?.status, code: reason?.code, cause: reason });
+    }
     dbRemote = null;
     setActiveDatabase(dbLocal);
     console.warn(`[DB FAILOVER] Banco remoto indisponível; SQLite local assumiu o atendimento e preservou a operação. ${details}`);
@@ -1132,7 +1139,7 @@ export async function setupDatabase() {
       const common = cols(legacy).filter((c: string) => targetCols.includes(c));
       const targetCount = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
       if (common.length > 0 && targetCount === 0) {
-        const list = common.map((c: string) => `"${c}"`).join(", ");
+        const list = common.map((c) => `"${c}"`).join(", ");
         localSqlite.exec(`INSERT OR IGNORE INTO "${target}" (${list}) SELECT ${list} FROM "${legacy}"`);
         const after = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
         console.log(`[DB BACKFILL] ${legacy} -> ${target}: ${after} registros`);
@@ -1505,7 +1512,7 @@ export async function setupExternalMirrors(): Promise<void> {
           tursoClient.execute(`SELECT * FROM "${table}"`),
         ]);
         const columns: string[] = info.rows.map((row: any) => String(row.name));
-        const rows = (result.rows as any[]).map((row) => columns.map((column) => {
+        const rows = (result.rows as any[]).map((row: any) => columns.map((column) => {
           const value = row[column];
           if (value === null || value === undefined) return null;
           if (typeof value === "bigint") return Number.isSafeInteger(Number(value)) ? Number(value) : String(value);
@@ -1828,7 +1835,7 @@ export async function auditDatabaseParity() {
   for (const definition of definitions) {
     try {
       const info = await tursoClient.execute(`PRAGMA table_info("${definition.table.replace(/"/g, '""')}")`);
-      const actualColumns = (info.rows as any[]).map((row) => String(row.name ?? row[1]));
+      const actualColumns = (info.rows as any[]).map((row: any) => String(row.name ?? row[1]));
       const missingColumns = definition.columns.filter((column) => !actualColumns.includes(column));
       if (!actualColumns.length) {
         const entry = { table: definition.table, error: "Tabela obrigatória ausente no Turso.", expectedColumns: definition.columns, actualColumns };

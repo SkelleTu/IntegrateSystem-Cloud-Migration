@@ -596,6 +596,10 @@ function ContasTab() {
     onError: (e: Error) => toast({ title: "Erro", description: e.message, variant: "destructive" }),
   });
   const centsOf = (v: string) => parseInt(v.replace(/\D/g, "") || "0", 10);
+  // Baixa parcial/total em Dialog próprio: window.prompt não abria
+  // (PWA/automação) e o botão BAIXAR parecia morto (matriz 18/12).
+  const [settleFor, setSettleFor] = useState<any>(null);
+  const [settleValue, setSettleValue] = useState("");
   const brl = (c: number) => "R$ " + (c / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2 });
   const side = summary?.[kind];
   return (
@@ -659,11 +663,8 @@ function ContasTab() {
                     <Button size="sm" variant="outline" className="rounded-lg text-[10px] font-black uppercase"
                       disabled={mutate.isPending}
                       onClick={() => {
-                        const v = window.prompt(`Baixa de "${e.description}" — valor em R$ (aberto ${brl(e.openCents)}):`,
-                          (e.openCents / 100).toFixed(2).replace(".", ","));
-                        if (!v) return;
-                        mutate.mutate({ method: "POST", url: `/api/financial/entries/${e.id}/settle`,
-                          body: { amountCents: centsOf(v), method: "cash" } });
+                        setSettleFor(e);
+                        setSettleValue((e.openCents / 100).toFixed(2).replace(".", ","));
                       }}>Baixar</Button>
                   )}
                   {e.status !== "cancelled" && e.settledCents === 0 && (
@@ -683,6 +684,45 @@ function ContasTab() {
           )}
         </TableBody>
       </Table>
+      <Dialog open={!!settleFor} onOpenChange={(open) => { if (!open) setSettleFor(null); }}>
+        <DialogContent className="bg-zinc-950 border-white/10 text-white rounded-2xl max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="font-black uppercase italic">
+              Baixa{settleFor ? ` — ${settleFor.description}` : ""}
+            </DialogTitle>
+          </DialogHeader>
+          {settleFor && (
+            <form className="space-y-3" onSubmit={(ev) => {
+              ev.preventDefault();
+              const cents = centsOf(settleValue);
+              if (cents <= 0 || cents > settleFor.openCents) {
+                toast({ title: "Valor inválido", description: `Informe entre R$ 0,01 e ${brl(settleFor.openCents)} (aberto).`, variant: "destructive" });
+                return;
+              }
+              mutate.mutate({ method: "POST", url: `/api/financial/entries/${settleFor.id}/settle`,
+                body: { amountCents: cents, method: "cash" } },
+                { onSuccess: () => setSettleFor(null) });
+            }}>
+              <p className="text-xs font-bold text-zinc-400">
+                Aberto {brl(settleFor.openCents)} · já baixado {brl(settleFor.settledCents)} de {brl(settleFor.amountCents)}.
+                Valor menor que o aberto = baixa parcial.
+              </p>
+              <Input autoFocus inputMode="decimal" placeholder="Valor em R$ (ex: 40,00)"
+                className="bg-black border-white/10 h-11 rounded-xl"
+                value={settleValue} onChange={(e) => setSettleValue(e.target.value)} />
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" className="flex-1 h-11 rounded-xl font-black uppercase"
+                  onClick={() => setSettleValue((settleFor.openCents / 100).toFixed(2).replace(".", ","))}>
+                  Baixar tudo
+                </Button>
+                <Button type="submit" className="flex-1 h-11 rounded-xl font-black uppercase italic" disabled={mutate.isPending}>
+                  {mutate.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : "Confirmar baixa"}
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
