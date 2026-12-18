@@ -9,6 +9,7 @@
 //   - nenhuma tabela existente é recriada: só ADD COLUMN idempotente.
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { neonPool } from "./neon-db.js";
+import { queueDurableRow } from "./durability.js";
 
 export const MOVEMENT_TYPES = [
   "sangria",      // retirada de dinheiro da gaveta p/ cofre/gestão  (gaveta -, financeiro transferência)
@@ -473,6 +474,7 @@ function sqliteRow(table: string, id: number): Record<string, any> | null {
  * Nunca lança: espelho é assíncrono e o caixa não pode travar por rede.
  */
 export function mirrorCashierRow(table: string, id: number): void {
+  queueDurableRow(table, id); // write-through: handle aguarda commit antes de responder
   try {
     localSqlite.run(
       "INSERT INTO cashier_mirror_outbox (table_name, row_id, created_at) VALUES (?,?,?) " +

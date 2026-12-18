@@ -312,6 +312,12 @@ export async function initApp(httpServerOverride?: import("http").Server) {
 
     const { setupDatabase, setupExternalMirrors, verifyNeonInBackground } = await import("./db");
     await setupDatabase();
+    // Merge durável ANTES das rotas: checkpoint velho nunca faz rollback
+    // de caixa/venda/platform_state já commitados no Neon (18/12).
+    const { ensureCashierSchema } = await import("./cashier-schema");
+    ensureCashierSchema();
+    const { restoreDurableMerge } = await import("./durability");
+    await restoreDurableMerge();
     console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
     // One-time-by-absence master provisioning. The password is supplied only as
