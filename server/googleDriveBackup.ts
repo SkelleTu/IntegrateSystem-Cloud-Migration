@@ -43,7 +43,6 @@ export function requestDurableCheckpoint(reason = "write"): void {
   if (durableCheckpointTimer) clearTimeout(durableCheckpointTimer);
   // Coalesce rajadas (venda = varias escritas) sem esperar os 5min do scheduler.
   durableCheckpointTimer = setTimeout(() => { void flushDurableCheckpoint(); }, 1500);
-  durableCheckpointTimer.unref?.();
 }
 export async function flushDurableCheckpoint(): Promise<string | null> {
   if (durableCheckpointTimer) { clearTimeout(durableCheckpointTimer); durableCheckpointTimer = null; }
@@ -81,6 +80,11 @@ export type GoogleDriveBackupStatus = {
   lastDailyArchiveDate: string | null;
   lastDailyArchiveAt: number | null;
   dailyArchives: Array<{id:string;name:string;modifiedTime?:string;size?:string}>;
+  durableWriteGeneration: number;
+  checkpointedGeneration: number;
+  durableCheckpointPending: boolean;
+  lastDurableWriteAt: number | null;
+  lastDurableWriteReason: string | null;
 };
 
 function configured() {
@@ -304,7 +308,7 @@ export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
     durableCheckpointPending: checkpointedGeneration < durableWriteGeneration,
     lastDurableWriteAt,
     lastDurableWriteReason,
-  } as GoogleDriveBackupStatus & Record<string, unknown>;
+  };
 }
 
 export async function getGoogleDriveBackupStatusDetailed(): Promise<GoogleDriveBackupStatus> {
@@ -429,7 +433,7 @@ export function startGoogleDriveBackupScheduler() {
 
   timer = setInterval(() => {
     if (running || isMaintenanceLocked()) return;
-    if (checkpointedGeneration < durableWriteGeneration) { if (!lastAttemptAt || Date.now() - lastAttemptAt >= RETRY_UNAVAILABLE_MS) void flushDurableCheckpoint(); return; } // falha: retry 60s, sem martelar export/Drive
+    if (checkpointedGeneration < durableWriteGeneration) { if (!durableCheckpointInFlight) void flushDurableCheckpoint(); return; } // retry no tick de 5s
     if (Date.now() < nextBackupNotBefore) return;
 
     const now = Date.now();

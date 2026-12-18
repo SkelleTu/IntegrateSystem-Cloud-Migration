@@ -265,6 +265,7 @@ import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";
 import { db, dbLocal, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
 import { insertFiscalSettingsSchema } from "../shared/schema";
 import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive, requestDurableCheckpoint } from "./googleDriveBackup";
+import { queueDurableRow, queueDurableRows, flushDurableRows, getDurabilityStatus } from "./durability";
 import {
   tickets, users, fiscalSettings,
   products, batches, batchLogs, cashRegisters, sales, saleItems, payments, transactions
@@ -832,6 +833,10 @@ export async function registerRoutes(
         lastSuccessfulBackupAt,
         checkpointAgeMs,
         checkpointFreshnessLimitMs: 600000,
+        durableCheckpointPending: (driveBackup as any).durableCheckpointPending ?? null,
+        durableWriteGeneration: (driveBackup as any).durableWriteGeneration ?? null,
+        checkpointedGeneration: (driveBackup as any).checkpointedGeneration ?? null,
+        ...getDurabilityStatus(),
         lastError: driveBackup.lastErrorMessage,
         replicas,
         message: (replicas as any).stale
@@ -851,6 +856,10 @@ export async function registerRoutes(
       lastSuccessfulBackupAt,
       checkpointAgeMs,
       checkpointFreshnessLimitMs: 600000,
+      durableCheckpointPending: (driveBackup as any).durableCheckpointPending ?? null,
+      durableWriteGeneration: (driveBackup as any).durableWriteGeneration ?? null,
+      checkpointedGeneration: (driveBackup as any).checkpointedGeneration ?? null,
+      ...getDurabilityStatus(),
       lastError: driveBackup.lastErrorMessage,
       replicas,
       message: "O último checkpoint íntegro do SQLite no Google Drive está ausente ou ultrapassou a janela de segurança de 10 minutos.",
@@ -3502,6 +3511,8 @@ export async function registerRoutes(
         timezone: validatedTimeZone,
       });
       const register = await storage.openCashRegister(data);
+      queueDurableRow("cash_register", register.id);
+      await flushDurableRows(); // write-through Neon antes de responder
       requestDurableCheckpoint("cash-register-open");
       return res.json(register);
     } catch (err: any) {
@@ -3544,6 +3555,7 @@ export async function registerRoutes(
       }
 
       const reviewed = await storage.reviewCashRegister(id, Math.round(rawClosingAmount * 100), user.id);
+      queueDurableRow("cash_register", id); await flushDurableRows();
       return res.json(reviewed);
     } catch (err: any) {
       console.error("[CASH_REGISTER_REVIEW] Falha ao revisar fechamento:", err);
@@ -3561,6 +3573,7 @@ export async function registerRoutes(
     }
     const { id, amount } = req.body;
     const updated = await storage.updateCashRegisterOpeningAmount(id, amount);
+    queueDurableRow("cash_register", id); await flushDurableRows();
     res.json(updated);
   });
 
@@ -3577,6 +3590,8 @@ export async function registerRoutes(
       }
       const closingAmount = Math.round(rawClosingAmount * 100);
       const updated = await storage.closeCashRegister(register.id, closingAmount);
+      queueDurableRow("cash_register", register.id);
+      await flushDurableRows();
       requestDurableCheckpoint("cash-register-close");
       return res.json(updated);
     } catch (err: any) {
@@ -3719,6 +3734,17 @@ export async function registerRoutes(
       }).catch(err => console.error("Erro ao enviar notificação:", err));
     }
 
+    queueDurableRow("sales", newSale.id);
+    queueDurableRows("sale_items", "sale_id=?", [newSale.id]);
+    queueDurableRows("payments", "sale_id=?", [newSale.id]);
+    queueDurableRows("transactions", "source_type='sale' AND source_id=?", [newSale.id]);
+    queueDurableRow("cash_register", register.id);
+    for (const item of items) {
+      const iid = Number(item.itemId);
+      if (String(item.itemType).toLowerCase() === "product" && iid >= 500000) queueDurableRow("batches", iid - 500000);
+      else if (iid >= 10000 && iid < 500000) queueDurableRow("inventory", iid - 10000);
+    }
+    await flushDurableRows(); // venda só confirma após commit Neon verificado
     requestDurableCheckpoint("sale-create");
     return res.json(newSale);
     } catch (err: any) {
@@ -3805,6 +3831,7 @@ export async function registerRoutes(
       }
 
       const cancelledSale = await storage.cancelSale(id);
+      queueDurableRow("sales", id); queueDurableRows("transactions", "source_id=?", [id]); await flushDurableRows();
       res.json(cancelledSale);
     } catch (err: any) {
       console.error(`Erro ao cancelar venda #${req.params.id}:`, err);

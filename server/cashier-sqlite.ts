@@ -16,6 +16,7 @@
 import type { Express, Request, Response } from "express";
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { requestDurableCheckpoint } from "./googleDriveBackup.js";
+import { queueDurableRow, flushDurableRows } from "./durability.js";
 import {
   ensureCashierSchema, ensureCashierPgSchema, startCashierMirrorScheduler,
   mirrorCashierRow, flushCashierMirror, DEFAULT_CASHIER_CONFIG, MOVEMENT_TYPES,
@@ -432,6 +433,20 @@ export function registerCashierRoutes(app: Express): void {
   startCashierMirrorScheduler();
 
   const handle = (fn: (req: Request, res: Response) => any) => async (req: Request, res: Response) => {
+    // Mutação crítica: segura a resposta até o write-through Neon commitar.
+    // mirrorCashierRow/platform_state enfileiram em durability; sem commit, 503.
+    if (!["GET","HEAD","OPTIONS"].includes(req.method)) {
+      const origJson = res.json.bind(res);
+      let sent = false;
+      (res as any).json = (body: any) => {
+        if (sent) return res; sent = true;
+        flushDurableRows()
+          .then(() => origJson(body))
+          .catch((e: any) => { console.error("[DURABILITY]", req.method, req.path, e?.message || e);
+            res.status(503); origJson({ message: "Gravação durável não confirmada; confira o estado antes de repetir.", code: "DURABILITY_NOT_CONFIRMED" }); });
+        return res;
+      };
+    }
     try { await fn(req, res); }
     catch (err: any) {
       if (err instanceof HttpError) return res.status(err.status).json({ message: err.message, code: err.code });
@@ -1141,6 +1156,7 @@ export function registerCashierRoutes(app: Express): void {
       tx(() => localSqlite.run(
         "INSERT INTO platform_state (enterprise_id, user_id, state_json, revision, updated_at) VALUES (?,?,?,?,?)",
         [enterpriseId, user.id, JSON.stringify(defaultPlatformState()), 1, now()]));
+      queueDurableRow("platform_state", `${enterpriseId}:${user.id}`);
       row = one("SELECT * FROM platform_state WHERE enterprise_id=? AND user_id=?", [enterpriseId, user.id]);
     }
     res.json(platformEnvelope(enterpriseId, user.id, row));
@@ -1175,6 +1191,7 @@ export function registerCashierRoutes(app: Express): void {
       tx(() => localSqlite.run(
         "INSERT INTO platform_state (enterprise_id, user_id, state_json, revision, updated_at) VALUES (?,?,?,?,?)",
         [enterpriseId, user.id, serialized, 1, now()]));
+      queueDurableRow("platform_state", `${enterpriseId}:${user.id}`);
       return res.json(platformEnvelope(enterpriseId, user.id,
         one("SELECT * FROM platform_state WHERE enterprise_id=? AND user_id=?", [enterpriseId, user.id])));
     }
@@ -1184,6 +1201,7 @@ export function registerCashierRoutes(app: Express): void {
     tx(() => localSqlite.run(
       "UPDATE platform_state SET state_json=?, revision=revision+1, updated_at=? WHERE enterprise_id=? AND user_id=? AND revision=?",
       [serialized, now(), enterpriseId, user.id, ifMatch]));
+    queueDurableRow("platform_state", `${enterpriseId}:${user.id}`);
     res.json(platformEnvelope(enterpriseId, user.id,
       one("SELECT * FROM platform_state WHERE enterprise_id=? AND user_id=?", [enterpriseId, user.id])));
   }));
