@@ -2103,7 +2103,7 @@ export class DatabaseStorage implements IStorage {
     // ""/NaN nunca entra em coluna numérica (produto kg sem preço de venda
     // quebrava o insert): normaliza antes de qualquer escrita.
     const numOrNull = (v: any) => v === undefined || v === null || String(v).trim() === "" || !Number.isFinite(Number(v)) ? null : Number(v);
-    (data as any).salePrice = numOrNull((data as any).salePrice);
+    (data as any).salePrice = numOrNull((data as any).salePrice) ?? 0;
     (data as any).minStock = numOrNull((data as any).minStock) ?? 5;
     (data as any).packageQuantity = numOrNull((data as any).packageQuantity) ?? 1;
     for (const k of ["brand","category","flavor","weight","description","imageUrl","ncm","cfop","codigoBalanca","codigoProduto"])
