@@ -125,6 +125,8 @@ export function HibernationOverlay() {
         if (h) {
           let hold = "";
           try { hold = sessionStorage.getItem(HOLD_KEY) || ""; } catch {}
+          if (!document.referrer && navigationType() !== "reload") hold = "";
+          if (window.opener && navigationType() !== "reload") hold = "";
           // Reload da mesma sessão/aba ou marcador presente: NÃO acorda.
           // Entrada nova (sem marcador, navigation != reload): acorda.
           const isReload = navigationType() === "reload";
