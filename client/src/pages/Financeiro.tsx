@@ -527,7 +527,7 @@ export default function Financeiro() {
                         <ResponsiveContainer width="100%" height="100%">
                           <PieChart>
                             <Pie data={expenseComposition} dataKey="value" nameKey="name" cx="50%" cy="48%" outerRadius={92} innerRadius={52} paddingAngle={3}>
-                              {expenseComposition.map((_, index) => <Cell key={index} fill={["#22d3ee", "#a78bfa", "#f87171", "#fbbf24", "#34d399", "#60a5fa"][index % 6]} />)}
+                              {expenseComposition.map((_: unknown, index: number) => <Cell key={index} fill={["#22d3ee", "#a78bfa", "#f87171", "#fbbf24", "#34d399", "#60a5fa"][index % 6]} />)}
                             </Pie>
                             <Tooltip formatter={(value: number) => ["R$ " + Number(value).toFixed(2), ""]} contentStyle={{ background: "#09090b", border: "1px solid rgba(255,255,255,.12)", borderRadius: 12 }} />
                             <Legend wrapperStyle={{ fontSize: 9, fontWeight: 800 }} />

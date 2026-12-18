@@ -465,7 +465,7 @@ async function loadPfx(settingsOrPfx: any, senha?: string) {
     const certBag = pfxObj.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag]?.[0];
     if (!keyBag?.key) throw new FiscalError("FISCAL_CERT_INVALID", "Chave privada não encontrada no PFX (arquivo não é um A1 válido?).");
     if (!certBag?.cert) throw new FiscalError("FISCAL_CERT_INVALID", "Certificado público não encontrado no PFX.");
-    return { forge, keyBag, certBag };
+    return { forge, keyBag: { key: keyBag.key! }, certBag: { cert: certBag.cert! } };
   } catch (err: any) {
     if (err instanceof FiscalError) throw err;
     throw new FiscalError("FISCAL_CERT_INVALID", "Não foi possível abrir o certificado: arquivo corrompido ou senha incorreta.");

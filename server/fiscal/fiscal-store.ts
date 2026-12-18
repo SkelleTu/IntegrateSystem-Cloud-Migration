@@ -240,7 +240,7 @@ export function authorizedInRange(enterpriseId: number, modelo: string, serie: n
 export async function recordFiscalEvent(ev: {
   enterpriseId: number; nfceId?: number; saleId?: number; chaveAcesso?: string;
   tipo: string; sequencia?: number; protocolo?: string; cStat?: string;
-  motivo?: string; justificativa?: string; xml?: string; xmlRetorno?: string; status?: string;
+  motivo?: string; justificativa?: string; xml?: string; xmlRetorno?: string; status?: string; durable?: "required" | "best-effort";
 }): Promise<any> {
   ensureFiscalTables();
   localSqlite.run(

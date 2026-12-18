@@ -100,7 +100,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       for await (const chunk of download.body as any) {
         const buf = Buffer.from(chunk);
         hash.update(buf); downloadedBytes += buf.byteLength;
-        if (!ws.write(buf)) await new Promise((r) => ws.once("drain", r));
+        if (!ws.write(buf)) await new Promise<void>((r) => ws.once("drain", () => r()));
       }
       await new Promise<void>((resolve, reject) => ws.end((e: any) => e ? reject(e) : resolve()));
       let bytes: Buffer | null = fs.readFileSync(tmpPath);
@@ -1129,10 +1129,10 @@ export async function setupDatabase() {
     try {
       const cols = (t: string) => (localSqlite.exec(`PRAGMA table_info("${t}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
       const targetCols = cols(target);
-      const common = cols(legacy).filter((c) => targetCols.includes(c));
+      const common = cols(legacy).filter((c: string) => targetCols.includes(c));
       const targetCount = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
       if (common.length > 0 && targetCount === 0) {
-        const list = common.map((c) => `"${c}"`).join(", ");
+        const list = common.map((c: string) => `"${c}"`).join(", ");
         localSqlite.exec(`INSERT OR IGNORE INTO "${target}" (${list}) SELECT ${list} FROM "${legacy}"`);
         const after = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
         console.log(`[DB BACKFILL] ${legacy} -> ${target}: ${after} registros`);
