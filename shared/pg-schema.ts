@@ -1,6 +1,6 @@
 // PostgreSQL schema for the Neon primary database.
 // Kept separate from shared/schema.ts so the local SQLite adapter remains available.
-import { pgTable, text, integer, serial, boolean, timestamp, numeric, bigint, index, jsonb } from "drizzle-orm/pg-core";
+import { pgTable, text, integer, serial, doublePrecision as real, boolean, timestamp, numeric, bigint, index, jsonb } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -90,6 +90,12 @@ export const menuItems = pgTable("menu_items", {
   cfop: text("cfop"), // Código Fiscal de Operações e Prestações
   icmsOrigem: integer("icms_origem").default(0), // 0-Nacional, 1-Estrangeira, etc
   icmsSituacaoTributaria: text("icms_st"), // CSOSN ou CST
+  cest: text("cest"),
+  icmsAliquota: real("icms_aliquota"), // % — configurável, sem padrão no código
+  pisCst: text("pis_cst"), pisAliquota: real("pis_aliquota"),
+  cofinsCst: text("cofins_cst"), cofinsAliquota: real("cofins_aliquota"),
+  ipiCst: text("ipi_cst"), ipiAliquota: real("ipi_aliquota"),
+  fcpAliquota: real("fcp_aliquota"),
   unitType: text("unit_type").default("unit").notNull(), // "unit" or "kg"
   rotation: integer("rotation").default(0).notNull(),
   imageScale: integer("image_scale").default(100).notNull(),
@@ -293,6 +299,14 @@ export const products = pgTable("products", {
   emLiquidacao: boolean("em_liquidacao").default(false),
   ncm: text("ncm"),
   cfop: text("cfop"),
+  icmsOrigem: integer("icms_origem").default(0),
+  icmsSituacaoTributaria: text("icms_st"),
+  cest: text("cest"),
+  icmsAliquota: real("icms_aliquota"), // % — configurável, sem padrão no código
+  pisCst: text("pis_cst"), pisAliquota: real("pis_aliquota"),
+  cofinsCst: text("cofins_cst"), cofinsAliquota: real("cofins_aliquota"),
+  ipiCst: text("ipi_cst"), ipiAliquota: real("ipi_aliquota"),
+  fcpAliquota: real("fcp_aliquota"),
   codigoBalanca: text("codigo_balanca"),
   codigoProduto: text("codigo_produto"), // Código interno do produto
   createdAt: timestamp("created_at", { mode: "date" }).notNull().$defaultFn(() => new Date()),
@@ -400,6 +414,13 @@ export const fiscalSettings = pgTable("fiscal_settings", {
   simulacaoReal: boolean("simulacao_real").default(false).notNull(),
   certificadoA1: text("certificado_a1"), // Base64 or path
   certificadoSenha: text("certificado_senha"),
+  serieContingencia: integer("serie_contingencia"), // série própria p/ contingência offline (recomendado por terminal)
+  serieNfe: integer("serie_nfe").notNull().default(1),
+  ultimoNumeroNfe: integer("ultimo_numero_nfe").notNull().default(0),
+  taxConfig: text("tax_config"), // JSON tributos/endpoints (Fiscal > Tributos)
+  certificadoTitular: text("certificado_titular"),
+  certificadoValidade: text("certificado_validade"),
+  certificadoSerial: text("certificado_serial"),
   printerWidth: text("printer_width").default("58mm").notNull(), // "58mm" or "80mm"
 });
 
@@ -415,7 +436,26 @@ export const nfce = pgTable("nfce", {
   status: text("status").notNull(), // authorized, rejected, contingency
   motivo: text("motivo"),
   dataEmissao: timestamp("data_emissao", { mode: "date" }).notNull().$defaultFn(() => new Date()),
+  enterpriseId: integer("enterprise_id"),
+  modelo: text("modelo").default("65"),
+  tpEmis: text("tp_emis").default("1"),
+  cStat: text("c_stat"), recibo: text("recibo"),
+  dhCont: text("dh_cont"), xJust: text("x_just"),
+  allocationSource: text("allocation_source"),
+  cancelProtocolo: text("cancel_protocolo"),
+  qrCode: text("qr_code"), ambiente: text("ambiente"),
   valorTotal: integer("valor_total").notNull(),
+});
+
+export const fiscalEvents = pgTable("fiscal_events", {
+  id: serial("id").primaryKey(),
+  enterpriseId: integer("enterprise_id"), nfceId: integer("nfce_id"), saleId: integer("sale_id"),
+  chaveAcesso: text("chave_acesso"), tipo: text("tipo").notNull(),
+  sequencia: integer("sequencia").default(1), protocolo: text("protocolo"),
+  cStat: text("c_stat"), motivo: text("motivo"), justificativa: text("justificativa"),
+  xml: text("xml"), xmlRetorno: text("xml_retorno"),
+  status: text("status").notNull().default("registered"),
+  createdAt: integer("created_at").notNull().$defaultFn(() => Date.now()),
 });
 
 export const insertNfceSchema = createInsertSchema(nfce);
