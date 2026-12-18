@@ -1,5 +1,5 @@
 import { db, dbRemote, dbLocal, multiWrite, localSqlite, persistLocalSqlite, getAllDatabases, tursoClient } from "./db.js";
-import { neonDb, neonPool } from "./neon-db.js";
+import { neonDb, neonPool } from "./neon-db.js";import { products as pgProducts } from "../shared/pg-schema.js";
 import { scheduleAutoBackup } from "./backup.js";
 import {
   users, services, tickets, queueState, categories, menuItems,
