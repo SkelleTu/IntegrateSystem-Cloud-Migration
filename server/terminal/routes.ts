@@ -1833,7 +1833,12 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         }),
         req.body,
       );
-      const result = await analyzeAsset(userId, body.asset);
+      // "Analisar agora" manual força a análise pesada mesmo fora de
+      // sessão/com limite atingido (17/12/2026); forçar análise nunca
+      // força trade — as guardas de execução seguem barrando a ordem.
+      const result = await analyzeAsset(userId, body.asset, {
+        forceAnalysis: true,
+      });
       res.json(result);
     }),
   );

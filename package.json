@@ -22,7 +22,8 @@
     "test:terminal-auto-config": "tsx scripts/verify-terminal-auto-config.ts",
     "test:terminal-ws-retry": "tsx scripts/verify-terminal-ws-retry.ts",
     "test:terminal-sync": "tsx scripts/verify-terminal-sync.ts",
-    "test:terminal-monitor-order": "tsx scripts/verify-terminal-monitor-order.ts"
+    "test:terminal-monitor-order": "tsx scripts/verify-terminal-monitor-order.ts",
+    "test:terminal-analysis-guard": "tsx scripts/verify-terminal-analysis-guard.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

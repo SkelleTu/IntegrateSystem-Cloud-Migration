@@ -11,13 +11,23 @@
 //   houver credencial Deriv, senão Binance; SOL só Binance (não existe na
 //   Deriv). Binance: market order com quoteOrderQty = stake.
 // - startTerminalEngine(): tick de análise a cada 60s, mas rodada só a
-//   cada 15min, 24h (paridade 16/12/2026): fora de sessão e em modo
+//   cada 15min, 24h (paridade 16/12/2026). Paridade 17/12/2026 (timeouts
+//   recorrentes fora de sessão: 17:58, 18:43, 19:58, 20:13, 20:43): a
+//   guarda determinística roda ANTES da análise pesada ("IA") — fora de
+//   sessão, com limite diário atingido, em pausa ou sem guardas
+//   verificáveis, a análise pesada NÃO é chamada; grava veredito sem
+//   sinal com o motivo + resumo determinístico dos candles e loga
+//   "IA não chamada: guarda determinística já bloqueia". O "analisar
+//   agora" manual força a análise (nunca força trade). Dentro da sessão
+//   os ativos rodam em sequência BTC -> ETH -> SOL (sem contenção
+//   paralela), payload de candles reduzido/compactado, timeout de 60s
+//   por ativo + 1 retry de 45s após jitter, orçamento de rodada
+//   ~5min30s respeitado e circuit breaker após falhas consecutivas
+//   (veredito determinístico, half-open na rodada seguinte). Em modo
 //   espelho analisa e grava, sem executar — a execução continua barrada
 //   por getStrategyState (sessão/espelho/risco) e pela trava explícita
-//   allowExecution=false no espelho. Timeout duro por ativo (150s +
-//   1 retry imediato de 90s, orçamento de rodada ~5min30s, ativos em
-//   paralelo isolados) e watchdog de 1min que recupera rodada travada
-//   (>6min30s) sem deixar tentativa abandonada executar depois.
+//   allowExecution=false no espelho. Watchdog de 1min recupera rodada
+//   travada (>6min30s) sem deixar tentativa abandonada executar depois.
 //   Monitoramento a cada 5s das posições abertas (parcial 50% no TP1,
 //   break-even após 1:1, trailing atrás de swings 5M sem nunca piorar o
 //   stop, fechamento no stop/TP2 e 5min antes do fim da sessão). Ordem
@@ -58,6 +68,20 @@ import {
   stakeForSignal,
 } from "./autoConfig.js";
 import { isMirrorMode } from "./sync.js";
+import {
+  ANALYSIS_RETRY_TIMEOUT_MS,
+  ANALYSIS_ROUND_BUDGET_MS,
+  ANALYSIS_TIMEOUT_MS,
+  AnalysisCircuitBreaker,
+  FULL_CANDLE_LIMITS,
+  LIGHT_CANDLE_LIMITS,
+  buildGuardVerdict,
+  compactCandle,
+  deterministicBlockReasons,
+  retryJitterMs,
+  summarizeCandles,
+  type CandleLimits,
+} from "./analysisGuard.js";
 import { planMonitorActions } from "./monitorOrder.js";
 import {
   cachedCurrentBankroll,
@@ -89,12 +113,11 @@ const PAUSE_AFTER_CONSECUTIVE_LOSSES = 2;
 const PAUSE_MS = 60 * 60 * 1000;
 const CLOSE_BEFORE_SESSION_END_MIN = 5;
 
-// Paridade 16/12/2026 — cadência/timeouts da análise 24h.
+// Paridade 16/12/2026 — cadência da análise 24h. Timeouts/orçamento da
+// análise pesada vivem em analysisGuard.ts (paridade 17/12/2026: 60s +
+// retry de 45s com jitter, ativos sequenciais, circuit breaker).
 const ANALYSIS_TICK_MS = 60 * 1000;
 const ANALYSIS_ROUND_INTERVAL_MS = 15 * 60 * 1000;
-const ASSET_ANALYSIS_TIMEOUT_MS = 150 * 1000;
-const ASSET_ANALYSIS_RETRY_TIMEOUT_MS = 90 * 1000;
-const ANALYSIS_ROUND_BUDGET_MS = 5 * 60 * 1000 + 30 * 1000;
 const ANALYSIS_STUCK_MS = 6 * 60 * 1000 + 30 * 1000;
 const WATCHDOG_TICK_MS = 60 * 1000;
 const MONITOR_TICK_MS = 5 * 1000;
@@ -297,6 +320,8 @@ export interface StrategyState {
   dailyLossLimit: number | null;
   /** Modo espelho: interno é a fonte; Aura pública não executa. */
   mirrorMode: boolean;
+  /** false = guardas do dia não verificáveis; execução/análise pesada barradas. */
+  guardsVerified: boolean;
 }
 
 const SP_DAY_START =
@@ -326,6 +351,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
       pnlToday: 0,
       dailyLossLimit: null,
       mirrorMode: false,
+      guardsVerified: false,
     };
   }
 
@@ -440,6 +466,7 @@ export async function getStrategyState(userId: UserId): Promise<StrategyState> {
     pnlToday: round2(pnlToday),
     dailyLossLimit,
     mirrorMode,
+    guardsVerified,
   };
 }
 
@@ -473,18 +500,29 @@ function closedOnly(candles: Candle[], intervalMs: number, now: Date): Candle[] 
   });
 }
 
-async function fetchCandles(asset: AssetCode, now: Date): Promise<TimeframeCandles> {
+async function fetchCandles(
+  asset: AssetCode,
+  now: Date,
+  limits: CandleLimits = FULL_CANDLE_LIMITS,
+): Promise<TimeframeCandles> {
   const symbol = binanceSymbol(asset);
   const result: Record<string, Candle[]> = {};
   let binanceOk = true;
+  // Payload reduzido (17/12/2026): menos candles por timeframe e números
+  // arredondados — a estratégia lê no máximo EMA50/janela de 50/volume
+  // de 20, então nenhuma regra muda. Timeframe com limite 0 (resumo
+  // determinístico) nem é buscado.
+  const wanted = TIMEFRAMES.filter((tf) => limits[tf.key] > 0);
+  for (const tf of TIMEFRAMES) result[tf.key] = [];
 
   const settled = await Promise.allSettled(
-    TIMEFRAMES.map((tf) => binanceKlines(symbol, tf.binance, 200)),
+    wanted.map((tf) => binanceKlines(symbol, tf.binance, limits[tf.key])),
   );
   settled.forEach((entry, index) => {
-    const tf = TIMEFRAMES[index];
-    if (entry.status === "fulfilled" && Array.isArray(entry.value) && entry.value.length >= 30) {
-      result[tf.key] = closedOnly(entry.value, tf.ms, now);
+    const tf = wanted[index];
+    const minCandles = Math.min(30, limits[tf.key]);
+    if (entry.status === "fulfilled" && Array.isArray(entry.value) && entry.value.length >= minCandles) {
+      result[tf.key] = closedOnly(entry.value, tf.ms, now).map(compactCandle);
     } else {
       binanceOk = false;
       result[tf.key] = [];
@@ -506,13 +544,15 @@ async function fetchCandles(asset: AssetCode, now: Date): Promise<TimeframeCandl
     };
   }
   const derivSettled = await Promise.allSettled(
-    TIMEFRAMES.map((tf) => derivPublicCandles(derivSym, tf.derivGranularity, 200)),
+    wanted.map((tf) => derivPublicCandles(derivSym, tf.derivGranularity, limits[tf.key])),
   );
   derivSettled.forEach((entry, index) => {
-    const tf = TIMEFRAMES[index];
+    const tf = wanted[index];
     if (entry.status === "fulfilled" && Array.isArray(entry.value) && entry.value.length > 0) {
       // Prefere Binance onde ela respondeu (tem volume); Deriv cobre o resto.
-      if (result[tf.key].length < 30) result[tf.key] = closedOnly(entry.value, tf.ms, now);
+      if (result[tf.key].length < Math.min(30, limits[tf.key])) {
+        result[tf.key] = closedOnly(entry.value, tf.ms, now).map(compactCandle);
+      }
     }
   });
   return {
@@ -859,10 +899,25 @@ export interface AnalyzeAssetOptions {
    */
   allowExecution?: boolean;
   executionBlockReason?: string;
+  /**
+   * "Analisar agora" manual: força a análise pesada mesmo fora de sessão
+   * ou com limite atingido. Forçar análise NUNCA força trade — sessão,
+   * checklist 7/7, stop<=1,5%, RR>=1:2, risco e limites continuam
+   * barrando a execução exatamente como antes.
+   */
+  forceAnalysis?: boolean;
+  /**
+   * Motivos determinísticos pré-computados pelo ciclo (uma leitura de
+   * guardas por usuário/rodada, não por ativo). undefined = computar
+   * aqui; [] = nada bloqueia, análise pesada liberada.
+   */
+  guardBlockReasons?: string[];
+  /** Circuit breaker aberto: pular a análise pesada com este motivo. */
+  circuitBreakerReason?: string;
 }
 
-// Execução serializada por usuário: ativos analisam em paralelo, mas só
-// uma ordem por vez sai — assim duas análises simultâneas (BTC+ETH, ou
+// Execução serializada por usuário: a rodada analisa em sequência, mas
+// uma ordem por vez sai — assim análises simultâneas (manual + rodada, ou
 // retry ao lado da tentativa abandonada) não furam juntas o limite de
 // operações/losses do dia nem duplicam entrada. Quem espera na fila e
 // foi abandonado no meio desiste ao adquirir a trava (checagem abaixo).
@@ -889,6 +944,82 @@ async function withUserExecutionLock<T>(
   }
 }
 
+/** Grava a análise (best-effort: schema de análises é do módulo de banco). */
+async function storeAnalysis(
+  userId: UserId,
+  asset: AssetCode,
+  strategy: string,
+  analysis: AnalysisResult,
+): Promise<void> {
+  if (!terminalDbAvailable()) return;
+  try {
+    await query(
+      `INSERT INTO terminal_strategy_analyses
+         (user_id, asset, strategy, session_open, price, bias, summary, verdict,
+          zones, checklist, signal, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now())`,
+      [
+        userId,
+        asset,
+        strategy,
+        analysis.sessionOpen,
+        analysis.price,
+        analysis.bias,
+        analysis.summary,
+        analysis.verdict,
+        JSON.stringify(analysis.zones),
+        JSON.stringify(analysis.checklist),
+        analysis.signal ? JSON.stringify(analysis.signal) : null,
+      ],
+    );
+  } catch (error) {
+    await log(userId, asset, "warn",
+      `não gravou análise em terminal_strategy_analyses (${error instanceof Error ? error.message : "erro"})`);
+  }
+}
+
+/**
+ * Caminho determinístico (17/12/2026): a guarda já barra qualquer sinal
+ * (ou o circuit breaker abriu), então a análise pesada NÃO é chamada.
+ * Busca só os candles leves do resumo (tendência/níveis), grava veredito
+ * sem sinal com o motivo e loga a frase exata. Nunca executa ordem.
+ */
+async function guardVerdictAnalysis(
+  userId: UserId,
+  asset: AssetCode,
+  strategy: string,
+  now: Date,
+  blockReasons: string[],
+  abandoned: () => boolean,
+): Promise<AnalysisResult> {
+  const session = isSessionOpen(now);
+  let summary;
+  try {
+    const candles = await fetchCandles(asset, now, LIGHT_CANDLE_LIMITS);
+    summary = summarizeCandles(candles);
+  } catch {
+    summary = summarizeCandles({ h4: [], h1: [], m15: [], m5: [], m1: [] });
+  }
+  const analysis = buildGuardVerdict({
+    asset,
+    sessionOpen: session.open,
+    blockReasons,
+    summary,
+  });
+  if (abandoned()) {
+    console.warn(`[terminal][${asset}] tentativa abandonada descartada antes de gravar/executar`);
+    return analysis;
+  }
+  await log(userId, asset, "info",
+    `IA não chamada: guarda determinística já bloqueia (${blockReasons.join("; ")})`);
+  await log(userId, asset, "info",
+    `resumo determinístico ${strategy} ${asset}: ${summary.summary}`);
+  await storeAnalysis(userId, asset, strategy, analysis);
+  await log(userId, asset, "info",
+    `resultado final: ${analysis.verdict} — nenhuma ordem enviada`);
+  return analysis;
+}
+
 export async function analyzeAsset(
   userId: UserId,
   assetInput: string,
@@ -907,6 +1038,47 @@ export async function analyzeAsset(
     if (terminalDbAvailable()) await ensureTerminalTables();
   } catch {
     // segue: análise é possível sem banco; execução é que exige o claim
+  }
+
+  // Pré-checagem determinística ANTES da análise pesada (17/12/2026):
+  // fora de sessão / limite diário / pausa / guardas não verificáveis /
+  // circuit breaker aberto => IA não chamada, veredito determinístico.
+  // Manual ("analisar agora") força a análise; execução segue barrada
+  // pelas mesmas guardas de sempre.
+  if (!options.forceAnalysis) {
+    let blockReasons = options.guardBlockReasons;
+    if (blockReasons === undefined) {
+      try {
+        // Teto de 20s na leitura das guardas: ela não pode comer o
+        // orçamento da rodada nem travar a pré-checagem (watchdog é a
+        // última linha, não a primeira).
+        const state = await Promise.race([
+          getStrategyState(userId),
+          new Promise<never>((_resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("timeout de 20s lendo guardas de risco")),
+              20 * 1000,
+            );
+            timer.unref?.();
+          }),
+        ]);
+        blockReasons = deterministicBlockReasons(state, {
+          maxOpsPerDay: MAX_OPS_PER_DAY,
+          maxLossesPerDay: MAX_LOSSES_PER_DAY,
+        });
+      } catch (error) {
+        blockReasons = [
+          `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+        ];
+      }
+    }
+    const skipReasons = [
+      ...blockReasons,
+      ...(options.circuitBreakerReason ? [options.circuitBreakerReason] : []),
+    ];
+    if (skipReasons.length > 0) {
+      return guardVerdictAnalysis(userId, asset, strategy, now, skipReasons, abandoned);
+    }
   }
 
   let candles: TimeframeCandles;
@@ -971,33 +1143,7 @@ export async function analyzeAsset(
     return analysis;
   }
 
-  // Grava a análise (best-effort: schema de análises é do módulo de banco).
-  if (terminalDbAvailable()) {
-    try {
-      await query(
-        `INSERT INTO terminal_strategy_analyses
-           (user_id, asset, strategy, session_open, price, bias, summary, verdict,
-            zones, checklist, signal, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,now())`,
-        [
-          userId,
-          asset,
-          strategy,
-          analysis.sessionOpen,
-          analysis.price,
-          analysis.bias,
-          analysis.summary,
-          analysis.verdict,
-          JSON.stringify(analysis.zones),
-          JSON.stringify(analysis.checklist),
-          analysis.signal ? JSON.stringify(analysis.signal) : null,
-        ],
-      );
-    } catch (error) {
-      await log(userId, asset, "warn",
-        `não gravou análise em terminal_strategy_analyses (${error instanceof Error ? error.message : "erro"})`);
-    }
-  }
+  await storeAnalysis(userId, asset, strategy, analysis);
 
   const signal = analysis.signal;
   if (!signal) {
@@ -1530,6 +1676,10 @@ let lastRoundStartedAtMs: number | null = null;
 let lastRoundCompletedAtMs: number | null = null;
 let lastRoundError: string | null = null;
 let analysisRecoveries = 0;
+// Circuit breaker da análise pesada (17/12/2026): abre após falhas
+// finais consecutivas, veredito determinístico no resto da rodada,
+// half-open (sonda) na rodada seguinte.
+const analysisCircuitBreaker = new AnalysisCircuitBreaker();
 
 let monitorRunning = false;
 let monitorLastCycleAtMs: number | null = null;
@@ -1565,6 +1715,8 @@ async function analyzeAssetAttempt(
   timeoutMs: number,
   roundGeneration: number,
   allowExecution: boolean,
+  guardBlockReasons: string[],
+  circuitBreakerReason?: string,
 ): Promise<AnalysisResult | null> {
   const token = { abandoned: false };
   const attempt = analyzeAsset(userId, asset, {
@@ -1574,6 +1726,8 @@ async function analyzeAssetAttempt(
     executionBlockReason: allowExecution
       ? undefined
       : "modo espelho ligado — quem executa é o ambiente interno (fonte única); Aura pública só analisa e grava",
+    guardBlockReasons,
+    circuitBreakerReason,
   });
   // A tentativa abandonada pode rejeitar muito depois do timeout.
   void attempt.catch(() => undefined);
@@ -1600,9 +1754,11 @@ async function analyzeAssetAttempt(
 }
 
 /**
- * Ativo isolado: 150s + 1 retry imediato de 90s, sempre dentro do
- * orçamento da rodada. Falha/timeout de um ativo nunca impede os outros
- * (rodam em paralelo e esta função não lança).
+ * Um ativo por vez (sequencial BTC -> ETH -> SOL, sem contenção
+ * paralela): 60s + 1 retry de 45s após jitter, sempre dentro do
+ * orçamento da rodada. Retorna true se gravou veredito (inclusive o
+ * determinístico da guarda/breaker); false alimenta o circuit breaker.
+ * Nunca lança: falha de um ativo não impede os seguintes.
  */
 async function analyzeAssetWithRetry(
   userId: UserId,
@@ -1610,18 +1766,24 @@ async function analyzeAssetWithRetry(
   roundDeadlineMs: number,
   roundGeneration: number,
   allowExecution: boolean,
-): Promise<void> {
-  const attemptTimeouts = [
-    ASSET_ANALYSIS_TIMEOUT_MS,
-    ASSET_ANALYSIS_RETRY_TIMEOUT_MS,
-  ];
+  guardBlockReasons: string[],
+  circuitBreakerReason?: string,
+): Promise<boolean> {
+  const attemptTimeouts = [ANALYSIS_TIMEOUT_MS, ANALYSIS_RETRY_TIMEOUT_MS];
   for (let attemptIndex = 0; attemptIndex < attemptTimeouts.length; attemptIndex++) {
+    if (attemptIndex > 0) {
+      // Jitter antes do retry, sem furar o orçamento da rodada.
+      const jitterMs = retryJitterMs();
+      if (roundDeadlineMs - Date.now() > jitterMs) {
+        await new Promise((resolve) => setTimeout(resolve, jitterMs));
+      }
+    }
     const remainingMs = roundDeadlineMs - Date.now();
     if (remainingMs <= 0) {
       const message = `orçamento da rodada (~5min30s) esgotado antes de analisar ${asset} — ativo pulado nesta rodada`;
       console.error(`[terminal] ${message}`);
       if (roundGeneration === analysisRoundGeneration) lastRoundError = message;
-      return;
+      return false;
     }
     try {
       const result = await analyzeAssetAttempt(
@@ -1630,12 +1792,14 @@ async function analyzeAssetWithRetry(
         Math.min(attemptTimeouts[attemptIndex], remainingMs),
         roundGeneration,
         allowExecution,
+        guardBlockReasons,
+        circuitBreakerReason,
       );
-      if (result !== null) return;
+      if (result !== null) return true;
       // null = análise nem gravou (ex.: candles indisponíveis): retry.
       if (attemptIndex === 0) {
         console.error(
-          `[terminal] análise de ${asset} sem resultado; retry imediato de ${ASSET_ANALYSIS_RETRY_TIMEOUT_MS / 1000}s`,
+          `[terminal] análise de ${asset} sem resultado; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter`,
         );
         continue;
       }
@@ -1644,12 +1808,12 @@ async function analyzeAssetWithRetry(
       if (roundGeneration === analysisRoundGeneration) {
         lastRoundError = message;
       }
-      return;
+      return false;
     } catch (error) {
       const message = error instanceof Error ? error.message : "erro desconhecido";
       if (attemptIndex === 0) {
         console.error(
-          `[terminal] ${message}; retry imediato de ${ASSET_ANALYSIS_RETRY_TIMEOUT_MS / 1000}s para ${asset} (tentativa anterior abandonada, sem execução tardia)`,
+          `[terminal] ${message}; retry de ${ANALYSIS_RETRY_TIMEOUT_MS / 1000}s após jitter para ${asset} (tentativa anterior abandonada, sem execução tardia)`,
         );
         continue;
       }
@@ -1657,9 +1821,10 @@ async function analyzeAssetWithRetry(
       if (roundGeneration === analysisRoundGeneration) {
         lastRoundError = `${asset}: ${message}`;
       }
-      return;
+      return false;
     }
   }
+  return false;
 }
 
 async function runAnalysisCycle(force = false): Promise<void> {
@@ -1686,10 +1851,14 @@ async function runAnalysisCycle(force = false): Promise<void> {
   const roundDeadlineMs = nowMs + ANALYSIS_ROUND_BUDGET_MS;
 
   try {
-    // Sem gate de sessão (24h) e sem pular espelho/sem credencial:
-    // analisa e grava sempre; executar é que continua barrado pelas
-    // guardas de getStrategyState (sessão, espelho, risco, enabled) e,
-    // no espelho, também por allowExecution=false.
+    // Rodada 24h, mas a guarda determinística decide ANTES da análise
+    // pesada (17/12/2026): fora de sessão/limite diário/pausa/guardas
+    // não verificáveis => IA não chamada, veredito determinístico
+    // gravado. Dentro da sessão: BTC -> ETH -> SOL em sequência, sem
+    // contenção paralela, orçamento da rodada e circuit breaker.
+    // Executar continua barrado pelas guardas de getStrategyState
+    // (sessão, espelho, risco, enabled) e, no espelho, também por
+    // allowExecution=false.
     await ensureTerminalTables();
     const rows = await query<Row>(
       "SELECT user_id FROM terminal_strategy_settings WHERE enabled = true",
@@ -1699,25 +1868,69 @@ async function runAnalysisCycle(force = false): Promise<void> {
       if (generation !== analysisRoundGeneration) return; // watchdog substituiu
       const userId = asRecord(rawRow).user_id as UserId;
       if (userId === undefined || userId === null) continue;
-      let mirrorMode = false;
+      // Uma leitura de guardas por usuário/rodada (não por ativo): é ela
+      // que alimenta a pré-checagem determinística dos três ativos.
+      let mirrorMode = true; // na dúvida, não executa (nunca duplicar o interno)
+      let guardBlockReasons: string[];
       try {
-        mirrorMode = await isMirrorMode(Number(userId));
-      } catch {
-        // Leitura do espelho falhou de forma inesperada: analisa, mas
-        // não executa nesta rodada (nunca duplicar o interno).
-        mirrorMode = true;
+        // Teto de 20s na leitura das guardas: ela não pode comer o
+        // orçamento da rodada nem travar a pré-checagem (watchdog é a
+        // última linha, não a primeira).
+        const state = await Promise.race([
+          getStrategyState(userId),
+          new Promise<never>((_resolve, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("timeout de 20s lendo guardas de risco")),
+              20 * 1000,
+            );
+            timer.unref?.();
+          }),
+        ]);
+        mirrorMode = state.mirrorMode;
+        guardBlockReasons = deterministicBlockReasons(state, {
+          maxOpsPerDay: MAX_OPS_PER_DAY,
+          maxLossesPerDay: MAX_LOSSES_PER_DAY,
+        });
+      } catch (error) {
+        guardBlockReasons = [
+          `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+        ];
       }
-      await Promise.allSettled(
-        ASSETS.map((asset) =>
-          analyzeAssetWithRetry(
-            userId,
-            asset,
-            roundDeadlineMs,
-            generation,
-            !mirrorMode,
-          ),
-        ),
-      );
+      for (const asset of ASSETS) {
+        if (generation !== analysisRoundGeneration) return; // watchdog substituiu
+        if (roundDeadlineMs - Date.now() <= 0) {
+          const message =
+            `orçamento da rodada (~5min30s) esgotado antes de ${asset} — ` +
+            `restante da rodada pulado (sequencial BTC -> ETH -> SOL)`;
+          console.error(`[terminal] ${message}`);
+          lastRoundError = message;
+          break;
+        }
+        const breakerOpen = analysisCircuitBreaker.shouldSkip(generation);
+        const circuitBreakerReason = breakerOpen
+          ? "circuit breaker da análise aberto após falhas consecutivas — veredito determinístico nesta rodada, half-open na próxima"
+          : undefined;
+        if (breakerOpen) {
+          console.error(
+            `[terminal] circuit breaker aberto: análise pesada de ${asset} pulada, veredito determinístico (half-open na próxima rodada)`,
+          );
+        }
+        const ok = await analyzeAssetWithRetry(
+          userId,
+          asset,
+          roundDeadlineMs,
+          generation,
+          !mirrorMode,
+          guardBlockReasons,
+          circuitBreakerReason,
+        );
+        // Veredito determinístico (guarda/breaker) não é falha da IA:
+        // só a análise pesada alimenta/fecha o breaker.
+        if (guardBlockReasons.length === 0 && !breakerOpen) {
+          if (ok) analysisCircuitBreaker.recordSuccess();
+          else analysisCircuitBreaker.recordFailure(generation);
+        }
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "erro desconhecido";
@@ -1787,6 +2000,11 @@ export interface AutomationHealth {
     nextRoundAt: string | null;
     stuck: boolean;
     recoveries: number;
+    circuitBreaker: {
+      state: "closed" | "open" | "half-open";
+      consecutiveFailures: number;
+      threshold: number;
+    };
     lastVerdicts: Array<{
       asset: string;
       strategy: string | null;
@@ -1882,6 +2100,7 @@ export async function getAutomationHealth(
       pnlToday: 0,
       dailyLossLimit: null,
       mirrorMode: false,
+      guardsVerified: false,
     };
   }
 
@@ -1898,6 +2117,7 @@ export async function getAutomationHealth(
           : toIso(lastRoundStartedAtMs + ANALYSIS_ROUND_INTERVAL_MS),
       stuck,
       recoveries: analysisRecoveries,
+      circuitBreaker: analysisCircuitBreaker.snapshot(analysisRoundGeneration),
       lastVerdicts,
     },
     monitor: {
