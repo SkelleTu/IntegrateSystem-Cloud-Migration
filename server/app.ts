@@ -28,7 +28,7 @@ import { registerCreditInternalRoutes, ensureCreditInternalSchema } from "./cred
 import { registerCreditInternalSqliteRoutes } from "./credit-internal-sqlite";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
-import { registerHibernation, isHibernating } from "./hibernation";
+import { registerHibernation, isHibernating, wakeOnEntry } from "./hibernation";
 
 export const app = express();
 export const httpServer = createServer(app);
@@ -148,6 +148,14 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   }
   if (appReady || req.path === "/health" || req.path === "/runtime/status") return next();
   res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
+});
+// AUDITORIA 18/12/2026 P0 (furo 17/12): wake-on-entry ANTES do estatico,
+// senao serveStatic encerra a navegacao e o wake nunca dispara (overlay
+// trancava login). Acessar a URL acorda sozinho (lei Victor 14/12).
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  const accept = String(req.headers.accept || "");
+  if (req.method === "GET" && accept.includes("text/html") && !req.path.startsWith("/api") && !/\.[a-z0-9]+$/i.test(req.path)) wakeOnEntry();
+  next();
 });
 if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
   serveStatic(app);
