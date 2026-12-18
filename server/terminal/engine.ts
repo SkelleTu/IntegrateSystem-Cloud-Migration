@@ -50,6 +50,17 @@
 //   interruptor próprio (default desligada). SOL na cópia é só análise
 //   (não existe na Deriv; Binance não é usada p/ nunca tocar conta real).
 //   Originais intactas. Ver copyTest.ts.
+// - Override temporário de sessão da Bit Action ORIGINAL (18/12/2026,
+//   paridade com o interno v38): janela de teste persistida/logada
+//   (default 15min, 5–30min, activate/restore/get) em que BTC/ETH tratam
+//   a sessão como aberta fora do padrão 04-07/09:30-12/14-17 BRT (padrão
+//   nunca editado; auto-restaura ao expirar, logado). Enquanto ativo:
+//   SOMENTE DEMO DOT93175186 (real recusada mesmo se selecionada), teto
+//   rígido USD 4 (2x USD 2), sem Binance; checklist/guards/claim/monitor
+//   idênticos. Veredito capturado no início da perna (expirar no meio da
+//   análise não mata nem des-teta a rodada) + trava final na execução
+//   (ativar no meio também teta). SOL/Sola, cópia e teste intocados.
+//   Ver sessionOverride.ts.
 // - Análise robusta (18/12/2026, IA interna estourou 12x em sessão):
 //   timeout 45s + retry 30s com jitter, breaker POR SÍMBOLO, orçamento
 //   justo por tarefa, cache curto de candles entre original/cópia/retry,
@@ -125,6 +136,29 @@ import {
   type CopySessionState,
 } from "./copyTest.js";
 import { planMonitorActions } from "./monitorOrder.js";
+import {
+  ORIGINAL_OVERRIDE_ACCOUNT_ID,
+  ORIGINAL_OVERRIDE_NAME,
+  ORIGINAL_OVERRIDE_STAKE_CAP_USD,
+  ORIGINAL_OVERRIDE_STANDARD_LABEL,
+  brasiliaClockLabel,
+  clampOverrideStake,
+  evaluateOriginalSession,
+  isOriginalOverridePosition,
+  isOverrideActiveAt,
+  isOverrideAsset,
+  normalizeOverrideDurationMinutes,
+  originalOverrideContext,
+  originalOverrideGuardReasons,
+  originalOverrideSessionEndFromKey,
+  originalOverrideSignalKey,
+  originalOverrideView,
+  sessionFromOverrideContext,
+  type OriginalOverrideContext,
+  type OriginalOverrideSession,
+  type OriginalOverrideState,
+  type OriginalOverrideView,
+} from "./sessionOverride.js";
 import {
   TEST_STRATEGY_CLAIM_STALE_MS,
   TEST_STRATEGY_HALF_STAKE,
@@ -381,6 +415,157 @@ async function loadSettings(userId: UserId): Promise<StrategySettingsRow | null>
   }
 }
 
+// ---------------------------------------------------------------------------
+// Override temporário de sessão da Bit Action ORIGINAL (18/12/2026):
+// janela persistida/logada (default 15min) fora do padrão do sócio, DEMO
+// DOT93175186 + teto USD 4 enquanto ativa, auto-restaura ao expirar.
+// ---------------------------------------------------------------------------
+
+export interface OriginalSessionOverrideStatus extends OriginalOverrideView {
+  /** A conta DEMO exigida está na credencial Deriv do usuário? */
+  accountAvailable: boolean;
+  /** Automação original ligada? (override não desvia este interruptor) */
+  automationEnabled: boolean;
+  /** Espelho ligado = Aura só analisa, quem executa é o interno. */
+  mirrorMode: boolean;
+}
+
+async function writeOriginalOverrideState(
+  userId: UserId,
+  state: OriginalOverrideState,
+): Promise<void> {
+  await ensureTerminalTables();
+  await query(
+    `INSERT INTO terminal_original_session_override
+       (user_id, active, started_at, ends_at, updated_at)
+     VALUES ($1, $2, $3, $4, now())
+     ON CONFLICT (user_id) DO UPDATE SET
+       active = EXCLUDED.active,
+       started_at = EXCLUDED.started_at,
+       ends_at = EXCLUDED.ends_at,
+       updated_at = now()`,
+    [userId, state.active, state.startedAt, state.endsAt],
+  );
+}
+
+/**
+ * Lê o override persistido. Expirado = auto-restaura para o padrão na
+ * hora, persistido e LOGADO uma única vez (o UPDATE condicional garante
+ * que leituras concorrentes não duplicam o log nem estendem a janela).
+ * Banco fora/ilegível lê como padrão — nunca abre sessão por dúvida.
+ */
+async function readOriginalOverrideState(
+  userId: UserId,
+): Promise<OriginalOverrideState> {
+  const inactive: OriginalOverrideState = {
+    active: false, startedAt: null, endsAt: null, updatedAt: null,
+  };
+  if (!terminalDbAvailable()) return inactive;
+  try {
+    await ensureTerminalTables();
+    const rows = await query<Row>(
+      "SELECT active, started_at, ends_at, updated_at FROM terminal_original_session_override WHERE user_id = $1 LIMIT 1",
+      [userId],
+    );
+    if (!rows || rows.length === 0) return inactive;
+    const row = asRecord(rows[0]);
+    const state: OriginalOverrideState = {
+      active: pickBool(row, ["active"]) ?? false,
+      startedAt: dateValueToIso(row.started_at),
+      endsAt: dateValueToIso(row.ends_at),
+      updatedAt: dateValueToIso(row.updated_at),
+    };
+    if (state.active && !isOverrideActiveAt(state)) {
+      const restored = await query<Row>(
+        `UPDATE terminal_original_session_override
+            SET active = false, started_at = NULL, ends_at = NULL, updated_at = now()
+          WHERE user_id = $1 AND active = true
+            AND (ends_at IS NULL OR ends_at <= now())
+          RETURNING user_id`,
+        [userId],
+      );
+      if (Array.isArray(restored) && restored.length > 0) {
+        await log(userId, "BTC", "info",
+          `${ORIGINAL_OVERRIDE_NAME} expirou às ${state.endsAt ? brasiliaClockLabel(new Date(state.endsAt)) : brasiliaClockLabel(new Date())} (Brasília) — sessão RESTAURADA automaticamente para o padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}). Conta e sizing normais voltam a valer; posição aberta sob o override, se houver, segue gerenciada e fechada pelo monitor.`);
+      }
+      return { ...inactive, updatedAt: new Date().toISOString() };
+    }
+    return state;
+  } catch {
+    return inactive;
+  }
+}
+
+/** A DEMO exigida está utilizável nesta credencial? (tipo demo + id exato) */
+function overrideAccountAvailable(cred: DerivCredential | null): boolean {
+  if (!cred) return false;
+  if (
+    cred.accounts.some(
+      (a) =>
+        a.id === ORIGINAL_OVERRIDE_ACCOUNT_ID &&
+        String(a.type ?? "").toLowerCase() === "demo",
+    )
+  ) {
+    return true;
+  }
+  // Credencial antiga sem lista de contas: só aceita se a conta gravada
+  // for exatamente a DEMO exigida (prefixo demo conferido na execução).
+  return cred.accounts.length === 0 && cred.accountId === ORIGINAL_OVERRIDE_ACCOUNT_ID;
+}
+
+export async function getOriginalSessionOverride(
+  userId: UserId,
+): Promise<OriginalSessionOverrideStatus> {
+  const state = await readOriginalOverrideState(userId);
+  const [cred, settings, mirrorMode] = await Promise.all([
+    loadDerivCredential(userId).catch(() => null),
+    loadSettings(userId).catch(() => null),
+    isMirrorMode(Number(userId)).catch(() => false),
+  ]);
+  return {
+    ...originalOverrideView(state),
+    accountAvailable: overrideAccountAvailable(cred),
+    automationEnabled: settings?.enabled ?? false,
+    mirrorMode,
+  };
+}
+
+/** Ativa a janela de teste AGORA (default 15min, 5–30), persistida+logada. */
+export async function activateOriginalSessionOverride(
+  userId: UserId,
+  durationMinutes?: number,
+): Promise<OriginalSessionOverrideStatus> {
+  const minutes = normalizeOverrideDurationMinutes(durationMinutes);
+  const now = new Date();
+  const state: OriginalOverrideState = {
+    active: true,
+    startedAt: now.toISOString(),
+    endsAt: new Date(now.getTime() + minutes * 60_000).toISOString(),
+    updatedAt: now.toISOString(),
+  };
+  await writeOriginalOverrideState(userId, state);
+  await log(userId, "BTC", "warn",
+    `${ORIGINAL_OVERRIDE_NAME} ATIVADO às ${brasiliaClockLabel(now)} (Brasília) — janela de teste aberta IMEDIATAMENTE por ${minutes} min, até às ${brasiliaClockLabel(new Date(state.endsAt as string))}, tempo de uma rodada inteira BTC+ETH até a execução/gestão. Durante o override: SOMENTE conta DEMO (${ORIGINAL_OVERRIDE_ACCOUNT_ID}), teto rígido USD ${ORIGINAL_OVERRIDE_STAKE_CAP_USD.toFixed(2)} (2×USD ${(ORIGINAL_OVERRIDE_STAKE_CAP_USD / 2).toFixed(2)}), conta real recusada mesmo se selecionada, sem Binance; checklist 7/7, guardas, claim único e monitor idênticos. O padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}) NÃO foi alterado e volta sozinho ao expirar — ou restaure na hora. Cópia de teste, Estratégia de Teste e Sola Action intocadas. Rode a análise BTC/ETH dentro da janela para testar a original ponta a ponta.`);
+  return getOriginalSessionOverride(userId);
+}
+
+/** Restaura o padrão do sócio na hora (seguro chamar já inativo). */
+export async function restoreOriginalSessionOverride(
+  userId: UserId,
+): Promise<OriginalSessionOverrideStatus> {
+  const current = await readOriginalOverrideState(userId);
+  const now = new Date();
+  await writeOriginalOverrideState(userId, {
+    active: false, startedAt: null, endsAt: null, updatedAt: now.toISOString(),
+  });
+  await log(userId, "BTC", "info",
+    current.active
+      ? `${ORIGINAL_OVERRIDE_NAME} RESTAURADO manualmente às ${brasiliaClockLabel(now)} (Brasília), antes do fim previsto (${current.endsAt ? brasiliaClockLabel(new Date(current.endsAt)) : "—"}) — sessão de volta ao padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}), conta e sizing normais voltam a valer. Posição aberta sob o override, se houver, segue gerenciada e fechada pelo monitor.`
+      : `Restauração do override temporário da Bit Action ORIGINAL solicitada às ${brasiliaClockLabel(now)} (Brasília) — ele já estava inativo; a sessão já estava no padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}). Nada foi alterado.`);
+  return getOriginalSessionOverride(userId);
+}
+
+
 export interface StrategyState {
   sessionOpen: boolean;
   opsToday: number;
@@ -410,6 +595,12 @@ export async function getStrategyState(
     testStrategy?: boolean;
     /** Cópia de teste: sessão avaliada pelo modo alternável da cópia. */
     copyTestSession?: CopySessionState;
+    /**
+     * Bit Action original sob override temporário: sessão efetiva
+     * (padrão OU janela de teste) SÓ p/ BTC/ETH — quem chama p/ SOL
+     * nunca passa isto, então a Sola segue no padrão.
+     */
+    originalOverrideSession?: OriginalOverrideSession;
   },
 ): Promise<StrategyState> {
   // Estratégia de Teste: só a guarda de sessão é desviada (prova rotulada
@@ -423,7 +614,12 @@ export async function getStrategyState(
   // continuam barrando exatamente igual nas duas.
   const testStrategy = options?.testStrategy === true;
   const copyTest = options?.copyTestSession !== undefined;
-  const session = options?.copyTestSession ?? isSessionOpen(new Date());
+  const originalOverride =
+    options?.originalOverrideSession?.overrideActive === true;
+  const session =
+    options?.copyTestSession ??
+    options?.originalOverrideSession ??
+    isSessionOpen(new Date());
   const reasons: string[] = [];
   let opsToday = 0;
   let lossesToday = 0;
@@ -525,7 +721,7 @@ export async function getStrategyState(
       : settings.capital;
     const recommended = recommendedFromBankroll(bankroll, settings.riskPct);
     dailyLossLimit = recommended.dailyLossLimit;
-    if (!testStrategy && !copyTest && settings.autoConfig && recommended.status === "aguardando-banca") {
+    if (!testStrategy && !copyTest && !originalOverride && settings.autoConfig && recommended.status === "aguardando-banca") {
       reasons.push("aguardando banca: conecte uma corretora com saldo na conta selecionada para a autoconfiguração dimensionar");
     }
     if (dailyLossLimit !== null && pnlToday <= -dailyLossLimit) {
@@ -741,6 +937,16 @@ async function executeOnDeriv(
       `${options.demoOnlyLabel ?? TEST_STRATEGY_NAME} recusada fora da conta DEMO: conta alvo ${accountId} não é demo. A conta real nunca é tocada por ela.`,
     );
   }
+  // Override da original: não basta ser demo — tem que ser EXATAMENTE a
+  // DEMO DOT93175186, mesmo se algum chamador forçar outra conta demo.
+  if (
+    options?.demoOnlyLabel === ORIGINAL_OVERRIDE_NAME &&
+    accountId !== ORIGINAL_OVERRIDE_ACCOUNT_ID
+  ) {
+    throw new Error(
+      `${ORIGINAL_OVERRIDE_NAME} recusado fora da conta DEMO ${ORIGINAL_OVERRIDE_ACCOUNT_ID}: conta alvo ${accountId}. A conta real nunca é tocada durante o override.`,
+    );
+  }
 
   const stopPct = Math.abs(signal.entry - signal.stop) / signal.entry;
   const multiplier =
@@ -925,21 +1131,65 @@ const notExecuted = (reason: string): ExecuteSignalResult => ({
  * aqui com testStrategy=true: só mudam sinal/conta/dimensionamento
  * (DEMO forçada, stake fixo USD 4, x100, sem fallback Binance, sem
  * banca) — claim, divisão em 2 contratos e monitoramento são os mesmos.
+ * Bit Action original sob override temporário entra com
+ * originalOverride (contexto capturado na perna): DEMO DOT93175186
+ * forçada, teto USD 4, sem Binance — e a trava final relê o estado aqui,
+ * então ativar no meio da análise também teta, e expirar no meio não
+ * des-teta a perna que começou dentro da janela.
  */
 async function executeSignal(
   userId: UserId,
   signal: Signal,
   settings: StrategySettingsRow,
   isAbandoned?: () => boolean,
-  options?: { testStrategy?: boolean; copyTest?: boolean; forcedAccountId?: string },
+  options?: {
+    testStrategy?: boolean;
+    copyTest?: boolean;
+    forcedAccountId?: string;
+    /** Contexto do override capturado no início da perna (BTC/ETH). */
+    originalOverride?: OriginalOverrideContext;
+  },
 ): Promise<ExecuteSignalResult> {
   const asset = signal.asset;
   const testStrategy = options?.testStrategy === true;
   const copyTest = options?.copyTest === true;
-  // Trava DEMO em camadas (prova e cópia): sem Binance, conta demo
-  // forçada e reconferida aqui e de novo em executeOnDeriv/monitor.
-  const demoOnly = testStrategy || copyTest;
-  const demoLabel = copyTest ? COPY_TEST_NAME : TEST_STRATEGY_NAME;
+  // Trava final do override (só Bit Action BTC/ETH, nunca cópia/teste/
+  // SOL): vale o contexto capturado na perna OU o estado fresco relido
+  // agora — qualquer um ativo teta a execução na DEMO com USD 4.
+  let overrideContext: OriginalOverrideContext | null =
+    !testStrategy && !copyTest && isOverrideAsset(asset) &&
+    options?.originalOverride?.active === true
+      ? options.originalOverride
+      : null;
+  if (!testStrategy && !copyTest && isOverrideAsset(asset) && !overrideContext) {
+    const fresh = await readOriginalOverrideState(userId).catch(() => null);
+    if (fresh && isOverrideActiveAt(fresh)) {
+      overrideContext = originalOverrideContext(fresh);
+    }
+  }
+  const originalOverride = overrideContext !== null;
+  if (originalOverride && overrideContext) {
+    // Claim/posição identificáveis como override (monitor lê o fim de
+    // sessão da chave e só fecha na DEMO gravada).
+    signal = {
+      ...signal,
+      signalKey: originalOverrideSignalKey(
+        signal.signalKey,
+        overrideContext.sessionEndAtMs,
+      ),
+    };
+  }
+  const forcedAccountId = originalOverride
+    ? ORIGINAL_OVERRIDE_ACCOUNT_ID
+    : options?.forcedAccountId;
+  // Trava DEMO em camadas (prova, cópia e override): sem Binance, conta
+  // demo forçada e reconferida aqui e de novo em executeOnDeriv/monitor.
+  const demoOnly = testStrategy || copyTest || originalOverride;
+  const demoLabel = originalOverride
+    ? ORIGINAL_OVERRIDE_NAME
+    : copyTest
+      ? COPY_TEST_NAME
+      : TEST_STRATEGY_NAME;
   const derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
   const binanceCred = demoOnly ? null : await loadBinanceCredential(userId);
 
@@ -953,15 +1203,34 @@ async function executeSignal(
     await log(userId, asset, "warn", reason);
     return notExecuted(reason);
   }
-  if (demoOnly && !options?.forcedAccountId) {
+  if (demoOnly && !forcedAccountId) {
     const reason = `${demoLabel} não disparou: conta DEMO não resolvida — nenhuma ordem enviada.`;
     await log(userId, asset, "error", reason);
     return notExecuted(reason);
   }
-  if (demoOnly && !isDemoAccountId(options?.forcedAccountId)) {
-    const reason = `${demoLabel} recusada fora da conta DEMO: conta alvo ${options?.forcedAccountId} não é demo. A conta real nunca é tocada. Nenhuma ordem enviada.`;
+  if (demoOnly && !isDemoAccountId(forcedAccountId)) {
+    const reason = `${demoLabel} recusada fora da conta DEMO: conta alvo ${forcedAccountId} não é demo. A conta real nunca é tocada. Nenhuma ordem enviada.`;
     await log(userId, asset, "error", reason);
     return notExecuted(reason);
+  }
+  if (originalOverride) {
+    // Conta selecionada diferente (ex.: real) é RECUSADA durante o
+    // override — a execução só pode ir para a DEMO exigida, e só se ela
+    // estiver de fato na credencial (sem fallback p/ outra conta).
+    if (derivCred?.accountId && derivCred.accountId !== ORIGINAL_OVERRIDE_ACCOUNT_ID) {
+      await log(userId, asset, "warn",
+        `${ORIGINAL_OVERRIDE_NAME} ativo: conta selecionada ${derivCred.accountId} RECUSADA durante o override — a execução só pode ir para a DEMO (${ORIGINAL_OVERRIDE_ACCOUNT_ID}) com teto USD ${ORIGINAL_OVERRIDE_STAKE_CAP_USD.toFixed(2)}. A conta real nunca é tocada enquanto o override estiver ativo; ao restaurar o padrão (${ORIGINAL_OVERRIDE_STANDARD_LABEL}), conta e sizing normais voltam.`);
+    }
+    const guardReasons = originalOverrideGuardReasons(signal, forcedAccountId);
+    if (!overrideAccountAvailable(derivCred) || guardReasons.length > 0) {
+      const reason =
+        `${ORIGINAL_OVERRIDE_NAME} não disparou: ` +
+        (guardReasons.join(" ") ||
+          `conta DEMO ${ORIGINAL_OVERRIDE_ACCOUNT_ID} não encontrada na credencial Deriv.`) +
+        " Nenhuma ordem enviada.";
+      await log(userId, asset, "error", reason);
+      return notExecuted(reason);
+    }
   }
   if (asset === "SOL" && !binanceCred) {
     await log(userId, asset, "warn", "sinal válido, mas SOL só executa na Binance e não há credencial Binance — sem execução");
@@ -974,17 +1243,23 @@ async function executeSignal(
 
   let stake: number;
   let capitalLabel: string;
-  if (copyTest) {
+  if (originalOverride) {
+    // Override: teto rígido minúsculo, nunca % da banca/autoconfiguração.
+    // Multiplicador pela regra original (stop consome ~o stake da metade).
+    stake = clampOverrideStake(ORIGINAL_OVERRIDE_STAKE_CAP_USD);
+    capitalLabel = `stake com TETO de USD ${stake.toFixed(2)} no total (2 contratos de USD ${(stake / 2).toFixed(2)}), conta DEMO ${forcedAccountId} (conta real intocada durante o override)`;
+    await log(userId, asset, "info", `${ORIGINAL_OVERRIDE_NAME}: ${capitalLabel}.`);
+  } else if (copyTest) {
     // Cópia: teto duro minúsculo, nunca % da banca/autoconfiguração. O
     // multiplicador segue a regra original (stop consome ~o stake da
     // metade) — mesma estrutura da Bit Action, só o tamanho é de teste.
     stake = clampCopyStake(COPY_TEST_STAKE_CAP_USD);
-    capitalLabel = `stake com TETO de USD ${stake.toFixed(2)} no total (2 contratos de USD ${(stake / 2).toFixed(2)}), conta DEMO ${options?.forcedAccountId} (conta real intocada)`;
+    capitalLabel = `stake com TETO de USD ${stake.toFixed(2)} no total (2 contratos de USD ${(stake / 2).toFixed(2)}), conta DEMO ${forcedAccountId} (conta real intocada)`;
     await log(userId, asset, "info", `${COPY_TEST_NAME}: ${capitalLabel}.`);
   } else if (testStrategy) {
     // Stake fixo da prova: nunca % da banca, nunca autoconfiguração.
     stake = TEST_STRATEGY_STAKE_TOTAL;
-    capitalLabel = `stake FIXO USD ${stake.toFixed(2)} em 2 contratos de USD ${TEST_STRATEGY_HALF_STAKE.toFixed(2)} x${TEST_STRATEGY_MULTIPLIER}, conta DEMO ${options?.forcedAccountId} (conta real intocada)`;
+    capitalLabel = `stake FIXO USD ${stake.toFixed(2)} em 2 contratos de USD ${TEST_STRATEGY_HALF_STAKE.toFixed(2)} x${TEST_STRATEGY_MULTIPLIER}, conta DEMO ${forcedAccountId} (conta real intocada)`;
     await log(userId, asset, "info",
       `${TEST_STRATEGY_NAME}: ${capitalLabel}; fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min pelo monitor.`);
   } else {
@@ -1067,10 +1342,12 @@ async function executeSignal(
   }
 
   await log(userId, asset, "signal",
-    copyTest
-      ? `EXECUÇÃO AUTOMÁTICA ${COPY_TEST_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação, conta real intocada): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da estratégia original: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing). Enviando proposal + buy dos dois contratos…`
+    originalOverride
+      ? `EXECUÇÃO AUTOMÁTICA Bit Action ORIGINAL sob OVERRIDE TEMPORÁRIO de sessão (conta DEMO ${forcedAccountId}, sem confirmação — conta real intocada durante o override): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action original: checklist 7/7, claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing, fechamento 5min antes do fim da janela de teste). O padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}) volta sozinho ao expirar o override. Enviando proposal + buy dos dois contratos…`
+      : copyTest
+      ? `EXECUÇÃO AUTOMÁTICA ${COPY_TEST_NAME} (conta DEMO ${forcedAccountId}, sem confirmação, conta real intocada): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da estratégia original: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing). Enviando proposal + buy dos dois contratos…`
       : testStrategy
-        ? `EXECUÇÃO AUTOMÁTICA ${TEST_STRATEGY_NAME} (conta DEMO ${options?.forcedAccountId}, sem confirmação — prova da estrutura autônoma, conta real intocada): ${signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing) + fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min. Enviando proposal + buy dos dois contratos…`
+        ? `EXECUÇÃO AUTOMÁTICA ${TEST_STRATEGY_NAME} (conta DEMO ${forcedAccountId}, sem confirmação — prova da estrutura autônoma, conta real intocada): ${signal.direction.toUpperCase()} ${TEST_STRATEGY_SYMBOL} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} ${capitalLabel}. Mesma estrutura da Bit Action: claim único no ledger, operações divididas, posição gerenciada e monitoramento contínuo (parcial, break-even após 1:1, trailing) + fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min. Enviando proposal + buy dos dois contratos…`
         : `EXECUTANDO AUTOMATICAMENTE (sem confirmação): ${signal.direction.toUpperCase()} ${asset} entrada ~${fmt(signal.entry)} stop ${fmt(signal.stop)} TP1 ${fmt(signal.tp1)} TP2 ${fmt(signal.tp2)} RR ${signal.rr.toFixed(2)} stake ${stake} (${capitalLabel}) via ${derivCred ? "Deriv" : "Binance"}`);
 
   // Grava posição gerenciada + operações divididas (uma por contrato na
@@ -1120,6 +1397,7 @@ async function executeSignal(
             multiplier: outcome.multiplier,
             testStrategy,
             copyTest,
+            originalOverride,
             reason: signal.reason,
           },
         });
@@ -1135,7 +1413,7 @@ async function executeSignal(
   try {
     const outcome = derivCred
       ? await executeOnDeriv(userId, derivCred, signal, stake, {
-          forcedAccountId: demoOnly ? options?.forcedAccountId : undefined,
+          forcedAccountId: demoOnly ? forcedAccountId : undefined,
           fixedMultiplier: testStrategy ? TEST_STRATEGY_MULTIPLIER : undefined,
           demoOnlyLabel: demoOnly ? demoLabel : undefined,
         })
@@ -1143,7 +1421,9 @@ async function executeSignal(
 
     const { positionId, operationIds } = await recordOutcome(outcome);
     await log(userId, asset, "signal",
-      copyTest
+      originalOverride
+        ? `Bit Action ORIGINAL ABRIU na DEMO sob override temporário de sessão: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento 5min antes do fim da janela de teste.`
+        : copyTest
         ? `${COPY_TEST_NAME} ABRIU na DEMO pela mesma estrutura da original: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1 e trailing.`
         : testStrategy
           ? `${TEST_STRATEGY_NAME} ABRIU na DEMO pela estrutura autônoma: contrato(s) ${outcome.contractIds.map((id) => `#${id}`).join(" e ")} (operações ${operationIds.map((id) => `#${id}`).join(" e ")}), posição gerenciada #${positionId ?? "—"} sob monitoramento contínuo — parcial no alvo 1, break-even após 1:1, trailing e fechamento por tempo em até ${TEST_STRATEGY_MAX_HOLD_MS / 60000} min.`
@@ -1154,7 +1434,9 @@ async function executeSignal(
       operationIds,
       positionId,
       accountId: outcome.accountId,
-      reason: copyTest
+      reason: originalOverride
+        ? "Bit Action original disparada na DEMO sob override temporário de sessão (teto USD 4)"
+        : copyTest
         ? `${COPY_TEST_NAME} disparada na DEMO pela mesma estrutura da original`
         : testStrategy
           ? `${TEST_STRATEGY_NAME} disparada na DEMO pela mesma estrutura autônoma`
@@ -1173,7 +1455,7 @@ async function executeSignal(
         contractIds: partial.contractIds,
         multiplier: partial.multiplier ?? null,
         detail: `compra dividida parcial: ${partial.contractIds.length} contrato(s) aberto(s) antes da falha (${message})`,
-        accountId: partial.accountId ?? options?.forcedAccountId ?? null,
+        accountId: partial.accountId ?? forcedAccountId ?? null,
       };
       const { positionId, operationIds } = await recordOutcome(outcome);
       await log(userId, asset, "error",
@@ -1354,6 +1636,25 @@ export async function analyzeAsset(
     // segue: análise é possível sem banco; execução é que exige o claim
   }
 
+  // Override temporário da original: veredito capturado no INÍCIO da
+  // perna, só p/ Bit Action BTC/ETH (SOL/Sola nunca lê o override).
+  // Expirar durante a análise não mata nem des-teta esta perna; ativar
+  // durante a análise teta na trava final da execução (executeSignal).
+  const overrideContext: OriginalOverrideContext | null = isOverrideAsset(asset)
+    ? originalOverrideContext(
+        await readOriginalOverrideState(userId).catch(() => ({
+          active: false, startedAt: null, endsAt: null, updatedAt: null,
+        })),
+        now,
+      )
+    : null;
+  const effectiveSession: OriginalOverrideSession | null = overrideContext
+    ? sessionFromOverrideContext(overrideContext, now)
+    : null;
+  const stateOptions = effectiveSession
+    ? { originalOverrideSession: effectiveSession }
+    : undefined;
+
   // Pré-checagem determinística ANTES da análise pesada (17/12/2026):
   // fora de sessão / limite diário / pausa / guardas não verificáveis /
   // circuit breaker aberto => IA não chamada, veredito determinístico.
@@ -1367,7 +1668,7 @@ export async function analyzeAsset(
         // orçamento da rodada nem travar a pré-checagem (watchdog é a
         // última linha, não a primeira).
         const state = await Promise.race([
-          getStrategyState(userId),
+          getStrategyState(userId, stateOptions),
           new Promise<never>((_resolve, reject) => {
             const timer = setTimeout(
               () => reject(new Error("timeout de 20s lendo guardas de risco")),
@@ -1386,12 +1687,40 @@ export async function analyzeAsset(
         ];
       }
     }
+    // Motivos pré-computados podem ter sido lidos antes de ativar/expirar
+    // o override: reconcilia só a guarda de sessão com o veredito desta
+    // perna (BTC/ETH), recomputando as guardas quando ela abre.
+    if (effectiveSession?.open && blockReasons.some((r) => r.includes("fora das sessões"))) {
+      try {
+        const state = await getStrategyState(userId, stateOptions);
+        blockReasons = deterministicBlockReasons(state, {
+          maxOpsPerDay: MAX_OPS_PER_DAY,
+          maxLossesPerDay: MAX_LOSSES_PER_DAY,
+        });
+      } catch (error) {
+        blockReasons = [
+          `guardas de risco não verificáveis (${error instanceof Error ? error.message : "erro desconhecido"}) — execução bloqueada por segurança`,
+        ];
+      }
+    } else if (
+      effectiveSession &&
+      !effectiveSession.open &&
+      !blockReasons.some((r) => r.includes("fora das sessões"))
+    ) {
+      blockReasons = [
+        ...blockReasons,
+        `fora das sessões de Brasília (${ORIGINAL_OVERRIDE_STANDARD_LABEL})`,
+      ];
+    }
     const skipReasons = [
       ...blockReasons,
       ...(options.circuitBreakerReason ? [options.circuitBreakerReason] : []),
     ];
     if (skipReasons.length > 0) {
-      return guardVerdictAnalysis(userId, asset, strategy, now, skipReasons, abandoned);
+      return guardVerdictAnalysis(
+        userId, asset, strategy, now, skipReasons, abandoned,
+        effectiveSession?.open,
+      );
     }
   }
 
@@ -1412,7 +1741,26 @@ export async function analyzeAsset(
     m1: candles.m1,
     asset,
     now,
+    // Só sob override ativo a sessão da análise difere do padrão; sem
+    // override, nenhum campo é passado e a original é idêntica à de antes.
+    sessionOverride: overrideContext?.active ? (effectiveSession ?? undefined) : undefined,
   });
+  if (overrideContext?.active) {
+    const prefix =
+      `[${ORIGINAL_OVERRIDE_NAME} · DEMO ${ORIGINAL_OVERRIDE_ACCOUNT_ID} · ` +
+      `teto USD ${ORIGINAL_OVERRIDE_STAKE_CAP_USD.toFixed(2)}] `;
+    analysis.summary = prefix + analysis.summary;
+    if (analysis.signal) {
+      analysis.signal = {
+        ...analysis.signal,
+        signalKey: originalOverrideSignalKey(
+          analysis.signal.signalKey,
+          overrideContext.sessionEndAtMs,
+        ),
+        reason: prefix + analysis.signal.reason,
+      };
+    }
+  }
 
   if (abandoned()) {
     // Timeout/retry já assumiu este ativo: não logar nem gravar veredito
@@ -1422,7 +1770,7 @@ export async function analyzeAsset(
   }
 
   // Logs detalhados, linha a linha.
-  const session = isSessionOpen(now);
+  const session = effectiveSession ?? isSessionOpen(now);
   const volumeAvailable = [...candles.m5, ...candles.m1].some(
     (c) => Number.isFinite(c.volume) && c.volume > 0,
   );
@@ -1430,7 +1778,9 @@ export async function analyzeAsset(
     `${strategy} ${asset}: fonte ${candles.source}; candles fechados 4H=${candles.h4.length} 1H=${candles.h1.length} 15M=${candles.m15.length} 5M=${candles.m5.length} 1M=${candles.m1.length}; payload compacto ~${Math.round(compactPayloadBytes(candles) / 1024)} KB; preço ${fmt(analysis.price)}`);
   await log(userId, asset, "info", `volume disponível na fonte: ${volumeAvailable ? "SIM" : "NÃO"}`);
   await log(userId, asset, "info",
-    `sessão: ${session.open ? `ABERTA (${session.label}, fecha em ${session.minutesToClose} min)` : "FECHADA (fora de 04h–07h, 09h30–12h, 14h–17h Brasília)"}`);
+    overrideContext?.active
+      ? `sessão da ${strategy} ORIGINAL aberta por OVERRIDE TEMPORÁRIO de teste até às ${overrideContext.endsAt ? brasiliaClockLabel(new Date(overrideContext.endsAt)) : "—"} (Brasília), agora ${brasiliaClockLabel(now)} — o padrão do sócio (${ORIGINAL_OVERRIDE_STANDARD_LABEL}) está intacto e volta sozinho ao expirar. Durante o override: SOMENTE conta DEMO (${ORIGINAL_OVERRIDE_ACCOUNT_ID}), teto rígido USD ${ORIGINAL_OVERRIDE_STAKE_CAP_USD.toFixed(2)} (2×USD ${(ORIGINAL_OVERRIDE_STAKE_CAP_USD / 2).toFixed(2)}), conta real recusada; checklist/guards/claim/monitor idênticos.`
+      : `sessão: ${session.open ? `ABERTA (${session.label}, fecha em ${session.minutesToClose} min)` : "FECHADA (fora de 04h–07h, 09h30–12h, 14h–17h Brasília)"}`);
   await log(userId, asset, "info", `viés: ${analysis.bias ?? "neutro"} — ${analysis.summary}`);
   if (analysis.zones.length === 0) {
     await log(userId, asset, "info", "zonas: nenhuma zona relevante mapeada");
@@ -1479,8 +1829,31 @@ export async function analyzeAsset(
 
   // Guardas de risco do dia antes de qualquer ordem. Inclui sessão
   // fechada e modo espelho: fora de sessão/espelho canTrade é sempre
-  // false, então analisar 24h nunca vira ordem fora de hora.
-  const state = await getStrategyState(userId);
+  // false, então analisar 24h nunca vira ordem fora de hora. Sob o
+  // override (capturado na perna OU ativado durante a análise) a sessão
+  // efetiva da Bit Action é a da janela de teste — execução tetada na
+  // DEMO pela trava final do executeSignal.
+  const freshOverrideContext: OriginalOverrideContext | null =
+    isOverrideAsset(asset)
+      ? originalOverrideContext(
+          await readOriginalOverrideState(userId).catch(() => ({
+            active: false, startedAt: null, endsAt: null, updatedAt: null,
+          })),
+        )
+      : null;
+  const executionOverrideContext =
+    overrideContext?.active === true
+      ? overrideContext
+      : freshOverrideContext?.active === true
+        ? freshOverrideContext
+        : null;
+  const executionSession = executionOverrideContext
+    ? sessionFromOverrideContext(executionOverrideContext)
+    : effectiveSession;
+  const state = await getStrategyState(
+    userId,
+    executionSession ? { originalOverrideSession: executionSession } : undefined,
+  );
   await log(userId, asset, "info",
     `guardas de risco: operações hoje ${state.opsToday}/${MAX_OPS_PER_DAY}, losses hoje ${state.lossesToday}/${MAX_LOSSES_PER_DAY}, pausa até ${state.pausedUntil ?? "-"}, pode operar: ${state.canTrade ? "SIM" : "NÃO"}`);
   if (!state.canTrade) {
@@ -1504,13 +1877,23 @@ export async function analyzeAsset(
       await log(userId, asset, "warn", "execução abortada: tentativa abandonada por timeout/rodada substituída — nenhuma ordem enviada");
       return false;
     }
-    const freshState = await getStrategyState(userId);
+    const freshState = await getStrategyState(
+      userId,
+      executionSession ? { originalOverrideSession: executionSession } : undefined,
+    );
     if (!freshState.canTrade) {
       await log(userId, asset, "warn",
         `sinal válido BLOQUEADO pelas guardas (rechecagem na execução): ${freshState.reasons.join("; ")}`);
       return false;
     }
-    return (await executeSignal(userId, signal, settings, options.isAbandoned)).executed;
+    return (
+      await executeSignal(userId, signal, settings, options.isAbandoned, {
+        originalOverride: executionOverrideContext ?? undefined,
+        forcedAccountId: executionOverrideContext
+          ? ORIGINAL_OVERRIDE_ACCOUNT_ID
+          : undefined,
+      })
+    ).executed;
   });
   await log(userId, asset, executed ? "signal" : "warn",
     `resultado final: ${executed ? "SINAL EXECUTADO AUTOMATICAMENTE" : "sinal não executado (ver motivo acima)"}`);
@@ -2605,11 +2988,13 @@ async function closePositionFraction(
 ): Promise<boolean> {
   try {
     if (
-      (isCopyTestPosition(pos) || isTestStrategyPosition(pos)) &&
+      (isCopyTestPosition(pos) ||
+        isTestStrategyPosition(pos) ||
+        isOriginalOverridePosition(pos)) &&
       pos.broker !== "deriv"
     ) {
       throw new Error(
-        "posição DEMO de teste/cópia fora da Deriv — fechamento recusado, Binance nunca é usada por ela",
+        "posição DEMO de teste/cópia/override fora da Deriv — fechamento recusado, Binance nunca é usada por ela",
       );
     }
     if (pos.broker === "deriv") {
@@ -2619,14 +3004,25 @@ async function closePositionFraction(
       // demo/real no painel não pode mandar o sell para a conta errada).
       // Prova de teste: só fecha com account_id DEMO gravado — sem ele
       // ou com conta real, recusa em vez de tocar a conta real.
-      const demoOnlyLabel = isCopyTestPosition(pos)
-        ? COPY_TEST_NAME
-        : isTestStrategyPosition(pos)
-          ? TEST_STRATEGY_NAME
-          : null;
+      const demoOnlyLabel = isOriginalOverridePosition(pos)
+        ? ORIGINAL_OVERRIDE_NAME
+        : isCopyTestPosition(pos)
+          ? COPY_TEST_NAME
+          : isTestStrategyPosition(pos)
+            ? TEST_STRATEGY_NAME
+            : null;
       if (demoOnlyLabel && !isDemoAccountId(pos.accountId)) {
         throw new Error(
           `${demoOnlyLabel}: fechamento recusado — posição sem conta DEMO gravada (${pos.accountId ?? "sem account_id"}); a conta real nunca é tocada.`,
+        );
+      }
+      // Override: só fecha EXATAMENTE na DEMO exigida gravada na abertura.
+      if (
+        isOriginalOverridePosition(pos) &&
+        pos.accountId !== ORIGINAL_OVERRIDE_ACCOUNT_ID
+      ) {
+        throw new Error(
+          `${ORIGINAL_OVERRIDE_NAME}: fechamento recusado — posição gravada fora da conta DEMO ${ORIGINAL_OVERRIDE_ACCOUNT_ID} (${pos.accountId ?? "sem account_id"}); a conta real nunca é tocada.`,
         );
       }
       const accountId = pos.accountId ?? (await resolveDerivAccount(cred));
@@ -2739,8 +3135,18 @@ async function monitorPosition(
   // dentro da sessão). Cópia em modo normal fecha 5min antes do fim da
   // sessão, idêntico à original.
   const copyMode = isCopyTestPosition(pos) ? copyModeFromKey(pos.signalKey) : null;
-  const sessionEnding =
-    isTest || (copyMode !== null && copyMode !== "normal")
+  // Posição aberta sob o override: fecha 5min antes do fim de sessão do
+  // override (maior entre fim da janela, abertura+15min e fim da janela
+  // padrão, embutido na signalKey) — expirar/restaurar o override não
+  // fecha a posição na hora; stop/TP/trailing seguem mandando até lá.
+  const overrideSessionEndMs = isOriginalOverridePosition(pos)
+    ? (originalOverrideSessionEndFromKey(pos.signalKey) ??
+      (pos.openedAtMs !== null ? pos.openedAtMs + 15 * 60_000 : null))
+    : null;
+  const sessionEnding = isOriginalOverridePosition(pos)
+    ? overrideSessionEndMs !== null &&
+      Date.now() >= overrideSessionEndMs - CLOSE_BEFORE_SESSION_END_MIN * 60_000
+    : isTest || (copyMode !== null && copyMode !== "normal")
       ? false
       : !session.open || session.minutesToClose <= CLOSE_BEFORE_SESSION_END_MIN;
 
@@ -2758,7 +3164,9 @@ async function monitorPosition(
     ? `TP2 atingido em ${fmt(pos.tp2Price)}`
     : timeClose
       ? `tempo máximo da ${TEST_STRATEGY_NAME} atingido (${TEST_STRATEGY_MAX_HOLD_MS / 60000} min) — fechamento automático de prova na DEMO`
-      : "fechamento 5min antes do fim da sessão";
+      : isOriginalOverridePosition(pos)
+        ? "fechamento 5min antes do fim da janela de teste do override temporário da Bit Action original"
+        : "fechamento 5min antes do fim da sessão";
 
   // Fechamento total no stop: proteção máxima, nenhuma transição antes.
   if (plan.includes("close-stop")) {
@@ -2995,6 +3403,12 @@ async function storeFallbackVerdict(
     summary = summarizeCandles({ h4: [], h1: [], m15: [], m5: [], m1: [] });
   }
   let sessionOpen = isSessionOpen(new Date()).open;
+  if (kind === "original" && isOverrideAsset(asset)) {
+    const overrideState = await readOriginalOverrideState(userId).catch(() => null);
+    if (overrideState) {
+      sessionOpen = evaluateOriginalSession(overrideState).open;
+    }
+  }
   if (kind === "copia") {
     const config = await loadCopyConfig(userId).catch(() => null);
     if (config) {
@@ -3154,10 +3568,13 @@ async function analyzeWithRetry(input: {
   return false;
 }
 
-/** Guardas determinísticas de um usuário p/ original ou cópia (1 leitura). */
+/** Guardas determinísticas de um usuário p/ original ou cópia (1 leitura).
+ * Original é por ativo: BTC/ETH leem o override temporário; SOL nunca —
+ * a sessão efetiva do override não pode liberar a Sola/Binance. */
 async function guardReasonsFor(
   userId: UserId,
   kind: AnalysisKind,
+  asset?: AssetCode,
 ): Promise<{ mirrorMode: boolean; guardBlockReasons: string[] }> {
   try {
     const copySession =
@@ -3169,10 +3586,18 @@ async function guardReasonsFor(
             }),
           )
         : undefined;
+    const overrideSession =
+      kind === "original" && asset !== undefined && isOverrideAsset(asset)
+        ? evaluateOriginalSession(await readOriginalOverrideState(userId))
+        : undefined;
     const state = await Promise.race([
       getStrategyState(
         userId,
-        copySession ? { copyTestSession: copySession } : undefined,
+        copySession
+          ? { copyTestSession: copySession }
+          : overrideSession
+            ? { originalOverrideSession: overrideSession }
+            : undefined,
       ),
       new Promise<never>((_resolve, reject) => {
         const timer = setTimeout(
@@ -3215,11 +3640,23 @@ async function runAssetTasks(input: {
   manual?: boolean;
 }): Promise<number> {
   let tasksRemaining = input.tasksRemaining;
-  const { mirrorMode, guardBlockReasons } = await guardReasonsFor(
-    input.userId,
-    input.kind,
-  );
+  // Guardas por grupo de sessão: cópia = sessão da cópia p/ todos;
+  // original BTC/ETH = padrão OU override; original SOL = só padrão.
+  const guardCache = new Map<
+    string,
+    { mirrorMode: boolean; guardBlockReasons: string[] }
+  >();
+  const guardsForAsset = async (asset: AssetCode) => {
+    const group =
+      input.kind === "copia" ? "copia" : isOverrideAsset(asset) ? "bit" : "sola";
+    const cached = guardCache.get(group);
+    if (cached) return cached;
+    const fresh = await guardReasonsFor(input.userId, input.kind, asset);
+    guardCache.set(group, fresh);
+    return fresh;
+  };
   for (const asset of input.assets) {
+    const { mirrorMode, guardBlockReasons } = await guardsForAsset(asset);
     if (!input.manual && input.generation !== analysisRoundGeneration) {
       return tasksRemaining; // watchdog substituiu a rodada
     }
@@ -3473,6 +3910,8 @@ export interface AutomationHealth {
   testStrategy: TestStrategyState | null;
   /** Cópia de teste — sessões alternáveis: modo, sessão, DEMO, vereditos. */
   copyTest: CopyTestState | null;
+  /** Override temporário da Bit Action original: janela/contagem/DEMO/teto. */
+  sessionOverride: OriginalSessionOverrideStatus | null;
 }
 
 export async function getAutomationHealth(
@@ -3557,6 +3996,9 @@ export async function getAutomationHealth(
 
   const testStrategy = await getTestStrategyState(userId).catch(() => null);
   const copyTest = await getCopyTestState(userId).catch(() => null);
+  const sessionOverride = await getOriginalSessionOverride(userId).catch(
+    () => null,
+  );
 
   return {
     generatedAt: new Date(nowMs).toISOString(),
@@ -3587,6 +4029,7 @@ export async function getAutomationHealth(
     positions: { openManaged },
     testStrategy,
     copyTest,
+    sessionOverride,
   };
 }
 

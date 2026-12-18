@@ -63,11 +63,11 @@ export interface AnalyzeInput {
   asset: string;
   now?: Date;
   /**
-   * Sessão alternativa SÓ para a cópia de teste rotulada (sessões
-   * alternáveis, 18/12/2026). Sem este campo, vale a sessão normal de
-   * Brasília — as estratégias originais nunca passam override e o
-   * comportamento delas é idêntico ao de antes. Checklist/stop/RR e
-   * todas as outras regras são os mesmos com ou sem override.
+   * Sessão alternativa rotulada (18/12/2026): cópia de teste (sessões
+   * alternáveis) ou Bit Action original sob override temporário de
+   * sessão (janela de teste DEMO/teto). Sem este campo, vale a sessão
+   * normal de Brasília e o comportamento é idêntico ao de antes.
+   * Checklist/stop/RR e todas as outras regras são os mesmos.
    */
   sessionOverride?: SessionState;
 }
@@ -932,7 +932,7 @@ export function analyzeTimeframes(input: AnalyzeInput): AnalysisResult {
   let missingTrigger: string | null = null;
   if (!session.open) {
     missingTrigger = input.sessionOverride
-      ? `sessão da cópia fechada (${session.label})`
+      ? `sessão fechada (${session.label})`
       : `fora das sessões de Brasília (04h–07h, 09h30–12h, 14h–17h); próxima abertura em ~${minutesToNextSession(now)} min`;
   } else if (!bias) {
     missingTrigger = `sem viés HTF operável: ${biasDetail}`;

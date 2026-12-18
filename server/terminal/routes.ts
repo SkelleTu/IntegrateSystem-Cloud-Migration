@@ -51,11 +51,14 @@ import {
   binanceTicker,
 } from "./binance.js";
 import {
+  activateOriginalSessionOverride,
   analyzeAsset,
   getAutomationHealth,
   getCopyTestState,
+  getOriginalSessionOverride,
   getStrategyState,
   getTestStrategyState,
+  restoreOriginalSessionOverride,
   runTestStrategy,
   setCopyTestConfig,
   setTestStrategyEnabled,
@@ -2034,6 +2037,52 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         req.body ?? {},
       );
       res.json(await startCopyTestRun(userId, body.asset));
+    }),
+  );
+
+
+  // --- Override temporário de sessão da Bit Action ORIGINAL (18/12/2026) -
+  // Janela de teste persistida/logada (default 15min, 5–30min) fora do
+  // padrão do sócio (04h–07h, 09h30–12h, 14h–17h Brasília, nunca editado):
+  // BTC/ETH tratam a sessão como aberta, mas execução SOMENTE na DEMO
+  // DOT93175186 com teto rígido USD 4 (2×USD 2), conta real recusada mesmo
+  // se selecionada, sem Binance; checklist/guards/claim/monitor idênticos.
+  // Auto-restaura ao expirar (persistido+logado) ou via restore. SOL,
+  // cópia de teste e Estratégia de Teste intocadas. Ativar NÃO dispara
+  // rodada sozinho (paridade com o interno): rode a análise BTC/ETH
+  // dentro da janela; a rodada automática de 15min também a enxerga.
+  router.get(
+    "/strategy/session-override",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await getOriginalSessionOverride(userId));
+    }),
+  );
+
+  router.post(
+    "/strategy/session-override/activate",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      const body = parseBody(
+        z.object({
+          durationMinutes: z.number().int().min(5).max(30).optional(),
+        }),
+        req.body ?? {},
+      );
+      res.json(
+        await activateOriginalSessionOverride(userId, body.durationMinutes),
+      );
+    }),
+  );
+
+  router.post(
+    "/strategy/session-override/restore",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      requireDb();
+      res.json(await restoreOriginalSessionOverride(userId));
     }),
   );
 
