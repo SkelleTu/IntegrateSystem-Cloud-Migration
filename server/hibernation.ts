@@ -106,7 +106,7 @@ function startAutoHibernate() {
 
 export function registerHibernation(app: Express) {
   startAutoHibernate();
-  app.use("/api/hibernation", (_req, res, next) => { if (isHibernating()) res.setHeader("Set-Cookie", HIBERNATE_HOLD_COOKIE + "=1; Path=/; SameSite=Lax"); next(); };
+  app.use("/api/hibernation", (_req, res, next) => { if (isHibernating()) res.setHeader("Set-Cookie", HIBERNATE_HOLD_COOKIE + "=1; Path=/; SameSite=Lax"); next(); });
   app.get("/api/hibernation", (_req, res) => res.json({
     hibernating: isHibernating(),
     epoch: hibernationEpoch(),
