@@ -37,7 +37,7 @@ export default function CreditoInterno(){
 }
 
 function Details({id}:{id:number}){
- const qc=useQueryClient(); const {toast}=useToast(); const [purchase,setPurchase]=useState<any>({}); const [pay,setPay]=useState<any>({}); const [auth,setAuth]=useState<any>({});
+ const qc=useQueryClient(); const {toast}=useToast(); const [errors,setErrors]=useState<any>({}); const [purchase,setPurchase]=useState<any>({}); const [pay,setPay]=useState<any>({}); const [auth,setAuth]=useState<any>({});
  const q=useQuery<any>({queryKey:["credit-customer",id],queryFn:async()=>{const r=await fetch("/api/credit-internal/customers/"+id);return r.json();}});
  const mutate=(method:string,url:string,body:any)=>useMutation({mutationFn:async()=>{const r=await apiRequest(method,url,body);return r.json();},onSuccess:()=>{toast({title:"Operação concluída"});qc.invalidateQueries({queryKey:["credit-customer",id]});qc.invalidateQueries({queryKey:["credit-internal-summary"]});},onError:(e:Error)=>{let m=e.message;try{const j=JSON.parse(m.replace(/^\d+:\s*/,""));m=j.message||m;if(j.field)setErrors((prev:any)=>({...prev,[j.field]:m}));}catch{}toast({title:"Não foi possível concluir",description:m,variant:"destructive"});}});
  const add=mutate("POST","/api/credit-internal/customers/"+id+"/purchases",purchase); const payment=mutate("POST","/api/credit-internal/customers/"+id+"/payments",pay); const authorization=mutate("POST","/api/credit-internal/customers/"+id+"/authorization",auth);

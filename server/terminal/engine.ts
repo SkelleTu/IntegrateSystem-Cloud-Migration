@@ -2158,23 +2158,6 @@ export async function runTestStrategy(userId: UserId): Promise<TestStrategyRun> 
   let managedCreated = false;
   try {
     // Conta DEMO da credencial, nunca a selecionada se for real.
-    try {
-      const openRows = await query<Row>(
-        `SELECT id FROM terminal_positions
-          WHERE user_id = $1 AND status = 'open' AND asset = $2 AND strategy LIKE $3
-          LIMIT 1`,
-        [userId, asset, `${COPY_TEST_NAME}%`],
-      );
-      if (openRows && openRows.length > 0) {
-        await log(userId, asset, "warn",
-          `${COPY_TEST_NAME} já tem posição DEMO aberta em ${asset} (#${pickNumber(asRecord(openRows[0]), ["id"]) ?? "—"}) — sinal não empilha, nenhuma ordem nova enviada`);
-        return false;
-      }
-    } catch (error) {
-      await log(userId, asset, "error",
-        `${COPY_TEST_NAME} não disparou: não foi possível verificar posição aberta da cópia (${error instanceof Error ? error.message : "erro"}) — nenhuma ordem enviada`);
-      return false;
-    }
     const cred = await loadDerivCredential(userId);
     const demo = pickDemoAccount(cred?.accounts);
     if (!cred || !demo) {

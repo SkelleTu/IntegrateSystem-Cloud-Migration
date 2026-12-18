@@ -82,7 +82,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // No máximo 3 candidatos por tentativa: baixar + quick_check de dezenas de
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
   // (container sem escutar a porta / revisão morta pela probe).
-  console.log("[DB RESTORE] Candidatos:", candidates.slice(0, 8).map(c => c.name + "(" + (c.size ?? "?") + ")").join(", "));
+  console.log("[DB RESTORE] Candidatos:", candidates.slice(0, 8).map((c: any) => c.name + "(" + (c.size ?? "?") + ")").join(", "));
   for (const candidate of candidates.slice(0, 6)) {
     console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
@@ -1139,7 +1139,7 @@ export async function setupDatabase() {
       const common = cols(legacy).filter((c: string) => targetCols.includes(c));
       const targetCount = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
       if (common.length > 0 && targetCount === 0) {
-        const list = common.map((c) => `"${c}"`).join(", ");
+        const list = common.map((c: string) => `"${c}"`).join(", ");
         localSqlite.exec(`INSERT OR IGNORE INTO "${target}" (${list}) SELECT ${list} FROM "${legacy}"`);
         const after = Number(localSqlite.exec(`SELECT COUNT(*) FROM "${target}"`)[0]?.values?.[0]?.[0] ?? 0);
         console.log(`[DB BACKFILL] ${legacy} -> ${target}: ${after} registros`);
