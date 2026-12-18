@@ -152,9 +152,11 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
 // AUDITORIA 18/12/2026 P0 (furo 17/12): wake-on-entry ANTES do estatico,
 // senao serveStatic encerra a navegacao e o wake nunca dispara (overlay
 // trancava login). Acessar a URL acorda sozinho (lei Victor 14/12).
-app.use((req: Request, _res: Response, next: NextFunction) => {
+app.use((req: Request, res: Response, next: NextFunction) => {
   const accept = String(req.headers.accept || "");
-  if (req.method === "GET" && accept.includes("text/html") && !req.path.startsWith("/api") && !/\.[a-z0-9]+$/i.test(req.path)) wakeOnEntry();
+  // Entrada nova pela URL acorda; reload da mesma rota/sessão NÃO
+  // (senão HIBERNAR + reload acordava no mesmo instante — bug 18/12).
+  if (req.method === "GET" && accept.includes("text/html") && !req.path.startsWith("/api") && !/\.[a-z0-9]+$/i.test(req.path)) wakeOnEntry(req, res);
   next();
 });
 if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
