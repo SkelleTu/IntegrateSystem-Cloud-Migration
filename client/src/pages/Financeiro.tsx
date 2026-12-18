@@ -1,7 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Transaction, insertTransactionSchema } from "@shared/schema";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Loader2, ArrowLeft, TrendingUp, TrendingDown, DollarSign, PlusCircle, Wallet, LayoutDashboard, Receipt, BarChartHorizontal, Trash2 } from "lucide-react";
+import { Loader2, ArrowLeft, TrendingUp, TrendingDown, DollarSign, PlusCircle, Wallet, LayoutDashboard, Receipt, BarChartHorizontal, Trash2, Download, CalendarClock } from "lucide-react";
 import { format } from "date-fns";
 import { useState, useMemo, useCallback } from "react";
 import { useLocation } from "wouter";
@@ -42,19 +42,18 @@ export default function Financeiro() {
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const dateRangeValid = dateRange.start <= dateRange.end;
 
-  if (user?.role !== "admin" && user?.role !== "owner" && user?.masterAccessAuthorized !== true) {
-    return (
-      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
-        <h1 className="text-white text-4xl font-black uppercase italic mb-4 tracking-tighter">Acesso Restrito</h1>
-        <p className="text-white/60 max-w-md uppercase text-sm font-bold tracking-widest leading-relaxed">
-          Esta área é reservada exclusivamente ao administrador do sistema.
-        </p>
-        <Button onClick={() => setLocation("/")} className="mt-8 uppercase font-black italic tracking-tighter bg-primary text-black hover:bg-white h-12 px-8">Voltar ao Início</Button>
-      </div>
-    );
-  }
+  const canModule = (module: string, action = "view") => {
+    if (user?.role === "admin" || user?.role === "owner" || user?.masterAccessAuthorized === true) return true;
+    const grant = (user as any)?.permissions?.[module] || {};
+    if (grant.administer === true || grant.access === "full") return true;
+    if (action === "view" && (grant.view === true || grant.access === "view")) return true;
+    return grant[action] === true;
+  };
+  const canViewFinance = canModule("finance", "view");
+  const canViewSales = canModule("cashier", "view");
+  const canViewInventory = canModule("inventory", "view");
 
-  const { data: sales, isLoading: isLoadingSales, error: salesError } = useQuery<any[]>({
+  const { data: sales = [], isLoading: isLoadingSales, error: salesError } = useQuery<any[]>({
     queryKey: ["/api/sales", dateRange.start, dateRange.end],
     queryFn: async () => {
       const start = new Date(dateRange.start + 'T00:00:00-03:00');
@@ -63,11 +62,11 @@ export default function Financeiro() {
       if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver vendas." : `Falha ao buscar vendas (${res.status}).`);
       return res.json();
     },
-    enabled: dateRangeValid,
+    enabled: dateRangeValid && canViewFinance && canViewSales,
     refetchInterval: 30000,
   });
 
-  const { data: transactions, isLoading: isLoadingTransactions, error: transactionsError } = useQuery<Transaction[]>({
+  const { data: transactions = [], isLoading: isLoadingTransactions, error: transactionsError } = useQuery<Transaction[]>({
     queryKey: ["/api/transactions", dateRange.start, dateRange.end],
     queryFn: async () => {
       const start = new Date(dateRange.start + 'T00:00:00-03:00');
@@ -76,7 +75,7 @@ export default function Financeiro() {
       if (!res.ok) throw new Error(res.status === 403 ? "Sem permissão para ver o financeiro." : `Erro ao buscar transações (${res.status}).`);
       return res.json();
     },
-    enabled: dateRangeValid,
+    enabled: dateRangeValid && canViewFinance,
     refetchInterval: 15000,
   });
 
@@ -102,6 +101,8 @@ export default function Financeiro() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/financial/dre"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/financial/cashflow"] });
       queryClient.invalidateQueries({ queryKey: ["/api/sales"] });
       setIsDialogOpen(false);
       form.reset();
@@ -124,6 +125,8 @@ export default function Financeiro() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/transactions"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/financial/dre"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/financial/cashflow"] });
       toast({ title: "Lançamento excluído com sucesso" });
     }
   });
@@ -146,65 +149,63 @@ export default function Financeiro() {
   };
 
 
-  const { data: cogsData, error: cogsError } = useQuery<any>({
-    queryKey: ["/api/financial/cogs", dateRange.start, dateRange.end],
-    queryFn: async () => { const res=await fetch(`/api/financial/cogs?start=${dateRange.start}&end=${dateRange.end}`); if(!res.ok) { const body=await res.json().catch(()=>({})); throw new Error(body.message || "Erro ao calcular lucro bruto"); } return res.json(); },
-    enabled: dateRangeValid,
+  // DRE, fluxo e vencimentos são calculados NO SERVIDOR
+  // (server/financeiro.ts): affects_result, estorno sem dupla penalidade e
+  // baixa como caixa já vêm resolvidos. Aqui só exibição.
+  const serverQuery = (path: string) => ({
+    queryKey: [path, dateRange.start, dateRange.end],
+    queryFn: async () => {
+      const res = await fetch(`${path}?start=${dateRange.start}&end=${dateRange.end}`);
+      if (!res.ok) { const b = await res.json().catch(() => ({})); throw new Error(b.message || `Falha (${res.status}) em ${path}`); }
+      return res.json();
+    },
+    enabled: dateRangeValid && canViewFinance,
     refetchInterval: 30000,
   });
+  const { data: dre, error: dreError } = useQuery<any>(serverQuery("/api/financial/dre"));
+  const { data: cashflow, error: cashflowError } = useQuery<any>(serverQuery("/api/financial/cashflow"));
+  const cogsError = dreError || cashflowError;
+  // Estoque só como reserva do valor em estoque, e só com finance:view +
+  // inventory:view (guard do lote-seguranca); o valor principal vem do DRE.
   const { data: inventory = [] } = useQuery<any[]>({
     queryKey: ["/api/inventory"],
+    enabled: canViewFinance && canViewInventory,
   });
-
-  const chartData = useMemo(() => {
-    const byDay = new Map<string, { day: string; sales: number; income: number; expenses: number }>();
-    (sales || []).filter(s => s.status === "completed").forEach(s => {
-      const d = format(new Date(s.createdAt), "dd/MM");
-      const row = byDay.get(d) || { day: d, sales: 0, income: 0, expenses: 0 };
-      row.sales += Number(s.totalAmount || 0) / 100;
-      byDay.set(d, row);
-    });
-    (transactions || []).forEach(t => {
-      const d = format(new Date(t.createdAt), "dd/MM");
-      const row = byDay.get(d) || { day: d, sales: 0, income: 0, expenses: 0 };
-      if (t.type === "income" && t.category !== "vendas") row.income += Number(t.amount || 0) / 100;
-      if (t.type === "expense") row.expenses += Number(t.amount || 0) / 100;
-      byDay.set(d, row);
-    });
-    return Array.from(byDay.values()).sort((a, b) => a.day.localeCompare(b.day));
-  }, [sales, transactions]);
-
-  const expenseComposition = useMemo(() => {
-    const map = new Map<string, number>();
-    (transactions || []).filter(t => t.type === "expense").forEach(t => {
-      const label = String(t.category || "outros").replace(/^./, x => x.toUpperCase());
-      map.set(label, (map.get(label) || 0) + Number(t.amount || 0) / 100);
-    });
-    return Array.from(map, ([name, value]) => ({ name, value }));
-  }, [transactions]);
-
-  const financialData = useMemo(() => {
-    if (!sales || !transactions) return { gross: 0, salesGross: 0, net: 0, expenses: 0, extraIncome: 0, count: 0, inventoryValue: 0, finalNetBalance: 0 };
-    const completedSales = (sales || []).filter(s => s.status === "completed");
-    
-    const toFiniteNumber = (value: unknown) => {
-      const n = Number(value);
-      return Number.isFinite(n) ? n : 0;
-    };
-    const affects = (t: any) => Number(t.affectsResult ?? 1) === 1;
-    const extraIncome = (transactions || []).filter(t => t.type === "income" && t.category !== "vendas" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
-    const expenses = (transactions || []).filter(t => t.type === "expense" && affects(t)).reduce((sum, t) => sum + toFiniteNumber(t.amount), 0);
-    const inventoryValue = toFiniteNumber(cogsData?.inventoryValue) || inventory.reduce((sum, item) => sum + (toFiniteNumber(item.costPrice) * toFiniteNumber(item.quantity)), 0);
-    const salesGross = completedSales.reduce((sum, s) => sum + toFiniteNumber(s.totalAmount), 0);
-    const grossProfit = toFiniteNumber(cogsData?.grossProfit);
-    const totalNet = grossProfit + extraIncome - expenses;
-    const finalNetBalance = totalNet;
-    return { gross: salesGross + extraIncome, salesGross, net: totalNet, grossProfit, expenses, extraIncome, count: completedSales.length, inventoryValue, finalNetBalance };
-  }, [sales, transactions, inventory, cogsData]);
+  const chartData = useMemo(() => (cashflow?.days || []).map((d: any) => ({
+    day: d.date.slice(8, 10) + "/" + d.date.slice(5, 7),
+    sales: (d.operationalInCents || 0) / 100,
+    income: ((d.settlementsCents || 0) + (d.transfersCents || 0)) / 100,
+    expenses: ((d.operationalOutCents || 0) - Math.min(0, d.reversalsCents || 0)) / 100,
+  })), [cashflow]);
+  const expenseComposition = useMemo(() => (dre?.expensesByCategory || [])
+    .map((c: any) => ({ name: String(c.category).replace(/^./, (x: string) => x.toUpperCase()), value: c.totalCents / 100 })), [dre]);
+  const financialData = useMemo(() => ({
+    gross: (dre?.revenueNetCents || 0) + (dre?.otherIncomeCents || 0),
+    salesGross: dre?.revenueGrossCents || 0,
+    net: dre?.resultCents || 0,
+    grossProfit: dre?.grossProfitCents || 0,
+    expenses: dre?.expensesCents || 0,
+    extraIncome: dre?.otherIncomeCents || 0,
+    count: dre?.salesCount || 0,
+    inventoryValue: dre?.inventoryValueCents || inventory.reduce((sum, item) => sum + ((Number(item.costPrice) || 0) * (Number(item.quantity) || 0)), 0),
+    finalNetBalance: dre?.resultCents || 0,
+  }), [dre, inventory]);
 
   const onSubmit = (data: any) => {
     transactionMutation.mutate(data);
   };
+
+  if (!canViewFinance) {
+    return (
+      <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
+        <h1 className="text-white text-4xl font-black uppercase italic mb-4 tracking-tighter">Acesso Restrito</h1>
+        <p className="text-white/60 max-w-md uppercase text-sm font-bold tracking-widest leading-relaxed">
+          Sua conta não possui a permissão finance:view.
+        </p>
+        <Button onClick={() => setLocation("/")} className="mt-8 uppercase font-black italic tracking-tighter bg-primary text-black hover:bg-white h-12 px-8">Voltar ao Início</Button>
+      </div>
+    );
+  }
 
   return (
     <div className="h-full bg-[#0a0a0a] text-zinc-100 flex flex-col lg:flex-row gap-0 overflow-hidden">
@@ -282,6 +283,7 @@ export default function Financeiro() {
         </div>
 
         <div className="mt-auto pt-6 border-t border-white/5">
+          {canModule("finance", "create") && (
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
             <DialogTrigger asChild>
               <Button className="w-full bg-zinc-800/70 text-white border border-white/10 hover:bg-primary hover:text-black hover:border-primary/40 font-black uppercase italic h-14 rounded-xl transition-all shadow-[0_10px_35px_rgba(0,0,0,0.25)]">
@@ -363,6 +365,7 @@ export default function Financeiro() {
               </Form>
             </DialogContent>
           </Dialog>
+          )}
         </div>
       </aside>
 
@@ -379,6 +382,12 @@ export default function Financeiro() {
               onClick={() => setDateRange({ start: businessToday, end: businessToday })}>Hoje</Button>
             <Button variant="outline" className="h-11 rounded-xl border-white/10 text-[11px] font-black uppercase italic"
               onClick={() => setDateRange({ start: thirtyDaysAgo, end: businessToday })}>30 dias</Button>
+            {(["entries", "transactions", "dre"] as const).map((t) => (
+              <Button key={t} variant="outline" className="h-11 rounded-xl border-white/10 text-[11px] font-black uppercase italic"
+                onClick={() => { window.location.href = `/api/financial/export.csv?type=${t}&start=${dateRange.start}&end=${dateRange.end}`; }}>
+                <Download className="w-4 h-4 mr-1" /> CSV {t === "entries" ? "Contas" : t === "transactions" ? "Lançamentos" : "DRE"}
+              </Button>
+            ))}
           </div>
         </header>
 
@@ -405,6 +414,9 @@ export default function Financeiro() {
               </TabsTrigger>
               <TabsTrigger value="analysis" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-black font-black uppercase italic text-xs px-6">
                 <BarChartHorizontal className="w-4 h-4 mr-2" /> Insights
+              </TabsTrigger>
+              <TabsTrigger value="entries" className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-black font-black uppercase italic text-xs px-6">
+                <CalendarClock className="w-4 h-4 mr-2" /> Contas a Pagar/Receber
               </TabsTrigger>
             </TabsList>
 
@@ -438,6 +450,7 @@ export default function Financeiro() {
                           {t.type === 'income' ? '+' : '-'} R$ {(t.amount / 100).toFixed(2)}
                         </TableCell>
                         <TableCell className="p-6 text-center">
+                          {canModule("finance", "delete") && (
                           <Button 
                             size="icon" 
                             variant="ghost" 
@@ -447,6 +460,7 @@ export default function Financeiro() {
                           >
                             <Trash2 className="w-4 h-4" />
                           </Button>
+                          )}
                         </TableCell>
                       </TableRow>
                     ))}
@@ -467,7 +481,7 @@ export default function Financeiro() {
                     <TableRow className="border-white/5">
                       <TableHead className="text-zinc-500 uppercase text-[10px] font-black italic p-6">Hora</TableHead>
                       <TableHead className="text-zinc-500 uppercase text-[10px] font-black italic p-6">Bruto</TableHead>
-                      <TableHead className="text-zinc-500 uppercase text-[10px] font-black italic p-6">Líquido Est.</TableHead>
+                      
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -475,7 +489,7 @@ export default function Financeiro() {
                       <TableRow key={sale.id} className="border-white/5 hover:bg-white/5">
                         <TableCell className="text-xs text-zinc-400 p-6">{format(new Date(sale.createdAt), "HH:mm:ss")}</TableCell>
                         <TableCell className="font-bold p-6">R$ {(sale.totalAmount / 100).toFixed(2)}</TableCell>
-                        <TableCell className="text-primary font-black italic p-6">R$ {((sale.totalAmount * 0.85) / 100).toFixed(2)}</TableCell>
+                        
                       </TableRow>
                     ))}
                   </TableBody>
@@ -538,9 +552,137 @@ export default function Financeiro() {
                 </div>
               </div>
             </TabsContent>
+            <TabsContent value="entries" className="flex-1 bg-zinc-900/20 border border-white/5 rounded-2xl overflow-hidden mt-0">
+              <ContasTab />
+            </TabsContent>
           </Tabs>
         </div>
       </main>
+    </div>
+  );
+}
+
+// Contas a pagar/receber: CRUD + baixa parcial/total + cancelar.
+// Vencimento/status/saldos vêm do servidor (entryView); aqui só formulário.
+function ContasTab() {
+  const { toast } = useToast();
+  const [kind, setKind] = useState<"payable" | "receivable">("payable");
+  const [form, setForm] = useState({ description: "", category: "outros", counterparty: "", amount: "", dueDate: "" });
+  const { data: entries, error } = useQuery<any[]>({
+    queryKey: ["/api/financial/entries", kind],
+    queryFn: async () => {
+      const res = await fetch(`/api/financial/entries?kind=${kind}`);
+      if (!res.ok) throw new Error(`Falha ao buscar contas (${res.status}).`);
+      return res.json();
+    },
+    refetchInterval: 30000,
+  });
+  const { data: summary } = useQuery<any>({ queryKey: ["/api/financial/summary"] });
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ["/api/financial/entries"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/financial/summary"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/financial/dre"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/financial/cashflow"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/transactions"] });
+  };
+  const mutate = useMutation({
+    mutationFn: async ({ method, url, body }: any) => {
+      const res = await apiRequest(method, url, body);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || `Falha (${res.status}).`);
+      return data;
+    },
+    onSuccess: () => { invalidate(); toast({ title: "Conta atualizada" }); },
+    onError: (e: Error) => toast({ title: "Erro", description: e.message, variant: "destructive" }),
+  });
+  const centsOf = (v: string) => parseInt(v.replace(/\D/g, "") || "0", 10);
+  const brl = (c: number) => "R$ " + (c / 100).toLocaleString("pt-BR", { minimumFractionDigits: 2 });
+  const side = summary?.[kind];
+  return (
+    <div className="h-full overflow-y-auto p-6 space-y-4">
+      <div className="flex flex-wrap gap-2">
+        {(["payable", "receivable"] as const).map((k) => (
+          <Button key={k} variant={kind === k ? "default" : "outline"}
+            className="h-10 rounded-xl text-[11px] font-black uppercase italic"
+            onClick={() => setKind(k)}>{k === "payable" ? "A Pagar" : "A Receber"}</Button>
+        ))}
+        {side && <span className="text-xs font-bold text-zinc-400 self-center">
+          Vencido {brl(side.overdueCents)} · Hoje {brl(side.todayCents)} ·
+          7 dias {brl(side.next7Cents)} · 30 dias {brl(side.next30Cents)} · Aberto {brl(side.openCents)}
+        </span>}
+      </div>
+      {error && <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm font-bold text-red-300">{String((error as Error).message)}</div>}
+      <form className="flex flex-wrap gap-2" onSubmit={(e) => {
+        e.preventDefault();
+        mutate.mutate({ method: "POST", url: "/api/financial/entries", body: {
+          kind, description: form.description, category: form.category || "outros",
+          counterparty: form.counterparty || null, amountCents: centsOf(form.amount), dueDate: form.dueDate,
+        }});
+        setForm({ description: "", category: "outros", counterparty: "", amount: "", dueDate: "" });
+      }}>
+        <Input required placeholder="Descrição" className="w-56 bg-black border-white/10 h-11 rounded-xl"
+          value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+        <Input placeholder="Categoria" className="w-36 bg-black border-white/10 h-11 rounded-xl"
+          value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} />
+        <Input placeholder={kind === "payable" ? "Fornecedor" : "Cliente"} className="w-44 bg-black border-white/10 h-11 rounded-xl"
+          value={form.counterparty} onChange={(e) => setForm({ ...form, counterparty: e.target.value })} />
+        <Input required inputMode="numeric" placeholder="Valor (centavos no fim)" className="w-44 bg-black border-white/10 h-11 rounded-xl"
+          value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} />
+        <input required type="date" className="bg-black border border-white/10 h-11 rounded-xl px-3 text-white [color-scheme:dark]"
+          value={form.dueDate} onChange={(e) => setForm({ ...form, dueDate: e.target.value })} />
+        <Button type="submit" className="h-11 rounded-xl font-black uppercase italic" disabled={mutate.isPending}>
+          <PlusCircle className="w-4 h-4 mr-1" /> Nova conta
+        </Button>
+      </form>
+      <Table>
+        <TableHeader><TableRow className="border-white/5">
+          {["Vencimento", "Descrição", "Contraparte", "Status", "Valor", "Baixado", "Aberto", "Ações"].map((h) => (
+            <TableHead key={h} className="text-zinc-500 uppercase text-[10px] font-black italic">{h}</TableHead>))}
+        </TableRow></TableHeader>
+        <TableBody>
+          {(entries || []).map((e: any) => (
+            <TableRow key={e.id} className="border-white/5">
+              <TableCell className={e.overdue ? "text-red-400 font-black" : "text-zinc-300"}>
+                {e.dueDate.split("-").reverse().join("/")}{e.overdue ? " · VENCIDA" : ""}
+              </TableCell>
+              <TableCell className="font-bold">{e.description}<span className="text-zinc-500 text-xs"> · {e.category}</span></TableCell>
+              <TableCell className="text-zinc-400">{e.counterparty || "—"}</TableCell>
+              <TableCell><Badge variant="outline" className="uppercase text-[9px] font-black">
+                {{ open: "Aberta", partial: "Parcial", settled: "Baixada", cancelled: "Cancelada" }[e.status as string] || e.status}
+              </Badge></TableCell>
+              <TableCell>{brl(e.amountCents)}</TableCell>
+              <TableCell>{brl(e.settledCents)}</TableCell>
+              <TableCell className="font-black">{brl(e.openCents)}</TableCell>
+              <TableCell>
+                <div className="flex gap-1">
+                  {e.openCents > 0 && e.status !== "cancelled" && (
+                    <Button size="sm" variant="outline" className="rounded-lg text-[10px] font-black uppercase"
+                      disabled={mutate.isPending}
+                      onClick={() => {
+                        const v = window.prompt(`Baixa de "${e.description}" — valor em R$ (aberto ${brl(e.openCents)}):`,
+                          (e.openCents / 100).toFixed(2).replace(".", ","));
+                        if (!v) return;
+                        mutate.mutate({ method: "POST", url: `/api/financial/entries/${e.id}/settle`,
+                          body: { amountCents: centsOf(v), method: "cash" } });
+                      }}>Baixar</Button>
+                  )}
+                  {e.status !== "cancelled" && e.settledCents === 0 && (
+                    <Button size="sm" variant="ghost" className="rounded-lg text-zinc-500 hover:text-red-500"
+                      disabled={mutate.isPending}
+                      onClick={() => mutate.mutate({ method: "DELETE", url: `/api/financial/entries/${e.id}`, body: {} })}>
+                      <Trash2 className="w-4 h-4" />
+                    </Button>
+                  )}
+                </div>
+              </TableCell>
+            </TableRow>
+          ))}
+          {(!entries || entries.length === 0) && (
+            <TableRow><TableCell colSpan={8} className="h-32 text-center text-zinc-500 font-black italic uppercase text-xs">
+              Sem contas {kind === "payable" ? "a pagar" : "a receber"}</TableCell></TableRow>
+          )}
+        </TableBody>
+      </Table>
     </div>
   );
 }

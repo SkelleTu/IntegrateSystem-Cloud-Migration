@@ -10,7 +10,7 @@ import {
   Package, Search, Plus, Loader2, ChevronDown, ChevronUp,
   Sun, Moon, AlertTriangle, Trash2, Edit2, X, Tag,
   Calendar, Layers, TrendingDown, ShoppingCart, Clock, BarChart3,
-  ScanBarcode, CheckCircle2, XCircle, GripVertical, Flame, LockKeyhole, ShieldCheck
+  ScanBarcode, CheckCircle2, XCircle, GripVertical, Flame, LockKeyhole, ShieldCheck, History
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -86,6 +86,8 @@ function daysUntilExpiry(date: string | Date | null | undefined): number | null 
   return differenceInCalendarDays(utcDateOnly(date), utcDateOnly(new Date()));
 }
 
+// Vencido = validade anterior a hoje (bloqueado no PDV/FEFO); vence hoje
+// ainda vende, com alerta máximo. Mesma regra do servidor (isStockExpired).
 function getExpiryUrgency(date: string | Date | null | undefined): "safe" | "blue" | "yellow" | "red" {
   if (!date) return "safe";
   const days = daysUntilExpiry(date)!;
@@ -104,6 +106,14 @@ function fmtDate(d: string | Date | null | undefined) {
 function dateInputValue(d: string | Date | null | undefined) {
   if (!d) return "";
   try { return format(utcDateOnly(d), "yyyy-MM-dd"); } catch { return ""; }
+}
+
+/** Quantidade da API já vem na unidade do produto: kg decimal ou unidades. */
+function fmtQty(value: number | null | undefined, unit?: string | null) {
+  const n = Number(value || 0);
+  return String(unit || "").toLowerCase() === "kg"
+    ? n.toLocaleString("pt-BR", { minimumFractionDigits: 3, maximumFractionDigits: 3 })
+    : String(n);
 }
 
 function fmtCurrency(cents: number | null | undefined) {
@@ -745,6 +755,7 @@ export default function InventoryPage() {
   const [addBatchFor, setAddBatchFor] = useState<Product | null>(null);
   const [editingBatch, setEditingBatch] = useState<Batch | null>(null);
   const [deductFor, setDeductFor] = useState<Product | null>(null);
+  const [historyFor, setHistoryFor] = useState<Product | null>(null);
   const [dupProduct, setDupProduct] = useState<Product | null>(null); // duplicate found
 
   // ── Barcode scanner state (global modal) ──
@@ -872,6 +883,16 @@ export default function InventoryPage() {
   } as const;
 
   // ─── Data Queries ──────────────────────────────────────────────────────────
+
+  const { data: historyLogs = [], isLoading: historyLoading } = useQuery<any[]>({
+    queryKey: ["/api/products", historyFor?.id, "logs"],
+    queryFn: async () => {
+      const res = await fetch(`/api/products/${historyFor!.id}/logs`, { credentials: "include" });
+      if (!res.ok) throw new Error("Erro ao buscar histórico");
+      return res.json();
+    },
+    enabled: !!historyFor,
+  });
 
   const { data: products = [], isLoading } = useQuery<Product[]>({
     queryKey: ["/api/products"],
@@ -1035,8 +1056,8 @@ export default function InventoryPage() {
       items = items.filter(p => {
         if (filterStatus === "baixo")     return p.totalQuantity < p.minStock;
         if (filterStatus === "sem_lotes") return p.totalQuantity <= 0;
-        if (filterStatus === "vencidos")  return p.nearestExpiry ? (daysUntilExpiry(p.nearestExpiry) ?? 1) <= 0 : false;
-        if (filterStatus === "vencendo")  { const days = p.nearestExpiry ? daysUntilExpiry(p.nearestExpiry) : null; return days !== null && days > 0 && days <= 7; }
+        if (filterStatus === "vencidos")  return p.nearestExpiry ? (daysUntilExpiry(p.nearestExpiry) ?? 1) < 0 : false;
+        if (filterStatus === "vencendo")  { const days = p.nearestExpiry ? daysUntilExpiry(p.nearestExpiry) : null; return days !== null && days >= 0 && days <= 7; }
         return true;
       });
     }
@@ -1064,7 +1085,7 @@ export default function InventoryPage() {
     const u = getExpiryUrgency(date);
     const days = daysUntilExpiry(date) ?? 0;
     const cfg = {
-      red:    { cls: "bg-red-500/15 border-red-500/30 text-red-400", label: days <= 0 ? "VENCIDO" : `VENCE EM ${days}d` },
+      red:    { cls: "bg-red-500/15 border-red-500/30 text-red-400", label: days < 0 ? "VENCIDO" : days === 0 ? "VENCE HOJE" : `VENCE EM ${days}d` },
       yellow: { cls: "bg-yellow-500/15 border-yellow-500/30 text-yellow-400", label: `VENCE EM ${days}d` },
       blue:   { cls: "bg-blue-500/15 border-blue-500/30 text-blue-400", label: `VENCE EM ${days}d` },
       safe:   { cls: "bg-green-500/10 border-green-500/20 text-green-400", label: "VÁLIDO" },
@@ -1578,8 +1599,8 @@ export default function InventoryPage() {
 
   const totalProducts = products.length;
   const lowStockCount = products.filter(p => p.totalQuantity < p.minStock).length;
-  const expiringCount = products.filter(p => { const days = p.nearestExpiry ? daysUntilExpiry(p.nearestExpiry) : null; return days !== null && days > 0 && days <= 7; }).length;
-  const expiredCount  = products.filter(p => p.nearestExpiry ? (daysUntilExpiry(p.nearestExpiry) ?? 1) <= 0 : false).length;
+  const expiringCount = products.filter(p => { const days = p.nearestExpiry ? daysUntilExpiry(p.nearestExpiry) : null; return days !== null && days >= 0 && days <= 7; }).length;
+  const expiredCount  = products.filter(p => p.nearestExpiry ? (daysUntilExpiry(p.nearestExpiry) ?? 1) < 0 : false).length;
   const saleCount     = products.filter(p => p.emLiquidacao).length;
 
   // ─── Render ────────────────────────────────────────────────────────────────
@@ -1895,15 +1916,18 @@ export default function InventoryPage() {
                                 <div className="flex items-center justify-end gap-3 shrink-0" style={{ width: `${btnColPct}%` }}>
                                   <div className="text-right shrink-0">
                                     <div className={`text-xl font-black ${lowStock ? "text-orange-400" : "text-primary"}`}>
-                                      {product.totalQuantity}
+                                      {fmtQty(product.totalQuantity, product.unit)}
                                     </div>
                                     <div className={`text-[9px] font-bold uppercase ${T.muted}`}>{product.unit}</div>
-                                    <div className={`text-[9px] font-bold uppercase ${T.muted}`}>mín: {product.minStock}</div>
+                                    <div className={`text-[9px] font-bold uppercase ${T.muted}`}>mín: {fmtQty(product.minStock, product.unit)}</div>
                                   </div>
 
                                   <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                                     <button title="Nova Variante" onClick={() => { setAddBatchFor(product); setBatchForm(emptyBatch()); }} className="p-1.5 rounded-lg text-primary hover:bg-primary/10 transition-colors">
                                       <Plus className="h-4 w-4" />
+                                    </button>
+                                    <button title="Histórico de Movimentação" onClick={() => setHistoryFor(product)} className={`p-1.5 rounded-lg transition-colors ${T.muted} hover:text-primary hover:bg-primary/10`}>
+                                      <History className="h-4 w-4" />
                                     </button>
                                     <button title="Dar Baixa (FEFO)" onClick={() => { setDeductFor(product); setDeductQty(""); setDeductReason(""); }} className={`p-1.5 rounded-lg transition-colors ${T.muted} hover:text-orange-400 hover:bg-orange-400/10`}>
                                       <ShoppingCart className="h-4 w-4" />
@@ -1977,7 +2001,7 @@ export default function InventoryPage() {
                                                   ) : "—"}
                                                 </td>
                                                 {/* Quantidade */}
-                                                <td className={`px-3 py-2.5 font-black text-sm ${b.quantity <= 0 ? "text-red-400" : "text-primary"}`}>{b.quantity}</td>
+                                                <td className={`px-3 py-2.5 font-black text-sm ${b.quantity <= 0 ? "text-red-400" : "text-primary"}`}>{fmtQty(b.quantity, product.unit)}</td>
                                                 {/* Custo */}
                                                 <td className={`px-3 py-2.5 ${T.cellSub}`}>{fmtCurrency(b.costPrice)}</td>
                                                 {/* Preço de Venda */}
@@ -2379,7 +2403,7 @@ export default function InventoryPage() {
                   </div>
                   <p className={`font-bold text-base ${T.cellPrimary}`}>{scanCountedProduct.name}</p>
                   <p className={`text-xs ${T.muted}`}>
-                    Estoque atual: <strong className="text-primary">{scanCountedProduct.totalQuantity} {scanCountedProduct.unit}</strong>
+                    Estoque atual: <strong className="text-primary">{fmtQty(scanCountedProduct.totalQuantity, scanCountedProduct.unit)} {scanCountedProduct.unit}</strong>
                   </p>
                 </div>
 
@@ -2434,7 +2458,7 @@ export default function InventoryPage() {
                         </div>
                         <p className={`font-bold text-base ${T.cellPrimary}`}>{scanResult.product.name}</p>
                         <div className={`flex gap-4 text-xs ${T.muted}`}>
-                          <span>Estoque: <strong className="text-primary">{scanResult.product.totalQuantity} {scanResult.product.unit}</strong></span>
+                          <span>Estoque: <strong className="text-primary">{fmtQty(scanResult.product.totalQuantity, scanResult.product.unit)} {scanResult.product.unit}</strong></span>
                           {scanResult.product.nearestExpiry && (
                             <span>Validade mais próx.: <strong>{fmtDate(scanResult.product.nearestExpiry)}</strong></span>
                           )}
@@ -2501,14 +2525,14 @@ export default function InventoryPage() {
             </DialogTitle>
             <DialogDescription className={T.muted}>
               <strong className={T.cellPrimary}>{deductFor?.name}</strong><br />
-              Estoque atual: <strong className="text-primary">{deductFor?.totalQuantity} {deductFor?.unit}</strong><br />
+              Estoque atual: <strong className="text-primary">{fmtQty(deductFor?.totalQuantity, deductFor?.unit)} {deductFor?.unit}</strong><br />
               A baixa será realizada pelo método <strong>FEFO</strong> (validade mais próxima primeiro).
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 mt-3">
             <div>
-              <Label className={`text-[10px] font-black uppercase tracking-widest ${T.dialogLabel}`}>Quantidade</Label>
-              <Input type="number" className={`mt-1 ${T.dialogInput}`} value={deductQty} onChange={e => setDeductQty(e.target.value)} placeholder="0" />
+              <Label className={`text-[10px] font-black uppercase tracking-widest ${T.dialogLabel}`}>Quantidade ({deductFor?.unit === "kg" ? "kg" : "unidades"})</Label>
+              <Input type="number" step={deductFor?.unit === "kg" ? "0.001" : "1"} min="0" className={`mt-1 ${T.dialogInput}`} value={deductQty} onChange={e => setDeductQty(e.target.value)} placeholder={deductFor?.unit === "kg" ? "Ex: 0,500" : "0"} />
             </div>
             <div>
               <Label className={`text-[10px] font-black uppercase tracking-widest ${T.dialogLabel}`}>Motivo</Label>
@@ -2524,6 +2548,36 @@ export default function InventoryPage() {
                 {deductMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : "Confirmar Baixa"}
               </Button>
             </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Modal: Histórico de Movimentação ── */}
+      <Dialog open={!!historyFor} onOpenChange={() => setHistoryFor(null)}>
+        <DialogContent className={`max-w-lg rounded-2xl border ${T.dialog}`}>
+          <DialogHeader>
+            <DialogTitle className="font-black italic uppercase tracking-tighter text-xl text-primary flex items-center gap-2">
+              <History className="h-5 w-5" /> Histórico de Movimentação
+            </DialogTitle>
+            <DialogDescription className={T.muted}>{historyFor?.name}</DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[55vh] overflow-y-auto space-y-1.5 mt-2">
+            {historyLoading ? (
+              <p className={`text-center py-6 text-xs font-bold ${T.muted}`}>Carregando…</p>
+            ) : historyLogs.length === 0 ? (
+              <p className={`text-center py-6 text-xs font-bold italic ${T.muted}`}>Nenhuma movimentação registrada.</p>
+            ) : historyLogs.map((log: any) => (
+              <div key={log.id} className="flex items-center justify-between gap-3 rounded-xl border border-white/5 px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <span className={`font-black uppercase tracking-widest text-[9px] ${log.type === "in" ? "text-emerald-400" : log.type === "adjust" ? "text-amber-400" : "text-red-400"}`}>
+                    {log.type === "in" ? "Entrada" : log.type === "adjust" ? "Ajuste" : log.type === "cancel" ? "Estorno" : "Saída"}
+                  </span>
+                  <p className={`truncate font-bold ${T.cellPrimary}`}>{log.reason || "—"}</p>
+                  <p className={`text-[10px] ${T.muted}`}>{log.createdAt ? new Date(log.createdAt).toLocaleString("pt-BR") : "—"}{log.batchId ? ` · lote #${log.batchId}` : ""}</p>
+                </div>
+                <span className="font-black shrink-0">{fmtQty(log.quantity, historyFor?.unit)} {historyFor?.unit}</span>
+              </div>
+            ))}
           </div>
         </DialogContent>
       </Dialog>
