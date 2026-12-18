@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, Bot, Check, Eraser, Loader2, Play, RefreshCw, Save, ShieldAlert, X } from "lucide-react";
 import {
-  analisarAtivo, buscarConfigEstrategia, buscarCopiaTeste, buscarEstadoEstrategia, buscarEstrategiaTeste, buscarLogsEstrategia,
-  buscarSaudeAutomacao, buscarVeredito, definirCopiaTeste, definirEstrategiaTeste, fmtHora, fmtMs, fmtNumero, rodarCopiaTeste, rodarEstrategiaTeste,
+  analisarAtivo, ativarOverrideSessao, buscarConfigEstrategia, buscarCopiaTeste, buscarEstadoEstrategia, buscarEstrategiaTeste, buscarLogsEstrategia,
+  buscarOverrideSessao, buscarSaudeAutomacao, buscarVeredito, definirCopiaTeste, definirEstrategiaTeste, fmtHora, fmtMs, fmtNumero, restaurarOverrideSessao, rodarCopiaTeste, rodarEstrategiaTeste,
   rotuloErro, salvarConfigEstrategia,
-  type AutomationHealth, type CopySessionMode, type CopyTestState, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState,
+  type AutomationHealth, type CopySessionMode, type CopyTestState, type OriginalSessionOverrideState, type StrategyAsset, type StrategyLog, type StrategySettings, type StrategyState,
   type StrategyVerdict, type TestStrategyState,
 } from "./api";
 
@@ -145,6 +145,108 @@ function TestStrategyCard({ onDone }: { onDone?: () => void }) {
     </section>
   );
 }
+
+// Override temporário de sessão da Bit Action ORIGINAL (18/12/2026):
+// janela de teste de 15min fora do padrão do sócio, só BTC/ETH, execução
+// SOMENTE na DEMO DOT93175186 com teto USD 4; auto-restaura ao expirar.
+function SessionOverrideCard({ onDone }: { onDone?: () => void }) {
+  const [st, setSt] = useState<OriginalSessionOverrideState | null>(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [agora, setAgora] = useState(Date.now());
+
+  const carregar = useCallback(async () => {
+    try { setSt(await buscarOverrideSessao()); } catch { /* card complementar */ }
+  }, []);
+  useEffect(() => {
+    void carregar();
+    const id = window.setInterval(() => { if (!document.hidden) void carregar(); }, 10000);
+    const tick = window.setInterval(() => setAgora(Date.now()), 1000);
+    return () => { window.clearInterval(id); window.clearInterval(tick); };
+  }, [carregar]);
+
+  const alternar = async () => {
+    if (!st) return;
+    setOcupado(true); setMsg(null);
+    try {
+      const novo = st.active
+        ? await restaurarOverrideSessao()
+        : await ativarOverrideSessao();
+      setSt(novo);
+      setMsg(novo.active
+        ? "Override ATIVO por 15 min — rode a análise BTC/ETH agora, dentro da janela (só DEMO, teto USD 4). O padrão volta sozinho ao expirar."
+        : "Padrão do sócio restaurado — sessões normais de Brasília, conta e sizing normais.");
+      onDone?.();
+    } catch (e) {
+      setMsg(`Não foi possível ${st.active ? "restaurar o padrão" : "ativar o override"}: ${rotuloErro(e)}`);
+    } finally { setOcupado(false); void carregar(); }
+  };
+
+  const segundosRestantes = st?.active && st.endsAt
+    ? Math.max(0, Math.ceil((new Date(st.endsAt).getTime() - agora) / 1000))
+    : 0;
+  const mm = String(Math.floor(segundosRestantes / 60)).padStart(2, "0");
+  const ss = String(segundosRestantes % 60).padStart(2, "0");
+
+  return (
+    <section aria-label="Override temporário de sessão da Bit Action original"
+      className={`rounded-lg border p-3 ${st?.active ? "border-amber-400/50 bg-amber-400/[0.08]" : "border-amber-400/25 bg-amber-400/[0.04]"}`}>
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <h3 className="text-xs font-black uppercase italic tracking-wide text-white">
+          Override temporário de sessão — Bit Action original
+        </h3>
+        <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-amber-200">
+          original · DEMO · teto USD 4
+        </span>
+        <span className={`ml-auto text-[11px] font-bold tabular-nums ${!st ? "text-zinc-500" : st.active ? "text-amber-300" : "text-zinc-400"}`} aria-live="polite">
+          {!st ? "verificando…" : st.active ? `ATIVO — restam ${mm}:${ss}` : "inativo — padrão do sócio"}
+        </span>
+      </div>
+      <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+        Abre uma <strong className="text-zinc-100">janela de teste de 15 minutos</strong> na estratégia{" "}
+        <strong className="text-zinc-100">original</strong> (BTC/ETH), fora das sessões padrão{" "}
+        {st?.standardWindows ?? "04h–07h, 09h30–12h, 14h–17h (Brasília)"} — o padrão não é alterado e{" "}
+        <strong className="text-zinc-100">volta sozinho ao expirar</strong> (ou restaure na hora).
+        Durante o override, execução <strong className="text-zinc-100">somente na conta DEMO {st?.accountId ?? "DOT93175186"}</strong>{" "}
+        com <strong className="text-zinc-100">teto rígido de USD 4</strong> (2× USD 2); a conta real é recusada
+        mesmo se selecionada. Checklist 7/7, guardas, claim e monitor idênticos. SOL, cópia e teste não mudam.
+      </p>
+      {st && (
+        <p className="mt-1 text-[11px] leading-relaxed text-zinc-300" aria-live="polite">
+          Sessão da original agora:{" "}
+          <strong className={st.sessionOpen ? "text-emerald-300" : "text-zinc-400"}>
+            {st.sessionOpen ? "ABERTA" : "FECHADA"}
+          </strong>{" "}— {st.sessionLabel}
+        </p>
+      )}
+      {st && !st.accountAvailable && (
+        <p className="mt-1 text-[11px] font-semibold leading-relaxed text-red-300">
+          Conta DEMO {st.accountId} não encontrada na credencial Deriv — sob o override nenhuma ordem sai (sem fallback para outra conta).
+        </p>
+      )}
+      {st && !st.automationEnabled && (
+        <p className="mt-1 text-[11px] font-semibold leading-relaxed text-amber-200">
+          Automação original desligada nas configurações — o override não desvia esse interruptor; ligue a automação para a rodada executar.
+        </p>
+      )}
+      {st?.mirrorMode && (
+        <p className="mt-1 text-[11px] font-semibold leading-relaxed text-amber-200">
+          Modo espelho ligado: a Aura analisa e grava, quem executa é o ambiente interno.
+        </p>
+      )}
+      <button type="button" onClick={() => void alternar()} disabled={ocupado || !st}
+        aria-pressed={Boolean(st?.active)}
+        className={`mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[11px] font-black uppercase italic tracking-wide transition disabled:cursor-not-allowed disabled:opacity-50 ${st?.active ? "border border-amber-400/50 bg-amber-400/10 text-amber-100 hover:bg-amber-400/20" : "bg-amber-400 text-black hover:brightness-110"}`}>
+        {ocupado ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+        {st?.active
+          ? "Restaurar padrão do sócio agora"
+          : "Ativar override de sessão por 15 min (só DEMO, teto USD 4)"}
+      </button>
+      {msg && <p role="status" className="mt-1.5 text-[11px] leading-relaxed text-zinc-300">{msg}</p>}
+    </section>
+  );
+}
+
 
 // Cópia de teste — sessões alternáveis (18/12/2026): aba própria com
 // cópia fiel de Bit Action BTC/ETH e Sola Action SOL (mesma análise,
@@ -536,6 +638,8 @@ export default function StrategyPanel({ onAnalyzeDone }: { onAnalyzeDone?: () =>
         ))}
       </div>
       <p className="-mt-1 text-[11px] text-zinc-500">Bit Action: BTC e ETH · Sola Action: SOL. Sessões (Brasília): 04h–07h, 09h30–12h e 14h–17h.</p>
+
+      <SessionOverrideCard onDone={() => { void carregarLogs(); void carregarEstado(); void carregarSaude(); onAnalyzeDone?.(); }} />
 
       <TestStrategyCard onDone={() => { void carregarLogs(); void carregarEstado(); void carregarSaude(); onAnalyzeDone?.(); }} />
 

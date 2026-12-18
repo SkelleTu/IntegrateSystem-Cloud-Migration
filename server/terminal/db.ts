@@ -249,6 +249,18 @@ const DDL: string[] = [
      window_ends_at timestamptz,
      updated_at timestamptz NOT NULL DEFAULT now()
    )`,
+  // Override temporário de sessão da Bit Action ORIGINAL (18/12/2026):
+  // janela de teste persistida (default 15min) fora das sessões padrão
+  // 04h–07h/09h30–12h/14h–17h BRT, DEMO DOT93175186 + teto USD 4 enquanto
+  // ativa, auto-restaura ao expirar. Só BTC/ETH leem isto; SOL/cópia/teste
+  // nunca consultam esta tabela.
+  `CREATE TABLE IF NOT EXISTS terminal_original_session_override (
+     user_id int PRIMARY KEY,
+     active boolean NOT NULL DEFAULT false,
+     started_at timestamptz,
+     ends_at timestamptz,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   )`,
   `CREATE TABLE IF NOT EXISTS terminal_sync_mode (
      user_id int PRIMARY KEY,
      mirror_mode boolean NOT NULL DEFAULT false,

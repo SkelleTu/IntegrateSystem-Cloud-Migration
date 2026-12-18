@@ -235,6 +235,7 @@ export interface AutomationHealth {
   positions: { openManaged: number };
   testStrategy?: TestStrategyState | null;
   copyTest?: CopyTestState | null;
+  sessionOverride?: OriginalSessionOverrideState | null;
   channel: ChannelState;
   accounts: AutomationHealthAccount[];
   selectedAccountId: string | null;
@@ -346,6 +347,38 @@ export const definirCopiaTeste = (input: { enabled?: boolean; sessionMode?: Copy
   put<CopyTestState>("/api/terminal/strategy/copy-test/config", input);
 export const rodarCopiaTeste = (asset?: StrategyAsset) =>
   post<CopyTestRun>("/api/terminal/strategy/copy-test/run", asset ? { asset } : {});
+
+
+// --- Override temporário de sessão da Bit Action ORIGINAL (18/12/2026) ---
+// Janela de teste (default 15min) fora do padrão 04h–07h/09h30–12h/
+// 14h–17h Brasília: BTC/ETH com sessão aberta, execução SOMENTE na DEMO
+// DOT93175186 com teto USD 4, conta real recusada; auto-restaura ao
+// expirar ou via restaurar. SOL/cópia/teste intocados.
+export interface OriginalSessionOverrideState {
+  active: boolean;
+  sessionOpen: boolean;
+  normalSessionOpen: boolean;
+  sessionLabel: string;
+  startedAt: string | null;
+  endsAt: string | null;
+  remainingSeconds: number | null;
+  accountId: string;
+  stakeCapTotal: number;
+  standardWindows: string;
+  updatedAt: string | null;
+  accountAvailable: boolean;
+  automationEnabled: boolean;
+  mirrorMode: boolean;
+}
+export const buscarOverrideSessao = () =>
+  get<OriginalSessionOverrideState>("/api/terminal/strategy/session-override");
+export const ativarOverrideSessao = (durationMinutes?: number) =>
+  post<OriginalSessionOverrideState>(
+    "/api/terminal/strategy/session-override/activate",
+    durationMinutes ? { durationMinutes } : {},
+  );
+export const restaurarOverrideSessao = () =>
+  post<OriginalSessionOverrideState>("/api/terminal/strategy/session-override/restore");
 
 // --- Formatação (nunca inventa valor: sem dado vira "—") ---
 export const fmtNumero = (v: number | null | undefined, casas = 2): string =>
