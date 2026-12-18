@@ -82,6 +82,7 @@ export function wakeOnEntry(req?: Request, res?: Response): boolean {
   // no mesmo instante. Reload da mesma sessão/rota NÃO é entrada nova:
   // mantém hibernando (overlay). Só entrada nova pela URL acorda.
   if (req && isReloadNavigation(req)) return false;
+  if (String(req?.headers.cookie || "").includes(HIBERNATE_HOLD_COOKIE + "=")) return false;
   res?.setHeader("Set-Cookie", `${HIBERNATE_HOLD_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`);
   void setHibernating(false, "wake-on-entry").catch((e: any) => console.error("[hibernation] wake-on-entry falhou:", e?.message || e));
   return true;
@@ -105,6 +106,7 @@ function startAutoHibernate() {
 
 export function registerHibernation(app: Express) {
   startAutoHibernate();
+  app.use("/api/hibernation", (_req, res, next) => { if (isHibernating()) res.setHeader("Set-Cookie", HIBERNATE_HOLD_COOKIE + "=1; Path=/; SameSite=Lax"); next(); };
   app.get("/api/hibernation", (_req, res) => res.json({
     hibernating: isHibernating(),
     epoch: hibernationEpoch(),
