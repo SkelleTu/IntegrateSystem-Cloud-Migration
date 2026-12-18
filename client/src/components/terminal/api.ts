@@ -234,6 +234,7 @@ export interface AutomationHealth {
   risk: AutomationHealthRisk;
   positions: { openManaged: number };
   testStrategy?: TestStrategyState | null;
+  copyTest?: CopyTestState | null;
   channel: ChannelState;
   accounts: AutomationHealthAccount[];
   selectedAccountId: string | null;
@@ -305,6 +306,46 @@ export const rodarEstrategiaTeste = () =>
   post<TestStrategyRun>("/api/terminal/strategy/test/run");
 export const definirEstrategiaTeste = (enabled: boolean) =>
   put<TestStrategyState>("/api/terminal/strategy/test/enabled", { enabled });
+
+// --- Cópia de teste — sessões alternáveis (18/12/2026) ---
+// Cópia fiel de Bit Action BTC/ETH e Sola Action SOL: mesma análise/
+// checklist/estrutura, DEMO apenas, teto USD 4, interruptor próprio e
+// modo de sessão alternável com efeito imediato (normal, janela de
+// teste operável agora ~1min, sempre operável só na cópia). SOL só
+// analisa (não existe na Deriv; cópia não usa Binance).
+export type CopySessionMode = "normal" | "janela-teste" | "sempre-operavel";
+export interface CopyTestAsset {
+  asset: string; strategy: string; tradable: boolean;
+  symbol: string | null; reason: string;
+}
+export interface CopyTestVerdict {
+  asset: string; strategy: string | null; verdict: string | null;
+  summary: string | null; sessionOpen: boolean; createdAt: string | null;
+}
+export interface CopyTestOpenPosition {
+  id: number | null; asset: string; direction: string;
+  entry: number | null; tp1: number | null; tp2: number | null;
+  contractIds: string[]; openedAt: string | null;
+}
+export interface CopyTestState {
+  name: string; enabled: boolean;
+  sessionMode: CopySessionMode; sessionModeLabel: string;
+  sessionOpen: boolean; sessionLabel: string;
+  windowEndsAt: string | null; windowSecondsRemaining: number;
+  accountId: string | null; stakeCapUsd: number; running: boolean;
+  assets: CopyTestAsset[]; openPositions: CopyTestOpenPosition[];
+  lastVerdicts: CopyTestVerdict[]; updatedAt: string | null;
+  runStarted?: boolean; runReason?: string | null;
+}
+export interface CopyTestRun {
+  ok: boolean; started: boolean; reason: string; state: CopyTestState;
+}
+export const buscarCopiaTeste = () =>
+  get<CopyTestState>("/api/terminal/strategy/copy-test");
+export const definirCopiaTeste = (input: { enabled?: boolean; sessionMode?: CopySessionMode }) =>
+  put<CopyTestState>("/api/terminal/strategy/copy-test/config", input);
+export const rodarCopiaTeste = (asset?: StrategyAsset) =>
+  post<CopyTestRun>("/api/terminal/strategy/copy-test/run", asset ? { asset } : {});
 
 // --- Formatação (nunca inventa valor: sem dado vira "—") ---
 export const fmtNumero = (v: number | null | undefined, casas = 2): string =>
