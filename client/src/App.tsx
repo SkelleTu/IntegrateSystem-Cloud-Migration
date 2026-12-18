@@ -133,6 +133,7 @@ function Router() {
     );
   }
 
+  if (!isLoading && !user && !isPublicNow) return (<div className="min-h-screen bg-transparent flex items-center justify-center"><Loader2 className="w-10 h-10 text-primary animate-spin" /></div>);
   if (error && !isPublicNow) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center px-6">
