@@ -849,8 +849,13 @@ export default function Cashier() {
 
   if (!register) {
     return (
-      <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
-        <div className="w-full max-w-2xl space-y-4">
+      {/* Abertura rola por dentro: /caixa é página imersiva (ancestrais com
+          overflow-hidden no App), então sem este contêiner o card maior que
+          a tela cortava em cima/embaixo e o botão ficava inalcançável
+          (Victor 19/12/2026). m-auto centraliza quando cabe e libera a
+          rolagem inteira, do topo ao fim, quando não cabe. */}
+      <div className="h-[100dvh] max-h-full min-h-0 overflow-y-auto custom-scrollbar bg-transparent flex px-4 pb-4 pt-20 sm:px-6 sm:pb-6 sm:pt-24">
+        <div className="w-full max-w-2xl space-y-4 m-auto">
           {pendingReviewsError && (
             <Card className="bg-red-500/10 border-red-400/40 rounded-2xl">
               <CardContent className="p-4 text-red-300 text-xs font-black uppercase">
@@ -900,7 +905,7 @@ export default function Cashier() {
           )}
 
           <Card className="w-full bg-zinc-900/80 backdrop-blur-xl border-white/10 shadow-2xl rounded-2xl overflow-hidden border-t-4 border-t-primary">
-          <CardHeader className="flex flex-row items-center gap-6 p-8 bg-white/5">
+          <CardHeader className="flex flex-row items-center gap-4 sm:gap-6 p-5 sm:p-8 bg-white/5">
             <Button variant="ghost" size="icon" className="text-white hover:text-primary hover:bg-white/5 w-12 h-12 rounded-full" onClick={() => setLocation("/")}><ArrowLeft className="w-7 h-7" /></Button>
             <div className="flex flex-col"><CardTitle className="text-white uppercase italic tracking-tighter text-3xl font-black leading-none">Abertura de Caixa</CardTitle></div>
             <div className="ml-auto">
@@ -912,7 +917,7 @@ export default function Cashier() {
                 onAction={(a) => setClosedOption(a)} />
             </div>
           </CardHeader>
-          <CardContent className="p-8 space-y-8">
+          <CardContent className="p-5 sm:p-8 space-y-5 sm:space-y-8">
             <div className="space-y-3">
               <label className="text-white/40 text-xs uppercase font-black tracking-widest pl-1">Saldo Inicial (R$)</label>
               <Input
@@ -929,7 +934,7 @@ export default function Cashier() {
                 Conte notas e moedas: o total da contagem vira o saldo inicial.
               </p>
             </div>
-            <div className="max-h-[46vh] overflow-y-auto custom-scrollbar pr-1">
+            <div className="max-h-[42dvh] sm:max-h-[46vh] overflow-y-auto custom-scrollbar pr-1">
               <DenominationCounter title="Contagem de abertura" value={openingCounts}
                 disabled={openMutation.isPending}
                 onChange={(counts, totalCents) => {
@@ -939,7 +944,7 @@ export default function Cashier() {
             </div>
             <Button 
               type="button"
-              className="w-full bg-[#00e5ff] text-white font-black uppercase italic h-14 text-lg rounded-xl active:scale-95 transition-transform" 
+              className="sticky bottom-0 z-10 w-full bg-[#00e5ff] text-white font-black uppercase italic h-14 text-lg rounded-xl shadow-[0_-8px_24px_rgba(0,0,0,0.55)] active:scale-95 transition-transform"
               disabled={openMutation.isPending} 
               onPointerDown={(e) => {
                 e.preventDefault();
@@ -960,7 +965,7 @@ export default function Cashier() {
           settings={platform.state.settings.cashier}
           onSave={async (s: any) => { platform.update("settings", (d: any) => { d.settings.cashier = s; return d; }); }} />
         <Dialog open={reviewDialogOpen} onOpenChange={setReviewDialogOpen}>
-          <DialogContent className="bg-zinc-950 border-amber-400/30 text-white max-w-sm rounded-2xl">
+          <DialogContent className="bg-zinc-950 border-amber-400/30 text-white max-w-sm max-h-[92dvh] overflow-y-auto custom-scrollbar rounded-2xl">
             <DialogHeader>
               <DialogTitle className="text-amber-300 uppercase italic font-black">Revisar Fechamento</DialogTitle>
             </DialogHeader>
