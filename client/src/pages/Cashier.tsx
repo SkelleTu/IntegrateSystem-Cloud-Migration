@@ -848,12 +848,12 @@ export default function Cashier() {
   }
 
   if (!register) {
+    // Abertura rola por dentro: /caixa é página imersiva (ancestrais com
+    // overflow-hidden no App), então sem este contêiner o card maior que
+    // a tela cortava em cima/embaixo e o botão ficava inalcançável
+    // (Victor 19/12/2026). m-auto centraliza quando cabe e libera a
+    // rolagem inteira, do topo ao fim, quando não cabe.
     return (
-      {/* Abertura rola por dentro: /caixa é página imersiva (ancestrais com
-          overflow-hidden no App), então sem este contêiner o card maior que
-          a tela cortava em cima/embaixo e o botão ficava inalcançável
-          (Victor 19/12/2026). m-auto centraliza quando cabe e libera a
-          rolagem inteira, do topo ao fim, quando não cabe. */}
       <div className="h-[100dvh] max-h-full min-h-0 overflow-y-auto custom-scrollbar bg-transparent flex px-4 pb-4 pt-20 sm:px-6 sm:pb-6 sm:pt-24">
         <div className="w-full max-w-2xl space-y-4 m-auto">
           {pendingReviewsError && (
