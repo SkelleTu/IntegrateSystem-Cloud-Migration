@@ -100,7 +100,12 @@ import { PaymentComposer } from "@/components/cashier/PaymentComposer";
 import { SaveStatusBadge } from "@/components/cashier/PlatformStateGate";
 import { cashierApi } from "@/features/cashier/cashier-api";
 import { subtotalCents, discountAmountCents, newDraftId } from "@/features/cashier/money";
-import type { CartLineSnapshot, CustomerDraft, PaymentDraft } from "@/features/cashier/types";
+import type { CartLineSnapshot, CustomerDraft, DenominationCount, PaymentDraft } from "@/features/cashier/types";
+import { DenominationCounter } from "@/components/cashier/DenominationCounter";
+import {
+  buildOpeningReceipt, denominationBreakdown, emptyDenominationCounts,
+  printDocumentWithQueue, resolvePrinterSettings,
+} from "@/lib/print-system";
 
 // Linha do carrinho em memória (antes da serialização p/ CartLineSnapshot).
 // Tipar o setCart com isto é o que dá inferência a `prev`/`i` nos callbacks
@@ -165,6 +170,7 @@ export default function Cashier() {
   const searchTicket = draft.searchTicket;
   const setSearchTicket = (v: string) => patchDraft({ searchTicket: v });
   const [openingAmount, setOpeningAmount] = useState("");
+  const [openingCounts, setOpeningCounts] = useState<DenominationCount[]>(emptyDenominationCounts());
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [currentMethod, setCurrentMethod] = useState<"cash" | "card" | "pix" | "credit_internal" | null>(null);
   const [creditCustomerSearch, setCreditCustomerSearch] = useState("");
@@ -442,15 +448,39 @@ export default function Cashier() {
     refetchOnWindowFocus: true,
   });
 
+  const operatorName = String((user as any)?.name || (user as any)?.displayName
+    || user?.username || (user?.id ? `Operador ${user.id}` : "Operador"));
   const openMutation = useMutation({
-    mutationFn: async (amount: number) => {
-      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Sao_Paulo";
-      const res = await apiRequest("POST", "/api/cash-register/open", { openingAmount: amount, timeZone });
-      return res.json();
-    },
-    onSuccess: () => {
+    mutationFn: async (input: { openingAmountCents: number; counts: DenominationCount[] }) =>
+      cashierApi.openRegister({
+        openingAmountCents: input.openingAmountCents,
+        openingBreakdown: denominationBreakdown(input.counts),
+      }),
+    onSuccess: (data: any, input) => {
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
       toast({ title: "Caixa aberto com sucesso!" });
+      // Comprovante de abertura SÓ após sucesso, com nome do operador e a
+      // contagem que virou o saldo. Falha de impressão não desfaz a abertura.
+      const printerSettings = resolvePrinterSettings(platform.state.settings.cashier.printer);
+      if (printerSettings.autoPrintOpening) {
+        void printDocumentWithQueue(buildOpeningReceipt({
+          operatorName, registerId: data?.id ?? data?.registerId ?? null,
+          openingAmountCents: input.openingAmountCents,
+          openingBreakdown: denominationBreakdown(input.counts),
+          openedAt: data?.openedAt ?? new Date(),
+        }), printerSettings, { drawerKick: printerSettings.drawerKick })
+          .then((result) => {
+            if (result.queued) toast({ title: "Impressão de abertura na fila local",
+              description: result.warnings.join(" ") });
+          })
+          .catch((e) => toast({ title: "Caixa aberto, mas não imprimiu a abertura",
+            description: String(e?.message || e).slice(0, 240), variant: "destructive" }));
+      }
+    },
+    onError: (error: any) => {
+      toast({ title: "Falha ao abrir o caixa",
+        description: String(error?.message || error).replace(/^\d+:\s*/, "").slice(0, 240),
+        variant: "destructive" });
     },
   });
 
@@ -820,7 +850,7 @@ export default function Cashier() {
   if (!register) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
-        <div className="w-full max-w-lg space-y-4">
+        <div className="w-full max-w-2xl space-y-4">
           {pendingReviewsError && (
             <Card className="bg-red-500/10 border-red-400/40 rounded-2xl">
               <CardContent className="p-4 text-red-300 text-xs font-black uppercase">
@@ -885,13 +915,27 @@ export default function Cashier() {
           <CardContent className="p-8 space-y-8">
             <div className="space-y-3">
               <label className="text-white/40 text-xs uppercase font-black tracking-widest pl-1">Saldo Inicial (R$)</label>
-              <Input 
-                type="text" 
+              <Input
+                type="text"
                 inputMode="decimal"
-                value={openingAmount} 
-                onChange={(e) => setOpeningAmount(e.target.value)} 
-                className="bg-black border-white/10 text-white h-14 text-2xl font-black italic rounded-xl focus:border-primary/50" 
+                value={openingAmount}
+                onChange={(e) => {
+                  setOpeningAmount(e.target.value);
+                  setOpeningCounts(emptyDenominationCounts()); // manual ≠ contagem
+                }}
+                className="bg-black border-white/10 text-white h-14 text-2xl font-black italic rounded-xl focus:border-primary/50"
               />
+              <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
+                Conte notas e moedas: o total da contagem vira o saldo inicial.
+              </p>
+            </div>
+            <div className="max-h-[46vh] overflow-y-auto custom-scrollbar pr-1">
+              <DenominationCounter title="Contagem de abertura" value={openingCounts}
+                disabled={openMutation.isPending}
+                onChange={(counts, totalCents) => {
+                  setOpeningCounts(counts);
+                  setOpeningAmount((totalCents / 100).toFixed(2).replace(".", ","));
+                }} />
             </div>
             <Button 
               type="button"
@@ -900,7 +944,10 @@ export default function Cashier() {
               onPointerDown={(e) => {
                 e.preventDefault();
                 const amount = Number(openingAmount.replace(",", "."));
-                openMutation.mutate(amount || 0);
+                openMutation.mutate({
+                  openingAmountCents: Math.round((amount || 0) * 100),
+                  counts: openingCounts,
+                });
               }}
             >
               {openMutation.isPending ? <Loader2 className="animate-spin" /> : "Iniciar Turno"}
@@ -1537,7 +1584,8 @@ function CashierContent({
 
       <DrawerDialog kind={option === "open-drawer" ? "abertura_manual" : option === "sangria" ? "sangria" : option === "suprimento" ? "suprimento" : null}
         open={["open-drawer", "sangria", "suprimento"].includes(option ?? "")}
-        onOpenChange={(o) => !o && setOption(null)} requireReason={settings.requireDrawerReason} />
+        onOpenChange={(o) => !o && setOption(null)} requireReason={settings.requireDrawerReason}
+        operatorName={operatorName} printerSettings={settings.printer} />
       <DiscountDialog open={option === "discount"} onOpenChange={(o) => !o && setOption(null)}
         subtotalCents={subtotal} current={draft.discount} settings={settings} isAdmin={isAdmin}
         onApply={(discount) => patchDraft({ discount })} />
@@ -1555,7 +1603,8 @@ function CashierContent({
       <ShiftReportDialog mode={option === "leitura-x" ? "x" : option === "reducao-z" ? "z" : option === "shift-report" ? "report" : null}
         open={["leitura-x", "reducao-z", "shift-report"].includes(option ?? "")}
         onOpenChange={(o) => !o && setOption(null)}
-        onClosed={() => queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] })} />
+        onClosed={() => queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] })}
+        operatorName={operatorName} printerSettings={settings.printer} />
       <CashierSettingsDialog open={option === "settings"} onOpenChange={(o) => !o && setOption(null)}
         settings={settings} onSave={saveCashierSettings} />
 

@@ -21,7 +21,8 @@ import {
   ensureCashierSchema, ensureCashierPgSchema, startCashierMirrorScheduler,
   mirrorCashierRow, flushCashierMirror, DEFAULT_CASHIER_CONFIG, MOVEMENT_TYPES,
   movementDrawerSign, movementFinancial, paymentFeeCents,
-  type CashierConfig, type PaymentMethodConfig,
+  normalizeDenominationBreakdown, denominationBreakdownTotalCents,
+  type CashierConfig, type PaymentMethodConfig, type DenominationCount,
 } from "./cashier-schema.js";
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -87,6 +88,66 @@ const centsInt = (v: any, field: string, { min = 0 } = {}): number => {
   return n;
 };
 const parseJson = (v: any, fallback: any) => { try { return v ? JSON.parse(String(v)) : fallback; } catch { return fallback; } };
+
+/**
+ * Contagem por denominação (abertura/fechamento): normaliza p/ a forma
+ * canônica e valida a soma contra o valor esperado (abertura ou contado).
+ * Sem contagem informada -> null (compat: abertura/Z sem partição seguem).
+ */
+function parseDenominationBreakdown(
+  input: any, expectedCents: number | null, field: string,
+): DenominationCount[] | null {
+  let breakdown: DenominationCount[] | null;
+  try { breakdown = normalizeDenominationBreakdown(input); }
+  catch (err: any) { throw bad(`${field}: ${err?.message || err}`, "DENOMINATION_BREAKDOWN_INVALID"); }
+  if (breakdown && expectedCents !== null) {
+    const total = denominationBreakdownTotalCents(breakdown);
+    if (total !== expectedCents) {
+      throw bad(
+        `${field}: soma das denominações (${total} centavos) difere do valor informado (${expectedCents} centavos).`,
+        "DENOMINATION_BREAKDOWN_MISMATCH");
+    }
+  }
+  return breakdown;
+}
+/** Extrai a contagem por denominação de qualquer alias aceito no body. */
+const denominationInputOf = (body: any) =>
+  body?.denominationBreakdown ?? body?.countBreakdown ?? body?.countedDenominations ??
+  body?.openingBreakdown ?? body?.openingDenominations ??
+  (Array.isArray(body?.countedBreakdown) ? body.countedBreakdown
+    : body?.countedBreakdown?.denominations);
+/** Contagem gravada (JSON) -> forma canônica; legado ilegível vira null. */
+function storedDenominations(raw: any): DenominationCount[] | null {
+  const parsed = typeof raw === "string" ? parseJson(raw, null) : raw;
+  if (!parsed) return null;
+  try { return normalizeDenominationBreakdown(parsed); } catch { return null; }
+}
+/** Operador {id,name} p/ summary/relatório (name = username, única coluna). */
+function operatorRef(userId: any): { id: number; name: string | null } | null {
+  const id = Number(userId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const u = one("SELECT id, username FROM users WHERE id=?", [id]);
+  return { id, name: u?.username ?? null };
+}
+/** Movimentações detalhadas do turno (sangria/suprimento e demais), c/ operador. */
+function detailedMovements(registerId: number) {
+  return rows(
+    `SELECT m.*, u.username AS operator_name FROM cashier_movements m
+       LEFT JOIN users u ON u.id=m.user_id
+      WHERE m.cash_register_id=? ORDER BY m.created_at, m.id`, [registerId])
+    .map((m) => ({
+      id: m.id, kind: m.type, type: m.type,
+      amountCents: Number(m.amount_cents || 0),
+      drawerDeltaCents: Number(m.drawer_sign || 0) * Number(m.amount_cents || 0),
+      reason: m.reason || "", status: m.status,
+      userId: m.user_id, operator: m.operator_name
+        ? { id: m.user_id, name: m.operator_name } : operatorRef(m.user_id),
+      reversalOfId: m.reversal_of_id ?? null,
+      createdAt: Number(m.created_at)
+        ? new Date(Number(m.created_at) < 1e11 ? Number(m.created_at) * 1000 : Number(m.created_at)).toISOString()
+        : null,
+    }));
+}
 const validCpfCnpj = (v: string) => {
   const d = String(v || "").replace(/\D/g, "");
   if (d.length === 11) { // CPF
@@ -176,6 +237,12 @@ function buildShiftSummary(enterpriseId: number, registerId: number) {
   if (!reg) throw notFound("Caixa não encontrado para esta empresa.");
   const config = getCashierConfig(enterpriseId, reg.terminal_id);
   const operator = one("SELECT id, username, role FROM users WHERE id=?", [reg.user_id]);
+  const openedBy = operator ? { id: operator.id, name: operator.username ?? null } : operatorRef(reg.user_id);
+  const closedBy = operatorRef(reg.closed_by_user_id);
+  const openingBreakdown = storedDenominations(reg.opening_breakdown);
+  const countedBreakdown = parseJson(reg.counted_breakdown, null);
+  const countedDenominations = storedDenominations(countedBreakdown?.denominations ?? null);
+  const movements = detailedMovements(registerId);
   const terminal = reg.terminal_id
     ? one("SELECT id, code, name FROM cashier_terminals WHERE id=? AND enterprise_id=?", [reg.terminal_id, enterpriseId])
     : null;
@@ -249,15 +316,18 @@ function buildShiftSummary(enterpriseId: number, registerId: number) {
     register: {
       id: reg.id, enterpriseId: reg.enterprise_id, terminalId: reg.terminal_id, terminal,
       userId: reg.user_id, operator: operator?.username || null,
+      openedBy, closedBy, closedByUserId: reg.closed_by_user_id ?? null,
       status: reg.status, timezone: reg.timezone || "America/Sao_Paulo",
       openedAt: isoOrNull(reg.opened_at),
       closedAt: isoOrNull(reg.closed_at),
       openingCents: Number(reg.opening_amount || 0),
+      openingBreakdown,
       closingCents: reg.closing_amount === null ? null : Number(reg.closing_amount),
       expectedCents: reg.expected_amount === null || reg.expected_amount === undefined
         ? expectedCashCents : Number(reg.expected_amount),
       differenceCents: reg.difference === null ? null : Number(reg.difference),
-      countedBreakdown: parseJson(reg.counted_breakdown, null),
+      countedBreakdown,
+      denominationBreakdown: countedDenominations,
       zSequence: reg.z_sequence ?? null, notes: reg.notes ?? null,
     },
     sales: {
@@ -267,6 +337,11 @@ function buildShiftSummary(enterpriseId: number, registerId: number) {
       cancelledCount: Number(cancelledAgg.n), cancelledCents: Number(cancelledAgg.total),
     },
     byMethod: [...byMethodMap.values()].filter((e) => e.count || e.reversedCents || e.receivedCents),
+    openingBreakdown, countedBreakdown, denominationBreakdown: countedDenominations,
+    openedBy, closedBy,
+    movements,
+    sangrias: movements.filter((m) => m.kind === "sangria"),
+    suprimentos: movements.filter((m) => m.kind === "suprimento"),
     movementsByType,
     expectedCashCents,
     drawerAlert,
@@ -551,7 +626,17 @@ export function registerCashierRoutes(app: Express): void {
     const terminalId = req.body?.terminalId ? Number(req.body.terminalId) : null;
     const config = getCashierConfig(eid(req), terminalId);
     requireCan(req, config, "open");
-    const openingCents = centsInt(req.body?.openingAmountCents ?? req.body?.openingAmount, "openingAmountCents");
+    // Contagem por denominação: valida soma = abertura; sem valor informado,
+    // a abertura é a soma da contagem.
+    const openingBreakdownInput = denominationInputOf(req.body);
+    const openingRaw = req.body?.openingAmountCents ?? req.body?.openingAmount;
+    const openingBreakdown = parseDenominationBreakdown(
+      openingBreakdownInput,
+      openingRaw === undefined || openingRaw === null ? null : centsInt(openingRaw, "openingAmountCents"),
+      "openingBreakdown");
+    const openingCents = openingRaw === undefined || openingRaw === null
+      ? denominationBreakdownTotalCents(openingBreakdown)
+      : centsInt(openingRaw, "openingAmountCents");
     if (terminalId) {
       const t = one("SELECT * FROM cashier_terminals WHERE id=? AND enterprise_id=? AND is_active=1", [terminalId, eid(req)]);
       if (!t) throw notFound("Terminal ativo não encontrado para esta empresa.");
@@ -571,13 +656,15 @@ export function registerCashierRoutes(app: Express): void {
     }
     const id = tx(() => {
       localSqlite.run(
-        `INSERT INTO cash_register (user_id, enterprise_id, terminal_id, opened_at, opening_amount, status, timezone, notes)
-         VALUES (?,?,?,?,?,'open',?,?)`,
+        `INSERT INTO cash_register (user_id, enterprise_id, terminal_id, opened_at, opening_amount, opening_breakdown, status, timezone, notes)
+         VALUES (?,?,?,?,?,?,'open',?,?)`,
         [user.id, eid(req), terminalId, now(), openingCents,
+         openingBreakdown ? JSON.stringify(openingBreakdown) : null,
          String(req.body?.timeZone || "America/Sao_Paulo"), req.body?.notes ?? null]);
       return lastId();
     });
-    audit(eid(req), id, user.id, "register_opened", { openingCents, terminalId });
+    queueDurableRow("cash_register", id);
+    audit(eid(req), id, user.id, "register_opened", { openingCents, terminalId, openingBreakdown });
     res.status(201).json(buildShiftSummary(eid(req), id).register);
   }));
 
@@ -773,14 +860,26 @@ export function registerCashierRoutes(app: Express): void {
     }
     const summary = buildShiftSummary(eid(req), reg.id);
     // Conferência por método: countedBreakdown = { cash: centavos, pix: ... }
-    const counted: Record<string, number> = {};
-    if (req.body?.countedBreakdown && typeof req.body.countedBreakdown === "object") {
-      for (const [k, v] of Object.entries(req.body.countedBreakdown)) counted[k] = centsInt(v, `countedBreakdown.${k}`);
+    // Contagem física por denominação: denominationBreakdown/countBreakdown
+    // (ou countedBreakdown.denominations / countedBreakdown como lista).
+    const counted: Record<string, any> = {};
+    if (req.body?.countedBreakdown && typeof req.body.countedBreakdown === "object" &&
+        !Array.isArray(req.body.countedBreakdown)) {
+      for (const [k, v] of Object.entries(req.body.countedBreakdown)) {
+        if (k === "denominations") continue;
+        counted[k] = centsInt(v, `countedBreakdown.${k}`);
+      }
     }
+    const denominationInput = denominationInputOf(req.body);
+    const denominationsPre = parseDenominationBreakdown(denominationInput, null, "denominationBreakdown");
     const closingCents = req.body?.closingAmountCents !== undefined
       ? centsInt(req.body.closingAmountCents, "closingAmountCents")
-      : (counted.cash !== undefined ? counted.cash : (() => { throw bad("Informe closingAmountCents ou countedBreakdown.cash."); })());
+      : counted.cash !== undefined ? counted.cash
+      : denominationsPre ? denominationBreakdownTotalCents(denominationsPre)
+      : (() => { throw bad("Informe closingAmountCents, countedBreakdown.cash ou denominationBreakdown."); })();
+    const denominations = parseDenominationBreakdown(denominationInput, closingCents, "denominationBreakdown");
     counted.cash = closingCents;
+    counted.denominations = denominations;
     const expectedCents = summary.expectedCashCents;
     const differenceCents = closingCents - expectedCents;
     const byMethodCounted = summary.byMethod.map((m: any) => ({
@@ -790,14 +889,21 @@ export function registerCashierRoutes(app: Express): void {
     const zSequence = scalar(
       "SELECT COALESCE(MAX(sequence),0)+1 FROM cashier_summaries WHERE enterprise_id=? AND terminal_id IS ? AND type='Z'",
       [eid(req), reg.terminal_id]);
+    const closedBy = operatorRef(user.id) || { id: user.id, name: user.username ?? null };
     const payload = { ...summary, byMethod: byMethodCounted,
+      countedBreakdown: counted, denominationBreakdown: denominations, closedBy,
+      register: { ...summary.register, status: "closed", closedAt: new Date().toISOString(),
+                  closingCents, expectedCents,
+                  differenceCents, countedBreakdown: counted,
+                  denominationBreakdown: denominations, closedBy, closedByUserId: user.id },
       closing: { countedCents: closingCents, expectedCents, differenceCents, countedBreakdown: counted,
-                 closedByUserId: user.id, notes: req.body?.notes ?? null, zSequence } };
+                 denominationBreakdown: denominations,
+                 closedBy, closedByUserId: user.id, notes: req.body?.notes ?? null, zSequence } };
     const summaryId = tx(() => {
       localSqlite.run(
         `UPDATE cash_register SET status='closed', closed_at=?, closing_amount=?, expected_amount=?,
-           difference=?, counted_breakdown=?, z_sequence=?, notes=COALESCE(?, notes) WHERE id=? AND status='open'`,
-        [now(), closingCents, expectedCents, differenceCents, JSON.stringify(counted), zSequence,
+           difference=?, counted_breakdown=?, closed_by_user_id=?, z_sequence=?, notes=COALESCE(?, notes) WHERE id=? AND status='open'`,
+        [now(), closingCents, expectedCents, differenceCents, JSON.stringify(counted), user.id, zSequence,
          req.body?.notes ?? null, reg.id]);
       if (scalar("SELECT changes()") !== 1) throw conflict("Caixa já fechado.", "REGISTER_ALREADY_CLOSED");
       localSqlite.run(
@@ -806,7 +912,9 @@ export function registerCashierRoutes(app: Express): void {
       return lastId();
     });
     mirrorCashierRow("cashier_summaries", summaryId);
-    audit(eid(req), reg.id, user.id, "register_closed_z", { zSequence, closingCents, expectedCents, differenceCents });
+    queueDurableRow("cash_register", reg.id);
+    audit(eid(req), reg.id, user.id, "register_closed_z",
+      { zSequence, closingCents, expectedCents, differenceCents, denominations });
     // Fechamento NÃO lança receita no financeiro: o dinheiro já entrou pelas
     // vendas/movimentações (mesma regra do closeCashRegister legado).
     res.json({ summaryId, type: "Z", sequence: zSequence,
@@ -1042,10 +1150,16 @@ export function registerCashierRoutes(app: Express): void {
     const config = getCashierConfig(eid(req));
     requireCan(req, config, "reports");
     const summary = summaryFor(req, Number(req.params.id));
-    const movements = rows("SELECT * FROM cashier_movements WHERE enterprise_id=? AND cash_register_id=? ORDER BY created_at",
-      [eid(req), Number(req.params.id)]);
+    const movements = detailedMovements(Number(req.params.id));
     if (String(req.query.format) === "text") {
-      res.type("text/plain; charset=utf-8").send(renderShiftReportText(summary, movements));
+      const widthRaw = req.query.width ?? req.query.columns ?? req.query.paperWidth;
+      const width = widthRaw === undefined ? undefined : Number(widthRaw);
+      if (width !== undefined && ![32, 40, 48].includes(width)) {
+        throw bad("width deve ser 32, 40 ou 48 colunas.", "REPORT_WIDTH_INVALID");
+      }
+      const kind = String(req.query.kind || "") || undefined;
+      res.type("text/plain; charset=utf-8")
+        .send(renderShiftReportText(summary, movements, { width, kind }));
       return;
     }
     res.json({ ...summary, movements });
@@ -1111,15 +1225,31 @@ export function registerCashierRoutes(app: Express): void {
       if (key in byMethod) byMethod[key] += Number(m.receivedCents || 0) - Number(m.reversedCents || 0);
     }
     const countedDrawerCents = counted ?? summary.register.closingCents ?? null;
+    const movements = summary.movements || detailedMovements(summary.register.id);
     return {
       kind, registerId: summary.register.id,
       openedAt: summary.register.openedAt, closedAt: summary.register.closedAt,
+      openedBy: summary.register.openedBy ?? summary.openedBy ?? null,
+      closedBy: summary.register.closedBy ?? summary.closedBy ?? null,
+      operatorName: summary.register.openedBy?.name ?? summary.openedBy?.name ?? null,
+      openedByName: summary.register.openedBy?.name ?? summary.openedBy?.name ?? null,
+      closedByName: summary.register.closedBy?.name ?? summary.closedBy?.name ?? null,
       openingAmountCents: summary.register.openingCents,
+      openingBreakdown: summary.register.openingBreakdown ?? summary.openingBreakdown ?? null,
+      countedBreakdown: summary.register.denominationBreakdown ??
+        summary.denominationBreakdown ?? summary.register.countedBreakdown?.denominations ??
+        summary.countedBreakdown?.denominations ?? null,
+      denominationBreakdown: summary.register.denominationBreakdown ??
+        summary.denominationBreakdown ?? null,
       salesCount: summary.sales.count, grossCents: summary.sales.grossCents,
       discountCents: summary.sales.discountCents, netCents: summary.sales.totalCents,
       byMethod,
       sangriaCents: Number(summary.movementsByType?.sangria?.amountCents || 0),
       suprimentoCents: Number(summary.movementsByType?.suprimento?.amountCents || 0),
+      movements,
+      sangrias: movements.filter((m: any) => m.kind === "sangria"),
+      suprimentos: movements.filter((m: any) => m.kind === "suprimento"),
+      movementsByType: summary.movementsByType,
       expectedDrawerCents: summary.expectedCashCents,
       countedDrawerCents,
       differenceCents: countedDrawerCents === null ? null : countedDrawerCents - summary.expectedCashCents,
@@ -1329,7 +1459,18 @@ export function registerCashierRoutes(app: Express): void {
     if (suspended > 0 && req.body?.force !== true) {
       throw conflict(`Há ${suspended} venda(s) suspensa(s) neste caixa. Retome/descarte antes da Redução Z.`, "SUSPENDED_SALES_OPEN");
     }
-    const counted = centsInt(req.body?.countedDrawerCents, "countedDrawerCents");
+    const denominationInput = denominationInputOf(req.body);
+    const denominationsPre = parseDenominationBreakdown(denominationInput, null, "denominationBreakdown");
+    const countedRaw = req.body?.countedDrawerCents ?? req.body?.closingAmountCents ??
+      (req.body?.countedBreakdown && !Array.isArray(req.body.countedBreakdown)
+        ? req.body.countedBreakdown.cash : undefined);
+    const counted = countedRaw === undefined || countedRaw === null
+      ? (denominationsPre ? denominationBreakdownTotalCents(denominationsPre)
+         : centsInt(countedRaw, "countedDrawerCents"))
+      : centsInt(countedRaw, "countedDrawerCents");
+    const denominations = parseDenominationBreakdown(denominationInput, counted, "denominationBreakdown");
+    const countedBreakdown = { cash: counted, denominations };
+    const closedBy = operatorRef(user.id) || { id: user.id, name: user.username ?? null };
     const summary = buildShiftSummary(eid(req), reg.id);
     const expectedCents = summary.expectedCashCents;
     const differenceCents = counted - expectedCents;
@@ -1337,15 +1478,22 @@ export function registerCashierRoutes(app: Express): void {
       "SELECT COALESCE(MAX(sequence),0)+1 FROM cashier_summaries WHERE enterprise_id=? AND terminal_id IS ? AND type='Z'",
       [eid(req), reg.terminal_id]);
     const frontendReport = { ...toShiftReport(summary, "z", counted),
-      closedAt: new Date().toISOString() };
+      closedAt: new Date().toISOString(), closedBy,
+      countedBreakdown, denominationBreakdown: denominations };
     const payload = { ...summary, frontendReport,
+      countedBreakdown, denominationBreakdown: denominations, closedBy,
+      register: { ...summary.register, status: "closed", closedAt: frontendReport.closedAt,
+                  closingCents: counted,
+                  expectedCents, differenceCents, countedBreakdown,
+                  denominationBreakdown: denominations, closedBy, closedByUserId: user.id },
       closing: { countedCents: counted, expectedCents, differenceCents,
-        countedBreakdown: { cash: counted }, closedByUserId: user.id, notes: null, zSequence } };
+        countedBreakdown, denominationBreakdown: denominations,
+        closedBy, closedByUserId: user.id, notes: req.body?.notes ?? null, zSequence } };
     const summaryId = tx(() => {
       localSqlite.run(
         `UPDATE cash_register SET status='closed', closed_at=?, closing_amount=?, expected_amount=?,
-           difference=?, counted_breakdown=?, z_sequence=? WHERE id=? AND status='open'`,
-        [now(), counted, expectedCents, differenceCents, JSON.stringify({ cash: counted }), zSequence, reg.id]);
+           difference=?, counted_breakdown=?, closed_by_user_id=?, z_sequence=? WHERE id=? AND status='open'`,
+        [now(), counted, expectedCents, differenceCents, JSON.stringify(countedBreakdown), user.id, zSequence, reg.id]);
       if (scalar("SELECT changes()") !== 1) throw conflict("Caixa já fechado.", "REGISTER_ALREADY_CLOSED");
       localSqlite.run(
         "INSERT INTO cashier_summaries (enterprise_id, cash_register_id, terminal_id, user_id, type, sequence, payload, idempotency_key, created_at) VALUES (?,?,?,?,'Z',?,?,?,?)",
@@ -1353,7 +1501,9 @@ export function registerCashierRoutes(app: Express): void {
       return lastId();
     });
     mirrorCashierRow("cashier_summaries", summaryId);
-    audit(eid(req), reg.id, user.id, "register_closed_z", { zSequence, counted, expectedCents, differenceCents });
+    queueDurableRow("cash_register", reg.id);
+    audit(eid(req), reg.id, user.id, "register_closed_z",
+      { zSequence, counted, expectedCents, differenceCents, denominations });
     res.json(frontendReport);
   }));
 
@@ -1491,27 +1641,139 @@ function returnStockForSale(sale: any, userId: number): void {
   }
 }
 
-/** Relatório de turno em texto 40 colunas (impressora térmica). */
-export function renderShiftReportText(summary: any, movements: any[] = []): string {
-  const brl = (c: number | null) => c === null || c === undefined ? "--"
-    : (c / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-  const line = (a: string, b: string) => (a.slice(0, 24).padEnd(24) + b.padStart(16)).slice(0, 40);
-  const r = summary.register;
-  const out: string[] = [
-    "=".repeat(40),
-    `CAIXA #${r.id}${r.terminal ? ` - ${r.terminal.code}` : ""}  ${r.operator || ""}`.slice(0, 40),
-    `Abertura: ${r.openedAt || "-"}`,
-    `Status: ${r.status}${r.zSequence ? `  Z-${r.zSequence}` : ""}`,
-    "-".repeat(40),
-    line("Fundo de abertura", brl(r.openingCents)),
-    line(`Vendas (${summary.sales.count})`, brl(summary.sales.totalCents)),
-    line("Bruto", brl(summary.sales.grossCents)),
-    line("Descontos", brl(-summary.sales.discountCents)),
-    line("Ticket medio", brl(summary.sales.averageTicketCents)),
-    line(`Canceladas (${summary.sales.cancelledCount})`, brl(summary.sales.cancelledCents)),
-    "-".repeat(40), "POR METODO",
-  ];
-  for (const m of summary.byMethod) {
+/**
+ * Relatório de turno em texto p/ impressora térmica.
+ * Largura configurável: 32 (58mm), 40 (padrão/compat) ou 48 (80mm) colunas;
+ * outro valor cai p/ 40. `kind`: "open"|"x"|"z"|"close"|"shift-change"
+ * (troca de turno = Z de quem sai + abertura de quem entra; operadores em
+ * summary.closedBy/openedBy ou options.outgoingOperator/incomingOperator).
+ * Inclui operadores, contagens por denominação (notas e moedas separadas,
+ * com subtotais), sangria/suprimento detalhados e diferenças. Texto ASCII
+ * (sem acento) p/ não depender da página de código da térmica.
+ */
+export function renderShiftReportText(
+  summary: any,
+  movements: any[] = [],
+  options: {
+    width?: number; kind?: string;
+    outgoingOperator?: { id?: number; name?: string | null } | null;
+    incomingOperator?: { id?: number; name?: string | null } | null;
+  } = {},
+): string {
+  const width = [32, 40, 48].includes(Number(options.width)) ? Number(options.width) : 40;
+  const r = summary?.register || {};
+  const ascii = (v: any) => String(v ?? "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const brl = (c: number | null | undefined) => c === null || c === undefined ? "--"
+    : (Number(c) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+  const cut = (t: string) => ascii(t).slice(0, width);
+  const center = (t: string) => {
+    const v = cut(t);
+    return " ".repeat(Math.max(0, Math.floor((width - v.length) / 2))) + v;
+  };
+  const line = (a: string, b: string) => {
+    const value = ascii(b);
+    const label = ascii(a).slice(0, Math.max(0, width - value.length - 1));
+    return label + " ".repeat(Math.max(1, width - label.length - value.length)) + value;
+  };
+  const wrap = (t: string, indent = ""): string[] => {
+    const words = ascii(t).split(/\s+/).filter(Boolean);
+    const out: string[] = [];
+    let cur = indent;
+    for (const w of words) {
+      if (cur.trim() && cur.length + 1 + w.length > width) { out.push(cur); cur = indent + w; }
+      else cur = cur.trim() ? `${cur} ${w}` : indent + w;
+      while (cur.length > width) { out.push(cur.slice(0, width)); cur = indent + cur.slice(width); }
+    }
+    if (cur.trim()) out.push(cur);
+    return out;
+  };
+  const fmtDate = (v: any) => {
+    if (!v) return "-";
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) return cut(String(v));
+    try {
+      return new Intl.DateTimeFormat("pt-BR", {
+        timeZone: r.timezone || "America/Sao_Paulo",
+        day: "2-digit", month: "2-digit", year: "numeric",
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+      }).format(d).replace(",", "");
+    } catch { return d.toISOString(); }
+  };
+  const fmtTime = (v: any) => {
+    const d = v ? new Date(v) : null;
+    if (!d || Number.isNaN(d.getTime())) return "--:--";
+    try {
+      return new Intl.DateTimeFormat("pt-BR", {
+        timeZone: r.timezone || "America/Sao_Paulo",
+        hour: "2-digit", minute: "2-digit", hour12: false,
+      }).format(d);
+    } catch { return "--:--"; }
+  };
+  const opLabel = (op: any) => !op ? "-"
+    : ascii(op.name || (op.id ? `#${op.id}` : "-")) + (op.id && op.name ? ` (#${op.id})` : "");
+  const denominationsOf = (raw: any): DenominationCount[] | null => {
+    if (!raw) return null;
+    try { return normalizeDenominationBreakdown(raw?.denominations ?? raw); }
+    catch { return null; }
+  };
+  const openingBreakdown = denominationsOf(r.openingBreakdown ?? summary?.openingBreakdown);
+  const countedBreakdown = denominationsOf(
+    r.denominationBreakdown ?? summary?.denominationBreakdown ??
+    r.countedBreakdown ?? summary?.countedBreakdown ?? summary?.closing?.countedBreakdown);
+
+  const kind = String(options.kind || "").toLowerCase();
+  const isShiftChange = kind === "shift-change" || kind === "shift_change" || kind === "troca-turno";
+  const title = isShiftChange ? "TROCA DE TURNO"
+    : kind === "open" || kind === "abertura" ? "ABERTURA DE CAIXA"
+    : kind === "x" ? "LEITURA X"
+    : kind === "z" || kind === "close" || kind === "fechamento" || r.status === "closed"
+      ? "REDUCAO Z - FECHAMENTO" : "LEITURA X";
+  const openedBy = r.openedBy ?? summary?.openedBy ??
+    (r.operator || r.userId ? { id: r.userId, name: r.operator } : null);
+  const closedBy = r.closedBy ?? summary?.closedBy ?? summary?.closing?.closedBy ?? null;
+  const outgoing = options.outgoingOperator ?? closedBy ?? openedBy;
+  const incoming = options.incomingOperator ?? (isShiftChange ? openedBy : null);
+
+  const out: string[] = ["=".repeat(width), center(title),
+    cut(`CAIXA #${r.id ?? "-"}${r.terminal ? ` - ${r.terminal.code || r.terminal.name || ""}` : ""}`)];
+  if (isShiftChange) {
+    out.push(...wrap(`Sai: ${opLabel(outgoing)}`), ...wrap(`Entra: ${opLabel(incoming)}`));
+  }
+  out.push(...wrap(`Abertura: ${opLabel(openedBy)}`), cut(`  ${fmtDate(r.openedAt)}`));
+  if (closedBy || r.closedAt) {
+    out.push(...wrap(`Fechamento: ${opLabel(closedBy)}`), cut(`  ${fmtDate(r.closedAt)}`));
+  }
+  out.push(cut(`Status: ${r.status || "-"}${r.zSequence ? `  Z-${r.zSequence}` : ""}`));
+
+  const denominationSection = (heading: string, breakdown: DenominationCount[] | null, totalCents: any) => {
+    if (!breakdown?.length) return;
+    out.push("-".repeat(width), cut(heading));
+    for (const [label, kindName] of [["NOTAS", "note"], ["MOEDAS", "coin"]] as const) {
+      const part = breakdown.filter((d) => d.kind === kindName);
+      if (!part.length) continue;
+      out.push(cut(` ${label}`));
+      for (const d of part) {
+        out.push(line(`  ${brl(d.denominationCents)} x ${d.quantity}`, brl(d.amountCents)));
+      }
+      out.push(line(`  Subtotal ${label.toLowerCase()}`,
+        brl(part.reduce((sum, d) => sum + d.amountCents, 0))));
+    }
+    void totalCents;
+    out.push(line("  TOTAL CONTADO", brl(denominationBreakdownTotalCents(breakdown))));
+  };
+
+  out.push("-".repeat(width),
+    line("Fundo de abertura", brl(r.openingCents)));
+  denominationSection("CONTAGEM DE ABERTURA", openingBreakdown, r.openingCents);
+  out.push("-".repeat(width),
+    line(`Vendas (${summary?.sales?.count ?? 0})`, brl(summary?.sales?.totalCents)),
+    line("Bruto", brl(summary?.sales?.grossCents)),
+    line("Descontos", brl(-Number(summary?.sales?.discountCents || 0))),
+    line("Ticket medio", brl(summary?.sales?.averageTicketCents)),
+    line(`Canceladas (${summary?.sales?.cancelledCount ?? 0})`, brl(summary?.sales?.cancelledCents)),
+    "-".repeat(width), "POR METODO");
+  for (const m of summary?.byMethod || []) {
     out.push(line(`${m.label} (${m.count})`, brl(m.receivedCents)));
     if (m.feeCents) out.push(line("  taxas", brl(-m.feeCents)));
     if (m.reversedCents) out.push(line("  estornos", brl(-m.reversedCents)));
@@ -1521,17 +1783,60 @@ export function renderShiftReportText(summary: any, movements: any[] = []): stri
       out.push(line("  diferenca", brl(m.differenceCents)));
     }
   }
-  out.push("-".repeat(40), "MOVIMENTACOES");
-  for (const [type, v] of Object.entries<any>(summary.movementsByType)) {
+
+  const movs = (movements?.length ? movements : summary?.movements || [])
+    .map((m: any) => ({
+      kind: m.kind ?? m.type,
+      amountCents: Number(m.amountCents ?? m.amount_cents ?? 0),
+      drawerDeltaCents: Number(m.drawerDeltaCents ??
+        (Number(m.drawer_sign || 0) * Number(m.amount_cents || 0))),
+      reason: m.reason || "",
+      operator: m.operator?.name ?? m.operator_name ?? null,
+      createdAt: m.createdAt ?? (m.created_at
+        ? new Date(Number(m.created_at) < 1e11 ? Number(m.created_at) * 1000 : Number(m.created_at)).toISOString()
+        : null),
+      status: m.status,
+    }));
+  out.push("-".repeat(width), "MOVIMENTACOES");
+  for (const [type, v] of Object.entries<any>(summary?.movementsByType || {})) {
     if (v.count) out.push(line(`${type} (${v.count})`, brl(v.drawerDeltaCents)));
   }
-  for (const m of movements) {
-    out.push(` ${m.type} ${brl(Number(m.drawer_sign) * Number(m.amount_cents))} ${String(m.reason || "")}`.slice(0, 40));
+  const detailed = movs.filter((m: any) => m.kind === "sangria" || m.kind === "suprimento");
+  if (detailed.length) {
+    out.push(cut(" SANGRIA/SUPRIMENTO DETALHADO"));
+    for (const m of detailed) {
+      out.push(line(` ${fmtTime(m.createdAt)} ${m.kind}`, brl(m.drawerDeltaCents)));
+      const who = [m.operator, m.reason].filter(Boolean).join(" - ");
+      if (who) out.push(...wrap(who, "   "));
+    }
   }
-  out.push("-".repeat(40),
-    line("ESPERADO EM GAVETA", brl(summary.expectedCashCents)),
-    line("Contado", brl(r.closingCents)),
-    line("Diferenca", brl(r.differenceCents)),
-    "=".repeat(40));
-  return out.join("\n");
+  for (const m of movs.filter((x: any) => x.kind !== "sangria" && x.kind !== "suprimento")) {
+    out.push(line(` ${m.kind}`, brl(m.drawerDeltaCents)));
+    if (m.reason) out.push(...wrap(m.reason, "   "));
+  }
+
+  const expected = summary?.expectedCashCents ?? r.expectedCents;
+  const counted = r.closingCents ?? summary?.closing?.countedCents ?? null;
+  const difference = r.differenceCents ?? summary?.closing?.differenceCents ??
+    (counted === null || expected === null || expected === undefined ? null : counted - expected);
+  out.push("-".repeat(width),
+    line("ESPERADO EM GAVETA", brl(expected)),
+    line("Contado", brl(counted)));
+  denominationSection("CONTAGEM DE FECHAMENTO", countedBreakdown, counted);
+  if (difference !== null && difference !== undefined) {
+    const tag = difference > 0 ? " (SOBRA)" : difference < 0 ? " (FALTA)" : " (OK)";
+    out.push(line(`Diferenca${tag}`, brl(difference)));
+  } else {
+    out.push(line("Diferenca", brl(null)));
+  }
+  out.push("-".repeat(width),
+    cut(`Assinatura abertura: ${"_".repeat(Math.max(4, width - 22))}`));
+  if (closedBy || r.closedAt || isShiftChange) {
+    out.push(cut(`Assinatura fechamento: ${"_".repeat(Math.max(4, width - 24))}`));
+  }
+  if (isShiftChange) {
+    out.push(cut(`Assinatura entrada: ${"_".repeat(Math.max(4, width - 21))}`));
+  }
+  out.push("=".repeat(width));
+  return out.map((l) => ascii(l).slice(0, width)).join("\n");
 }

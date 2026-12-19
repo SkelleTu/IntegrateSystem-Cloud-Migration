@@ -22,7 +22,7 @@ const MemoryStore = createMemoryStore(session);
 import { WebSocketServer, WebSocket } from "ws";
 import passport from "passport";
 import { Strategy as LocalStrategy } from "passport-local";
-import { scrypt, randomBytes, timingSafeEqual, createHash } from "crypto";
+import { scrypt, randomBytes, randomUUID, timingSafeEqual, createHash } from "crypto";
 import { promisify } from "util";
 import multer from "multer";
 import path from "path";
@@ -37,6 +37,7 @@ import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
 import { defaultPermissionsForRole, emptyPermissions, hasAnyPermission, isValidPasswordForRole, passwordRuleMessage } from "./account-permissions";
 import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
 import { registerCashierRoutes, validateSaleAgainstConfig } from "./cashier-sqlite";
+import { ensureCashierSchema, normalizeDenominationBreakdown, denominationBreakdownTotalCents } from "./cashier-schema.js";
 import { registerFinanceiroRoutes } from "./financeiro";
 
 const uploadStorage = multer.diskStorage({
@@ -176,6 +177,7 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   if (p.startsWith("/api/terminal")) return "variable_income";
   if (p.startsWith("/api/time-clock") || p.startsWith("/api/auth/register-fingerprint")) return "timeclock";
   if (p.startsWith("/api/fiscal")) return "fiscal";
+  if (p.startsWith("/api/print/")) return null; // auth + permissão na rota
   if (p.startsWith("/api/labels")) return "labels";
   if (p.startsWith("/api/credit-internal/cashier")) return "cashier";
   if (p.startsWith("/api/credit-internal")) return "master";
@@ -623,10 +625,17 @@ export async function registerRoutes(
     }
   });
 
-  // WebSocket for Label System — authenticated device pairing.
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  // WebSocket do AuraPrinter (etiquetas + fila de impressão) — pareamento de
+  // dispositivo autenticado por token (header Authorization: Bearer). O token
+  // nunca é devolvido em nenhuma resposta/status.
+  // maxPayload 2MB: job ESC/POS em base64 (~1,5MB de binário) cabe numa
+  // mensagem só; acima disso o ws fecha a conexão (1009).
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
   let windowsClient: WebSocket | null = null;
   let windowsLastSeenAt: number | null = null;
+  let windowsHelloAt: number | null = null;
+  let windowsPrinters: any[] = [];
+  let windowsCapabilities: any = null;
   const labelsWsToken = String(process.env.AURA_LABELS_WS_TOKEN || "").trim();
 
   function isValidLabelsToken(supplied: string): boolean {
@@ -636,12 +645,103 @@ export async function registerRoutes(
     return expected.length === actual.length && timingSafeEqual(expected, actual);
   }
 
+  // Hello/status nunca expõem segredo: remove chaves token/secret/password
+  // (recursivo, com teto de profundidade/tamanho) do que o dispositivo manda.
+  const sanitizeDeviceValue = (value: any, depth = 0): any => {
+    if (depth > 4) return undefined;
+    if (Array.isArray(value)) return value.slice(0, 50).map((v) => sanitizeDeviceValue(v, depth + 1));
+    if (value && typeof value === "object") {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(value).slice(0, 50)) {
+        if (/(token|secret|password|credential|private.?key)/i.test(k)) continue;
+        const clean = sanitizeDeviceValue(v, depth + 1);
+        if (clean !== undefined) out[k] = clean;
+      }
+      return out;
+    }
+    return typeof value === "string" ? value.slice(0, 500) : value;
+  };
+
+  type PendingPrintJob = {
+    resolve: (ack: any) => void;
+    reject: (err: any) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  const pendingPrintJobs = new Map<string, PendingPrintJob>();
+  const printError = (status: number, code: string, message: string, jobId?: string) =>
+    Object.assign(new Error(message), { status, code, jobId });
+
+  /**
+   * Envia um job ao AuraPrinter e aguarda PRINT_ACK/PRINT_ERROR com o mesmo
+   * jobId. Timeout/desconexão NÃO significa "não imprimiu": o erro carrega o
+   * jobId p/ conferência, e quem chama não deve reenviar automaticamente.
+   */
+  function sendPrintJob(
+    type: "PRINT_JOB" | "PRINT_LABEL",
+    payload: any,
+    timeoutMs = 15_000,
+  ): Promise<{ jobId: string; ack: any }> {
+    const jobId = randomUUID();
+    if (!windowsClient || windowsClient.readyState !== WebSocket.OPEN) {
+      return Promise.reject(printError(503, "PRINTER_OFFLINE", "APP WINDOWS OFFLINE", jobId));
+    }
+    const client = windowsClient;
+    const message = JSON.stringify({ ...(payload && typeof payload === "object" ? payload : {}),
+      type, jobId, payload });
+    if (Buffer.byteLength(message, "utf8") > 2 * 1024 * 1024 - 1024) {
+      return Promise.reject(printError(413, "PRINT_JOB_TOO_LARGE",
+        "Job de impressão acima de 2MB; reduza o payload/base64.", jobId));
+    }
+    const wait = Math.min(60_000, Math.max(1_000, Math.round(timeoutMs) || 15_000));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingPrintJobs.delete(jobId);
+        reject(printError(504, "PRINT_TIMEOUT",
+          "AuraPrinter não confirmou (PRINT_ACK) no prazo; confira a impressora antes de reenviar.", jobId));
+      }, wait);
+      timer.unref?.();
+      pendingPrintJobs.set(jobId, { resolve: (ack) => resolve({ jobId, ack }), reject, timer });
+      try {
+        client.send(message, (err) => {
+          if (!err) return;
+          const pending = pendingPrintJobs.get(jobId);
+          if (pending) {
+            pendingPrintJobs.delete(jobId);
+            clearTimeout(pending.timer);
+            reject(printError(503, "PRINTER_OFFLINE", "Falha ao enviar ao AuraPrinter.", jobId));
+          }
+        });
+      } catch {
+        pendingPrintJobs.delete(jobId);
+        clearTimeout(timer);
+        reject(printError(503, "PRINTER_OFFLINE", "Falha ao enviar ao AuraPrinter.", jobId));
+      }
+    });
+  }
+  const rejectAllPendingPrintJobs = (code: string, message: string) => {
+    for (const [jobId, pending] of pendingPrintJobs) {
+      clearTimeout(pending.timer);
+      pending.reject(printError(503, code, message, jobId));
+    }
+    pendingPrintJobs.clear();
+  };
+  const printStatus = () => ({
+    connected: !!windowsClient && windowsClient.readyState === WebSocket.OPEN,
+    appConnected: !!windowsClient && windowsClient.readyState === WebSocket.OPEN,
+    configured: !!labelsWsToken,
+    lastSeenAt: windowsLastSeenAt,
+    helloAt: windowsHelloAt,
+    printers: windowsPrinters,
+    capabilities: windowsCapabilities,
+    pendingJobs: pendingPrintJobs.size,
+  });
+
   httpServer.on("upgrade", (request, socket, head) => {
     const pathname = String(request.url || "").split("?")[0];
     if (pathname !== "/ws/labels") return;
 
     const authorization = String(request.headers.authorization || "");
-    const suppliedToken = authorization.replace(/^Bearer\\s+/i, "").trim();
+    const suppliedToken = authorization.replace(/^Bearer\s+/i, "").trim();
     if (!labelsWsToken) {
       socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -662,32 +762,87 @@ export async function registerRoutes(
     let registeredWindowsClient = false;
     ws.send(JSON.stringify({ type: "SERVER_HELLO", message: "Conectado ao Aura System" }));
 
+    const applyHello = (data: any) => {
+      windowsPrinters = Array.isArray(data?.printers)
+        ? sanitizeDeviceValue(data.printers) : [];
+      windowsCapabilities = data?.capabilities !== undefined
+        ? sanitizeDeviceValue(data.capabilities) : null;
+      windowsHelloAt = Date.now();
+      windowsLastSeenAt = Date.now();
+    };
+
     ws.on("message", (msg) => {
-      if (registeredWindowsClient) return;
-      try {
-        const data = JSON.parse(msg.toString());
-        if (data?.type !== "WINDOWS_HELLO") {
+      let data: any;
+      try { data = JSON.parse(msg.toString()); }
+      catch {
+        if (!registeredWindowsClient) ws.close(1008, "Mensagem inválida");
+        return; // pós-hello: mensagem ilegível é ignorada, conexão segue
+      }
+      const type = String(data?.type || "");
+      if (!registeredWindowsClient) {
+        if (!["WINDOWS_HELLO", "HELLO", "AURAPRINTER_HELLO"].includes(type)) {
           ws.close(1008, "Handshake obrigatório");
           return;
         }
         registeredWindowsClient = true;
         const previousClient = windowsClient;
-        windowsClient = ws; windowsLastSeenAt=Date.now();
-        const _hb=setInterval(()=>{ if(ws.readyState!==WebSocket.OPEN){clearInterval(_hb);return;} if(windowsLastSeenAt&&Date.now()-windowsLastSeenAt>75000){ws.terminate();clearInterval(_hb);return;} try{ws.ping();}catch{} },30000); _hb.unref?.(); ws.on("pong",()=>{windowsLastSeenAt=Date.now();}); ws.on("close",()=>clearInterval(_hb));
+        windowsClient = ws;
+        applyHello(data);
+        const _hb = setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) { clearInterval(_hb); return; }
+          if (windowsLastSeenAt && Date.now() - windowsLastSeenAt > 75000) {
+            ws.terminate(); clearInterval(_hb); return;
+          }
+          try { ws.ping(); } catch {}
+        }, 30000);
+        _hb.unref?.();
+        ws.on("pong", () => { windowsLastSeenAt = Date.now(); });
+        ws.on("close", () => clearInterval(_hb));
         if (previousClient && previousClient !== ws && previousClient.readyState === WebSocket.OPEN) {
           previousClient.close(4001, "Substituído por uma conexão autenticada mais recente");
+          rejectAllPendingPrintJobs("PRINTER_DISCONNECTED",
+            "AuraPrinter reconectou com job pendente; confira a impressora antes de reenviar.");
         }
         ws.send(JSON.stringify({ type: "HELLO_ACK", message: "Dispositivo autenticado e registrado" }));
-        console.log("Windows Label App authenticated and connected");
-      } catch {
-        ws.close(1008, "Mensagem inválida");
+        console.log("AuraPrinter authenticated and connected",
+          { printers: windowsPrinters.length });
+        return;
       }
+      // Pós-hello: ACK/ERROR da fila, re-hello (impressoras mudaram), ping.
+      windowsLastSeenAt = Date.now();
+      if (["WINDOWS_HELLO", "HELLO", "AURAPRINTER_HELLO"].includes(type)) {
+        if (ws === windowsClient) applyHello(data);
+        ws.send(JSON.stringify({ type: "HELLO_ACK", message: "Dispositivo autenticado e registrado" }));
+        return;
+      }
+      if (type === "PING") { ws.send(JSON.stringify({ type: "PONG" })); return; }
+      if (["PRINT_ACK", "PRINT_JOB_ACK", "PRINT_ERROR", "PRINT_JOB_ERROR"].includes(type)) {
+        const jobId = String(data?.jobId || data?.id || "");
+        const pending = pendingPrintJobs.get(jobId);
+        if (!pending) return; // ACK tardio/desconhecido: nada a confirmar
+        pendingPrintJobs.delete(jobId);
+        clearTimeout(pending.timer);
+        if (type.includes("ERROR")) {
+          pending.reject(printError(502, "PRINT_ERROR",
+            String(data?.message || data?.error || "AuraPrinter recusou/falhou o job.").slice(0, 500),
+            jobId));
+        } else {
+          pending.resolve(sanitizeDeviceValue(data));
+        }
+        return;
+      }
+      // Tipo desconhecido pós-hello: ignora (compat com versões futuras).
     });
 
     ws.on("close", () => {
       if (ws === windowsClient) {
         windowsClient = null;
-        console.log("Windows Label App disconnected");
+        windowsPrinters = [];
+        windowsCapabilities = null;
+        windowsHelloAt = null;
+        rejectAllPendingPrintJobs("PRINTER_DISCONNECTED",
+          "AuraPrinter desconectou com job pendente; confira a impressora antes de reenviar.");
+        console.log("AuraPrinter disconnected");
       }
     });
   });
@@ -892,24 +1047,78 @@ export async function registerRoutes(
     }
   });
 
-  // Label Printing Route
+  // Fila de impressão AuraPrinter + etiquetas (compat).
+  // Permissão: admin/owner, módulo labels ou módulo cashier (operador de
+  // caixa imprime X/Z/recibo sem precisar do módulo de etiquetas).
+  const canPrint = (user: any, action: "create" | "view") =>
+    hasAdminRole(user) || isMasterAccount(user) ||
+    sqlitePermissionAllows(user.permissions || {}, "labels", action) ||
+    sqlitePermissionAllows(user.permissions || {}, "cashier", action);
+  const printRouteError = (res: any, err: any) =>
+    res.status(Number(err?.status) || 500).json({
+      ok: false,
+      error: String(err?.message || "Falha de impressão."),
+      message: String(err?.message || "Falha de impressão."),
+      code: err?.code || "PRINT_FAILED",
+      ...(err?.jobId ? { jobId: err.jobId } : {}),
+    });
+
+  // POST /api/print/jobs — envia PRINT_JOB e só confirma com PRINT_ACK.
+  // Body livre (kind/printer/copies/data|escposBase64|text|html/...): o
+  // contrato do job é do AuraPrinter; aqui validamos forma/tamanho/timeout.
+  app.post("/api/print/jobs", async (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    const user = req.user as any;
+    if (!canPrint(user, "create")) return res.status(403).json({ error: "Acesso negado" });
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return res.status(400).json({ ok: false, error: "Job de impressão deve ser um objeto JSON.",
+        code: "PRINT_JOB_INVALID" });
+    }
+    const { timeoutMs, ...job } = body;
+    if (job.copies !== undefined &&
+        (!Number.isSafeInteger(Number(job.copies)) || Number(job.copies) < 1 || Number(job.copies) > 20)) {
+      return res.status(400).json({ ok: false, error: "copies deve ser inteiro entre 1 e 20.",
+        code: "PRINT_JOB_INVALID" });
+    }
+    for (const field of ["data", "escposBase64", "base64", "rawBase64"]) {
+      const v = (job as any)[field];
+      if (v !== undefined && (typeof v !== "string" || v.length > 2_800_000)) {
+        return res.status(413).json({ ok: false,
+          error: `${field} deve ser base64 de até ~2MB.`, code: "PRINT_JOB_TOO_LARGE" });
+      }
+    }
+    try {
+      const { jobId, ack } = await sendPrintJob("PRINT_JOB", job, Number(timeoutMs) || 15_000);
+      return res.json({ ok: true, status: "PRINTED", ack: true, jobId, printerAck: ack });
+    } catch (err: any) {
+      return printRouteError(res, err);
+    }
+  });
+
+  app.get("/api/print/status", async (req, res) => {
+    if (!req.user) return res.sendStatus(401);
+    const user = req.user as any;
+    if (!canPrint(user, "view")) return res.status(403).json({ error: "Acesso negado" });
+    return res.json(printStatus());
+  });
+
+  // Etiquetas: mesma rota/payload de antes, agora com jobId + ACK.
+  // Resposta de sucesso mantém status "ENVIADO" (compat) e soma jobId/ack.
   app.post("/api/labels/print", async (req, res) => {
     if (!req.user) return res.sendStatus(401);
     const user = req.user as any;
     if (!hasAdminRole(user) && !sqlitePermissionAllows(user.permissions || {}, "labels", "create")) {
       return res.status(403).json({ error: "Acesso negado" });
     }
-
-    if (!windowsClient || windowsClient.readyState !== WebSocket.OPEN) {
-      return res.status(500).json({ error: "APP WINDOWS OFFLINE" });
+    try {
+      const timeoutMs = Number((req.body as any)?.timeoutMs) || 15_000;
+      const { jobId, ack } = await sendPrintJob("PRINT_LABEL", req.body, timeoutMs);
+      return res.json({ status: "ENVIADO", ok: true, ack: true, jobId, printerAck: ack });
+    } catch (err: any) {
+      // Compat: offline segue com a mensagem histórica em `error`.
+      return printRouteError(res, err);
     }
-
-    windowsClient.send(JSON.stringify({
-      type: "PRINT_LABEL",
-      payload: req.body
-    }));
-
-    res.json({ status: "ENVIADO" });
   });
 
   app.get("/api/labels/status", async (req, res) => {
@@ -918,8 +1127,7 @@ export async function registerRoutes(
     if (!hasAdminRole(user) && !sqlitePermissionAllows(user.permissions || {}, "labels", "view")) {
       return res.status(403).json({ error: "Acesso negado" });
     }
-
-    res.json({ appConnected: !!windowsClient && windowsClient.readyState === WebSocket.OPEN, configured: !!labelsWsToken, lastSeenAt: windowsLastSeenAt });
+    return res.json(printStatus());
   });
 
 
@@ -4130,6 +4338,52 @@ export async function registerRoutes(
     return res.status(responseStatus).json(responsePayload);
   });
 
+  // Contagem por denominação nas rotas legadas de caixa: normaliza e valida
+  // a soma; erro vira {status,code,message} p/ o handler responder 400.
+  const legacyDenominations = (body: any, expectedCents: number | null) => {
+    const input = body?.denominationBreakdown ?? body?.countBreakdown ??
+      body?.countedDenominations ?? body?.openingBreakdown ?? body?.openingDenominations ??
+      (Array.isArray(body?.countedBreakdown) ? body.countedBreakdown
+        : body?.countedBreakdown?.denominations);
+    let breakdown: ReturnType<typeof normalizeDenominationBreakdown>;
+    try { breakdown = normalizeDenominationBreakdown(input); }
+    catch (err: any) {
+      throw Object.assign(new Error(`denominationBreakdown: ${err?.message || err}`),
+        { status: 400, code: "DENOMINATION_BREAKDOWN_INVALID" });
+    }
+    if (breakdown && expectedCents !== null &&
+        denominationBreakdownTotalCents(breakdown) !== expectedCents) {
+      throw Object.assign(new Error(
+        `denominationBreakdown: soma das denominações (${denominationBreakdownTotalCents(breakdown)} centavos) difere do valor informado (${expectedCents} centavos).`),
+        { status: 400, code: "DENOMINATION_BREAKDOWN_MISMATCH" });
+    }
+    return breakdown;
+  };
+  const registerOperators = (registerId: number) => {
+    try {
+      ensureCashierSchema();
+      const row = localSqlite.exec(
+        `SELECT r.user_id, r.closed_by_user_id, r.opening_breakdown, r.counted_breakdown,
+                ou.username AS opened_name, cu.username AS closed_name
+           FROM cash_register r
+           LEFT JOIN users ou ON ou.id=r.user_id
+           LEFT JOIN users cu ON cu.id=r.closed_by_user_id
+          WHERE r.id=?`, [registerId])[0]?.values?.[0];
+      if (!row) return {};
+      const parse = (v: any) => { try { return v ? JSON.parse(String(v)) : null; } catch { return null; } };
+      const opening = parse(row[2]);
+      const counted = parse(row[3]);
+      return {
+        openingBreakdown: opening,
+        countedBreakdown: counted,
+        denominationBreakdown: counted?.denominations ?? null,
+        openedBy: row[0] ? { id: Number(row[0]), name: row[4] ?? null } : null,
+        closedBy: row[1] ? { id: Number(row[1]), name: row[5] ?? null } : null,
+        closedByUserId: row[1] ? Number(row[1]) : null,
+      };
+    } catch { return {}; }
+  };
+
   // Cashier API
   app.get("/api/cash-register/open", isAuthenticated, async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
@@ -4139,7 +4393,7 @@ export async function registerRoutes(
     }
     const register = await storage.getOpenCashRegister(user.id);
     if (!register) return res.status(404).json({ message: "No open register" });
-    res.json(register);
+    res.json({ ...register, ...registerOperators(register.id) });
   });
 
   app.post("/api/cash-register/open", isAuthenticated, async (req, res) => {
@@ -4158,7 +4412,14 @@ export async function registerRoutes(
         validatedTimeZone = "America/Sao_Paulo";
       }
 
-      const { enterpriseId: _ignoredEnterpriseId, ...openBody } = req.body || {};
+      const { enterpriseId: _ignoredEnterpriseId, openingBreakdown: _ob,
+        denominationBreakdown: _db, countBreakdown: _cb, ...openBody } = req.body || {};
+      const openingRaw = req.body?.openingAmountCents ?? req.body?.openingAmount;
+      const openingBreakdown = legacyDenominations(req.body,
+        openingRaw === undefined || openingRaw === null ? null : Math.round(Number(openingRaw)));
+      if ((openingRaw === undefined || openingRaw === null) && openingBreakdown) {
+        openBody.openingAmount = denominationBreakdownTotalCents(openingBreakdown);
+      }
       const data = insertCashRegisterSchema.parse({
         ...openBody,
         enterpriseId: Number(user.enterpriseId || 0) || null,
@@ -4169,11 +4430,20 @@ export async function registerRoutes(
         timezone: validatedTimeZone,
       });
       const register = await storage.openCashRegister(data);
+      if (openingBreakdown) {
+        ensureCashierSchema();
+        localSqlite.run("UPDATE cash_register SET opening_breakdown=? WHERE id=?",
+          [JSON.stringify(openingBreakdown), register.id]);
+      }
       queueDurableRow("cash_register", register.id);
       await flushDurableRows(); // write-through Neon antes de responder
       requestDurableCheckpoint("cash-register-open");
-      return res.json(register);
+      return res.json({ ...register, openingBreakdown,
+        openedBy: { id: user.id, name: user.username ?? null }, closedBy: null });
     } catch (err: any) {
+      if (err?.status === 400 && err?.code) {
+        return res.status(400).json({ message: err.message, code: err.code });
+      }
       console.error("[CASH_REGISTER_OPEN] Falha ao abrir caixa:", err);
       return res.status(500).json({
         message: "Não foi possível abrir o caixa. A operação não foi confirmada.",
@@ -4242,17 +4512,45 @@ export async function registerRoutes(
       const register = await storage.getOpenCashRegister(user.id);
       if (!register) return res.status(404).json({ message: "No open register" });
 
-      const rawClosingAmount = Number(req.body.closingAmount);
-      if (!Number.isFinite(rawClosingAmount) || rawClosingAmount < 0) {
-        return res.status(400).json({ message: "Informe um valor de fechamento válido em reais." });
+      // closingAmount legado é em reais; countedDrawerCents/closingAmountCents
+      // e a contagem por denominação são em centavos.
+      const countedCentsRaw = req.body?.countedDrawerCents ?? req.body?.closingAmountCents;
+      let closingAmount: number;
+      if (countedCentsRaw !== undefined && countedCentsRaw !== null) {
+        closingAmount = Number(countedCentsRaw);
+        if (!Number.isSafeInteger(closingAmount) || closingAmount < 0) {
+          return res.status(400).json({ message: "Informe um valor de fechamento válido em centavos." });
+        }
+      } else if (req.body?.closingAmount !== undefined && req.body?.closingAmount !== null) {
+        const rawClosingAmount = Number(req.body.closingAmount);
+        if (!Number.isFinite(rawClosingAmount) || rawClosingAmount < 0) {
+          return res.status(400).json({ message: "Informe um valor de fechamento válido em reais." });
+        }
+        closingAmount = Math.round(rawClosingAmount * 100);
+      } else {
+        const pre = legacyDenominations(req.body, null);
+        if (!pre) {
+          return res.status(400).json({ message: "Informe um valor de fechamento válido em reais." });
+        }
+        closingAmount = denominationBreakdownTotalCents(pre);
       }
-      const closingAmount = Math.round(rawClosingAmount * 100);
+      const denominations = legacyDenominations(req.body, closingAmount);
+      const countedBreakdown = { cash: closingAmount, denominations };
       const updated = await storage.closeCashRegister(register.id, closingAmount);
+      ensureCashierSchema();
+      localSqlite.run(
+        "UPDATE cash_register SET counted_breakdown=?, closed_by_user_id=? WHERE id=?",
+        [JSON.stringify(countedBreakdown), user.id, register.id]);
       queueDurableRow("cash_register", register.id);
       await flushDurableRows();
       requestDurableCheckpoint("cash-register-close");
-      return res.json(updated);
+      return res.json({ ...updated, countedBreakdown,
+        denominationBreakdown: denominations,
+        ...registerOperators(register.id) });
     } catch (err: any) {
+      if (err?.status === 400 && err?.code) {
+        return res.status(400).json({ message: err.message, code: err.code });
+      }
       console.error("[CASH_REGISTER_CLOSE] Falha ao fechar caixa:", err);
       return res.status(500).json({
         message: "Não foi possível fechar o caixa. Confira o histórico antes de tentar novamente.",

@@ -142,6 +142,123 @@ export const DEFAULT_CASHIER_CONFIG: CashierConfig = {
   },
 };
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Contagem de gaveta por denominação (BRL). Forma canônica persistida/retornada:
+//   [{ denominationCents, quantity, amountCents, kind: "note" | "coin" }]
+// ordenada da maior p/ a menor, só quantidades > 0. A entrada é flexível
+// (array de itens, mapa denominação->quantidade, {denominations:[...]},
+// {notes:[...],coins:[...]}); a soma é SEMPRE validada pelo chamador contra
+// o valor de abertura/contado — interpretação errada vira erro, nunca grava.
+// Convenção de entrada: campos *Cents são centavos; denomination/value e
+// chaves de mapa <= 200 são reais (200 = nota de R$ 200; 0.5 = moeda de
+// R$ 0,50); chaves de mapa > 200 são centavos (20000 = R$ 200, 500 = R$ 5).
+// ─────────────────────────────────────────────────────────────────────────────
+export const BRL_DENOMINATIONS_CENTS = [
+  20000, 10000, 5000, 2000, 1000, 500, 200, // notas R$ 200..2
+  100, 50, 25, 10, 5, 1,                    // moedas R$ 1..0,01
+] as const;
+
+export interface DenominationCount {
+  denominationCents: number;
+  quantity: number;
+  amountCents: number;
+  kind: "note" | "coin";
+}
+
+const denomError = (message: string) => {
+  const err = new Error(message) as Error & { code?: string };
+  err.code = "DENOMINATION_BREAKDOWN_INVALID";
+  return err;
+};
+
+function denominationCentsOf(raw: any): number {
+  // "R$ 200,00" / "0,50" -> reais
+  if (typeof raw === "string" && /[R$,.]/.test(raw)) {
+    const n = Number(raw.replace(/R\$/gi, "").trim().replace(/\.(?=\d{3}(\D|$))/g, "").replace(",", "."));
+    if (!Number.isFinite(n)) throw denomError(`Denominação inválida: ${raw}.`);
+    raw = n;
+    const cents = Math.round(raw * 100);
+    if (Math.abs(raw * 100 - cents) > 1e-9) throw denomError(`Denominação inválida: ${raw}.`);
+    return cents;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw denomError(`Denominação inválida: ${raw}.`);
+  // denomination/value "pelados" são reais (200, 0.5); acima de 200, centavos.
+  const cents = n > 200 ? n : Math.round(n * 100);
+  if (!Number.isSafeInteger(cents)) throw denomError(`Denominação inválida: ${raw}.`);
+  return cents;
+}
+
+/**
+ * Normaliza uma contagem por denominação. Retorna null se não informada
+ * (null/undefined); lança Error com code DENOMINATION_BREAKDOWN_INVALID se
+ * malformada ou com denominação fora do BRL. Não valida a soma (o chamador
+ * compara com abertura/contado e decide o erro HTTP).
+ */
+export function normalizeDenominationBreakdown(input: any): DenominationCount[] | null {
+  if (input === null || input === undefined) return null;
+  let items: any[] | null = null;
+  if (Array.isArray(input)) {
+    items = input;
+  } else if (typeof input === "object") {
+    if (Array.isArray(input.denominations)) items = input.denominations;
+    else if (Array.isArray(input.items)) items = input.items;
+    else if (Array.isArray(input.notes) || Array.isArray(input.coins)) {
+      items = [...(input.notes || []), ...(input.coins || [])];
+    } else {
+      // Mapa denominação -> quantidade (ignora chaves de metadado conhecidas).
+      items = Object.entries(input)
+        .filter(([k]) => !["cash", "totalCents", "total"].includes(k))
+        .map(([k, v]) => ({ denomination: k, quantity: v }));
+      if (!items.length) throw denomError("Contagem por denominação vazia.");
+    }
+  }
+  if (!items) throw denomError("Contagem por denominação deve ser lista ou mapa denominação/quantidade.");
+
+  const byDenom = new Map<number, number>();
+  for (const item of items) {
+    if (!item || typeof item !== "object") throw denomError("Item de contagem inválido.");
+    const centsRaw = item.denominationCents ?? item.valueCents ?? item.denomCents ?? item.cents;
+    const reaisRaw = item.denominationReais ?? item.valueReais ?? item.reais;
+    const denominationCents = centsRaw !== undefined && centsRaw !== null
+      ? Number(centsRaw)
+      : reaisRaw !== undefined && reaisRaw !== null
+        ? Math.round(Number(reaisRaw) * 100)
+        : denominationCentsOf(item.denomination ?? item.value ?? item.label);
+    if (!(BRL_DENOMINATIONS_CENTS as readonly number[]).includes(denominationCents)) {
+      throw denomError(`Denominação fora do BRL: ${denominationCents} centavos.`);
+    }
+    let quantity = item.quantity ?? item.count ?? item.qty ?? item.quantidade ?? item.qtd;
+    if (quantity === undefined || quantity === null) {
+      const amount = item.amountCents ?? item.totalCents;
+      if (amount === undefined || amount === null || Number(amount) % denominationCents !== 0) {
+        throw denomError(`Quantidade ausente para a denominação de ${denominationCents} centavos.`);
+      }
+      quantity = Number(amount) / denominationCents;
+    }
+    quantity = Number(quantity);
+    if (!Number.isSafeInteger(quantity) || quantity < 0) {
+      throw denomError(`Quantidade inválida para a denominação de ${denominationCents} centavos.`);
+    }
+    if (quantity > 0) byDenom.set(denominationCents, (byDenom.get(denominationCents) || 0) + quantity);
+  }
+  return [...byDenom.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([denominationCents, quantity]) => ({
+      denominationCents,
+      quantity,
+      amountCents: denominationCents * quantity,
+      kind: denominationCents >= 200 ? "note" as const : "coin" as const,
+    }));
+}
+
+export function denominationBreakdownTotalCents(
+  breakdown: DenominationCount[] | null | undefined,
+): number {
+  return (breakdown || []).reduce((sum, d) => sum + d.amountCents, 0);
+}
+
 /** Taxa de um pagamento, em centavos (arredondamento bancário simples: round). */
 export function paymentFeeCents(method: PaymentMethodConfig | undefined, amountCents: number): number {
   if (!method) return 0;
@@ -293,6 +410,8 @@ const SQLITE_ALTERS: Array<[string, string, string]> = [
   ["cash_register", "terminal_id", "INTEGER"],
   ["cash_register", "expected_amount", "INTEGER"],
   ["cash_register", "counted_breakdown", "TEXT"],
+  ["cash_register", "opening_breakdown", "TEXT"],
+  ["cash_register", "closed_by_user_id", "INTEGER"],
   ["cash_register", "z_sequence", "INTEGER"],
   ["cash_register", "notes", "TEXT"],
   ["cash_register", "reviewed_at", "INTEGER"],
@@ -417,7 +536,8 @@ BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=t) THEN
       FOR c, ty IN SELECT * FROM (VALUES
         ('enterprise_id','BIGINT'),('terminal_id','BIGINT'),('expected_amount','BIGINT'),
-        ('counted_breakdown','JSONB'),('z_sequence','BIGINT'),('notes','TEXT'),
+        ('counted_breakdown','JSONB'),('opening_breakdown','JSONB'),
+        ('closed_by_user_id','BIGINT'),('z_sequence','BIGINT'),('notes','TEXT'),
         ('gross_amount','BIGINT'),('discount_amount','BIGINT DEFAULT 0'),
         ('discount_reason','TEXT'),('discount_authorized_by','BIGINT'),
         ('fee_amount','BIGINT DEFAULT 0'),('net_amount','BIGINT'),('brand','TEXT'),
@@ -456,7 +576,7 @@ export const MIRRORED_TABLES = [
   "cashier_summaries", "suspended_sales", "sale_reversals", "cashier_audit",
 ] as const;
 
-const JSON_COLUMNS = new Set(["peripherals", "config", "payload", "details", "counted_breakdown"]);
+const JSON_COLUMNS = new Set(["peripherals", "config", "payload", "details", "counted_breakdown", "opening_breakdown"]);
 const BOOL_COLUMNS = new Set(["is_active"]);
 const TS_COLUMNS = new Set(["created_at", "updated_at", "resumed_at", "expires_at"]);
 
