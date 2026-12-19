@@ -28,7 +28,7 @@ import { registerCreditInternalRoutes, ensureCreditInternalSchema } from "./cred
 import { registerCreditInternalSqliteRoutes } from "./credit-internal-sqlite";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
-import { registerHibernation, isHibernating, wakeOnEntry } from "./hibernation";
+import { registerHibernation, isHibernating, isInstalledAppRequest, wakeOnEntry } from "./hibernation";
 
 export const app = express();
 export const httpServer = createServer(app);
@@ -142,7 +142,7 @@ app.get("/api/diag/telas", async (_req: Request, res: Response) => {
 app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   // Hibernação: gate antes das rotas (503 curto, sem segurar conexão);
   // liberadas: status/login/logout/user/health p/ mestre acordar.
-  if (appReady && isHibernating() && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
+  if (appReady && isHibernating() && !isInstalledAppRequest(req) && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
     res.setHeader("Retry-After", "3600");
     return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
   }
