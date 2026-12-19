@@ -1,7 +1,7 @@
 import { useLocation } from "wouter";
 const auraLogo = "/aura-system-logo.webp?v=1";
 import {
-  ClipboardList, Landmark, Search, Lock,
+  ClipboardList, Landmark, Search, Lock, Car,
   Clock, Star, Shield, Download, BookOpen, Power,
 } from "lucide-react";
 import { motion } from "framer-motion";
@@ -38,6 +38,10 @@ export default function Home() {
 
   const handleNavigation = (url: string, module: string) => {
     if (!user) { setLocation("/login"); return; }
+    if (module === "mobility" && String(user?.role || "").toLowerCase() !== "owner") {
+      toast({ title: "Acesso Negado", description: "Duzzy Mobility é exclusivo do dono.", variant: "destructive" });
+      return;
+    }
     const legacyAllowed = module === "cashier"
       ? ["admin", "owner", "barber"].includes(String(user?.role || "").toLowerCase())
       : ["admin", "owner"].includes(String(user?.role || "").toLowerCase());
@@ -78,6 +82,8 @@ export default function Home() {
   const isCashierLocked = !canViewModule("cashier", ["admin", "owner", "barber"].includes(String(user?.role || "").toLowerCase()));
   const isFinanceLocked = !canViewModule("finance", ["admin", "owner"].includes(String(user?.role || "").toLowerCase()));
   const isInventoryLocked = !canViewModule("inventory", ["admin", "owner"].includes(String(user?.role || "").toLowerCase()));
+  // Duzzy Mobility é pessoal do dono: só owner (nem admin).
+  const isMobilityLocked = String(user?.role || "").toLowerCase() !== "owner";
 
   return (
     <div className="min-h-screen bg-transparent flex flex-col items-center p-4 md:p-8 lg:p-12 relative overflow-x-hidden font-body max-w-[2560px] mx-auto pt-20 md:pt-28">
@@ -122,13 +128,14 @@ export default function Home() {
           { id: "caixa",      title: "Caixa",      icon: ClipboardList, path: "/caixa",     desc: "Gestão & Vendas",       locked: isCashierLocked,    admin: false, tourId: "card-caixa" },
           { id: "financeiro", title: "Financeiro",  icon: Landmark,      path: "/financeiro", desc: "Controle de Gastos",   locked: isFinanceLocked,   admin: true,  tourId: "card-financeiro" },
           { id: "estoque",    title: "Estoque",     icon: Search,        path: "/inventory",  desc: "Gestão de Mercadorias",locked: isInventoryLocked, admin: true,  tourId: "card-estoque" },
+          { id: "mobility",   title: "Duzzy Mobility", icon: Car,        path: "/duzzy-mobility", desc: "Corridas, combustível e o carro", locked: isMobilityLocked, admin: true, tourId: "card-duzzy-mobility" },
         ].map((item) => (
           <motion.div
             key={item.id}
             data-tour={item.tourId}
             whileHover={item.locked ? {} : { y: -5, scale: 1.02 }}
             whileTap={item.locked ? {} : { scale: 0.98 }}
-            onClick={() => handleNavigation(item.path, item.id === "caixa" ? "cashier" : item.id === "financeiro" ? "finance" : "inventory")}
+            onClick={() => handleNavigation(item.path, item.id === "caixa" ? "cashier" : item.id === "financeiro" ? "finance" : item.id === "mobility" ? "mobility" : "inventory")}
             className={`group relative h-full flex ${item.locked ? "opacity-50 grayscale cursor-not-allowed" : ""}`}
           >
             <div className="absolute -inset-1 bg-gradient-to-b from-primary/10 to-transparent rounded-[1.5rem] blur-xl opacity-0 group-hover:opacity-100 transition duration-500" />

@@ -22,6 +22,7 @@ import {
   Network,
   CreditCard,
   BrainCircuit,
+  Car,
   Database,
   Zap,
   ZapOff,
@@ -145,6 +146,7 @@ export function Navbar() {
       "/admin/account-branches":"account_branches", "/admin/credito-interno":"credit_internal",
       "/renda-variavel":"variable_income",
       "/marketing":"marketing",
+      "/duzzy-mobility":"mobility", "/duzzy-mobility/eletrico":"mobility",
     };
     const grant = user.permissions?.[moduleByUrl[url]] || {};
     const allowed = isMasterAccount || user.masterAccessAuthorized === true || url === "/cart" || grant.view === true || grant.view === "view" || grant.administer === true || grant.access === "full" || grant.access === "view";
@@ -172,6 +174,10 @@ export function Navbar() {
       { title: "Crédito Interno", url: "/admin/credito-interno", icon: CreditCard }] : []),
     ...(["admin", "owner"].includes(String(user.role || "").trim().toLowerCase())
       ? [{ title: "Marketing IA", url: "/marketing", icon: BrainCircuit }]
+      : []),
+    // Duzzy Mobility é pessoal do dono: item só p/ owner.
+    ...(String(user.role || "").trim().toLowerCase() === "owner"
+      ? [{ title: "Duzzy Mobility", url: "/duzzy-mobility", icon: Car }]
       : []),
   ];
 

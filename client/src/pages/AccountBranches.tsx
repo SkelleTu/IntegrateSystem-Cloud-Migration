@@ -8,7 +8,7 @@ type Account = { id:number; username:string; email?:string|null; role:string; en
 const actionLabels:Record<Action,string> = { view:"Visualizar",create:"Criar",edit:"Editar",delete:"Excluir",approve:"Aprovar",administer:"Administrar" };
 type AccessMode = "none" | "view" | "full";
 const accessLabels:Record<AccessMode,string> = { none:"Sem acesso", view:"Somente visualizar", full:"Acesso completo" };
-const moduleLabels:Record<string,string> = { dashboard:"Dashboard",cashier:"Caixa",finance:"Financeiro",reports:"Relatórios",inventory:"Estoque",fiscal:"Fiscal",labels:"Etiquetas",monitoring:"Monitor",timeclock:"Ponto e funcionários",master:"Controle mestre",account_branches:"Ramificação de contas",variable_income:"Renda Variável",settings:"Configurações",marketing:"Marketing" };
+const moduleLabels:Record<string,string> = { dashboard:"Dashboard",cashier:"Caixa",finance:"Financeiro",reports:"Relatórios",inventory:"Estoque",fiscal:"Fiscal",labels:"Etiquetas",monitoring:"Monitor",timeclock:"Ponto e funcionários",master:"Controle mestre",account_branches:"Ramificação de contas",variable_income:"Renda Variável",settings:"Configurações",marketing:"Marketing",mobility:"Duzzy Mobility (só dono)" };
 const roleLabels:Record<string,string> = { barber:"Subordinada",admin:"Administradora",owner:"Master",trader:"Trader — só Renda Variável" };
 const allActions:Action[] = ["view","create","edit","delete","approve","administer"];
 const fmtDate=(v?:string|null,empty="Nunca")=>{if(!v)return empty;const d=new Date(v);return Number.isFinite(d.getTime())&&d.getFullYear()>1970?d.toLocaleString("pt-BR"):empty;};
