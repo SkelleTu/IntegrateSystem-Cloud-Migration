@@ -323,6 +323,10 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // vazio) e conta/baixa commitada no Neon sumia no boot seguinte.
     const { ensureFinanceiroSchema } = await import("./financeiro");
     ensureFinanceiroSchema();
+    // Tabelas do Duzzy Mobility ANTES do merge durável, pelo mesmo motivo:
+    // sem elas o restoreDurableMerge pularia mobility_* commitadas no Neon.
+    const { ensureMobilitySchema } = await import("./mobility");
+    ensureMobilitySchema();
     const { restoreDurableMerge, migrateStockUnitsToGramsOnce } = await import("./durability");
     await restoreDurableMerge();
     // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)

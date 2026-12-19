@@ -31,7 +31,8 @@ import {
   FileText,
   Monitor,
   ShieldCheck,
-  BrainCircuit
+  BrainCircuit,
+  Car
 } from "lucide-react"
 import { useLocation } from "wouter"
 import { useUser } from "@/hooks/use-auth"
@@ -360,6 +361,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
     { title: "Estoque", url: "/inventory", icon: Search, adminOnly: true },
     { title: "Tablet Cliente", url: "/cart", icon: ShoppingCart },
     { title: "Sistema de Etiquetas", url: "/admin/labels", icon: FileText, ownerOnly: true },
+    { title: "Duzzy Mobility", url: "/duzzy-mobility", icon: Car, ownerOnly: true },
   ]
 
   if (!user) return null;
@@ -372,7 +374,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
       "/app": "dashboard", "/ponto": "timeclock", "/caixa": "cashier",
       "/financeiro": "finance", "/fiscal": "fiscal", "/aura-windows": "settings",
       "/relatorios": "reports", "/inventory": "inventory", "/admin/labels": "labels",
-      "/marketing": "marketing",
+      "/marketing": "marketing", "/duzzy-mobility": "mobility",
     };
     const module = routeModules[url];
     const grants = user?.permissions as Record<string, Record<string, boolean>> | undefined;
