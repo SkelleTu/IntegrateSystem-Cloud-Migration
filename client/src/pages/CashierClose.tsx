@@ -15,18 +15,30 @@ import {
   CheckCircle2, 
   AlertCircle,
   Loader2,
-  ChevronRight
+  ChevronRight,
+  Printer,
+  Repeat
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import type { CashRegister } from "@shared/schema";
 import { cashierApi } from "@/features/cashier/cashier-api";
 import { usePlatformStateContext } from "@/components/cashier/PlatformStateProvider";
+import { useAuth } from "@/hooks/use-auth";
+import { DenominationCounter } from "@/components/cashier/DenominationCounter";
+import type { DenominationCount } from "@/features/cashier/types";
+import {
+  buildShiftReportDocument, denominationBreakdown, emptyDenominationCounts,
+  printDocumentWithQueue, resolvePrinterSettings,
+} from "@/lib/print-system";
 
 export default function CashierClose() {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const [closingAmount, setClosingAmount] = useState("");
-  
+  const [closingCounts, setClosingCounts] = useState<DenominationCount[]>(emptyDenominationCounts());
+  const [handover, setHandover] = useState(false);
+  const { user } = useAuth();
+
   const platform = usePlatformStateContext();
   const toleranceCents = platform.state.settings.cashier.closeToleranceCents;
   const { data: register, isLoading: isLoadingRegister, error: registerError } = useQuery<CashRegister | null>({
@@ -50,12 +62,36 @@ export default function CashierClose() {
   const totalCashSales = shiftReport?.byMethod.cash ?? 0;
   const expectedTotal = shiftReport?.expectedDrawerCents ?? (register?.openingAmount || 0);
 
+  const operatorName = String((user as any)?.name || (user as any)?.displayName
+    || user?.username || shiftReport?.operatorName || `Operador ${register?.userId ?? ""}`).trim();
+  const printerSettings = resolvePrinterSettings(platform.state.settings.cashier.printer);
+  const printReport = async (report: any, isHandover: boolean) => {
+    try {
+      const result = await printDocumentWithQueue(buildShiftReportDocument({
+        ...report,
+        countedBreakdown: report.countedBreakdown?.length ? report.countedBreakdown
+          : report.kind === "z" ? denominationBreakdown(closingCounts) : report.countedBreakdown,
+      }, { operatorName, handover: isHandover }), printerSettings, { drawerKick: false });
+      if (result.queued) toast({ title: "Impressão da Z na fila local",
+        description: result.warnings.join(" ") });
+    } catch (e: any) {
+      toast({ title: "Turno fechado, mas não imprimiu a Z",
+        description: String(e?.message || e).slice(0, 240), variant: "destructive" });
+    }
+  };
+
   const closeMutation = useMutation({
-    mutationFn: async (amount: number) => cashierApi.shiftReportZ(Math.round(amount * 100)),
-    onSuccess: () => {
+    mutationFn: async (input: { countedCents: number; isHandover: boolean }) =>
+      cashierApi.shiftReportZ(input.countedCents, denominationBreakdown(closingCounts)),
+    onSuccess: async (report, input) => {
       queryClient.setQueryData(["/api/cash-register/open"], null);
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
-      toast({ title: "Caixa encerrado com sucesso (Redução Z)!" });
+      // Imprime a Z (com contagem) antes de sair; na troca de turno o próximo
+      // operador cai direto na abertura com nova contagem em /caixa.
+      if (printerSettings.autoPrintShiftReport) await printReport(report, input.isHandover);
+      toast({ title: input.isHandover
+        ? "Turno encerrado (Z) — próximo operador pode abrir o caixa"
+        : "Caixa encerrado com sucesso (Redução Z)!" });
       setLocation("/caixa");
     },
     onError: (error: any) => {
@@ -65,10 +101,11 @@ export default function CashierClose() {
     },
   });
 
-  const handleClose = () => {
+  const handleClose = (isHandover = false) => {
     const amount = Number(closingAmount.replace(",", "."));
-    if (isNaN(amount)) return;
-    closeMutation.mutate(amount);
+    if (isNaN(amount) || !closingAmount) return;
+    setHandover(isHandover);
+    closeMutation.mutate({ countedCents: Math.round(amount * 100), isHandover });
   };
 
   if (isLoadingRegister) {
@@ -141,7 +178,7 @@ export default function CashierClose() {
           
           <div className="hidden md:block text-right">
             <p className="text-zinc-500 text-[10px] font-black uppercase tracking-[0.3em]">Operador Atual</p>
-            <p className="text-white font-black italic text-xl uppercase tracking-tighter">ID {register.userId}</p>
+            <p className="text-white font-black italic text-xl uppercase tracking-tighter">{operatorName || `ID ${register.userId}`}</p>
           </div>
         </div>
 
@@ -205,7 +242,10 @@ export default function CashierClose() {
                 inputMode="decimal"
                 placeholder="0,00"
                 value={closingAmount}
-                onChange={(e) => setClosingAmount(e.target.value)}
+                onChange={(e) => {
+                  setClosingAmount(e.target.value);
+                  setClosingCounts(emptyDenominationCounts()); // manual ≠ contagem
+                }}
                 className="bg-zinc-950 border-white/10 text-white text-6xl md:text-8xl h-32 md:h-48 font-black italic tracking-tighter rounded-3xl px-10 focus:border-red-600/50 transition-all text-center shadow-[0_0_50px_rgba(220,38,38,0.05)] focus:shadow-[0_0_80px_rgba(220,38,38,0.15)] placeholder:text-zinc-900"
                 autoFocus
               />
@@ -223,6 +263,15 @@ export default function CashierClose() {
                 Data/Hora: {new Date().toLocaleString('pt-BR')}
               </p>
             </div>
+          </div>
+
+          <div className="max-h-[52vh] overflow-y-auto custom-scrollbar pr-1 text-left">
+            <DenominationCounter title="Contagem de fechamento" value={closingCounts}
+              expectedCents={expectedTotal} disabled={closeMutation.isPending}
+              onChange={(counts, totalCents) => {
+                setClosingCounts(counts);
+                setClosingAmount((totalCents / 100).toFixed(2).replace(".", ","));
+              }} />
           </div>
 
           <AnimatePresence>
@@ -256,9 +305,16 @@ export default function CashierClose() {
           </AnimatePresence>
 
           <div className="flex flex-col gap-4 pt-8">
+            {shiftReport && (
+              <Button size="lg" variant="outline" disabled={closeMutation.isPending}
+                onClick={() => void printReport({ ...shiftReport, kind: "x" }, false)}
+                className="h-14 border-white/15 text-white font-black uppercase italic rounded-2xl">
+                <Printer className="mr-2 h-5 w-5" /> Imprimir Leitura X
+              </Button>
+            )}
             <Button
               size="lg"
-              onClick={handleClose}
+              onClick={() => handleClose(false)}
               disabled={closeMutation.isPending || !closingAmount}
               className="h-20 bg-red-600 hover:bg-white text-white hover:text-black font-black uppercase italic text-2xl rounded-2xl shadow-[0_20px_40px_rgba(220,38,38,0.2)] hover:shadow-none transition-all group"
             >
@@ -269,6 +325,16 @@ export default function CashierClose() {
                   FINALIZAR EXPEDIENTE <ChevronRight className="ml-2 h-8 w-8 group-hover:translate-x-2 transition-transform" />
                 </>
               )}
+            </Button>
+            <Button
+              size="lg" variant="outline"
+              onClick={() => handleClose(true)}
+              disabled={closeMutation.isPending || !closingAmount}
+              className="h-16 border-primary/40 text-primary font-black uppercase italic text-lg rounded-2xl"
+            >
+              {closeMutation.isPending && handover
+                ? <Loader2 className="animate-spin h-7 w-7" />
+                : <><Repeat className="mr-2 h-6 w-6" /> Fechar Z e trocar de turno</>}
             </Button>
             <Button
               variant="ghost"

@@ -28,6 +28,14 @@ import {
 import { useState } from "react";
 import { type Product } from "@shared/schema";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import type { PaperProfileId, PrinterSettings, PrintTransportKind } from "@/features/cashier/types";
+import {
+  PAPER_PROFILE_LIST, buildLabelDocument, loadPrinterSettings,
+  normalizePrinterSettings, printDocumentWithQueue, printTransportAvailability,
+  savePrinterSettings,
+} from "@/lib/print-system";
+
+const LABEL_PRINTER_KEY = "aura:label-printer-settings:v1";
 
 export default function LabelSystem() {
   const { toast } = useToast();
@@ -45,6 +53,14 @@ export default function LabelSystem() {
   });
 
   const [lastPrintTime, setLastPrintTime] = useState<string | null>(null);
+  // Papel/impressora/cópias da etiqueta (persistido à parte do caixa).
+  const [printer, setPrinterState] = useState<PrinterSettings>(() =>
+    loadPrinterSettings(LABEL_PRINTER_KEY)
+    ?? normalizePrinterSettings({ paper: "label-60x40", transport: "aura-printer", copies: 1 }));
+  const setPrinter = (patch: Partial<PrinterSettings>) => {
+    const next = normalizePrinterSettings({ ...printer, ...patch });
+    setPrinterState(next); savePrinterSettings(next, LABEL_PRINTER_KEY);
+  };
 
   const printMutation = useMutation({
     mutationFn: async (labelData: any) => {
@@ -94,7 +110,38 @@ export default function LabelSystem() {
       }
     };
 
-    printMutation.mutate(labelData);
+    // AuraPrinter: fluxo legado /api/labels/print (renderização da etiqueta no
+    // gateway), agora com papel/cópias/impressora; cópias = N jobs iguais.
+    if (printer.transport === "aura-printer") {
+      void (async () => {
+        for (let i = 0; i < printer.copies; i++) {
+          await printMutation.mutateAsync({
+            ...labelData, paper: printer.paper, copies: 1,
+            printerName: printer.target.printerName,
+          }).catch(() => undefined); // erro já vira toast no onError
+        }
+      })();
+      return;
+    }
+    // Demais transportes: documento de etiqueta pelo sistema de impressão.
+    void printDocumentWithQueue(buildLabelDocument({
+      productName: labelData.produto, totalCents: Math.round(total * 100),
+      pricePerKgCents: selectedItem.salePrice || 0,
+      weightKg: pesoLiquido, tareKg: parseFloat(tara) || 0,
+      barcode: labelData.barcode,
+      nutrition: {
+        "Energia (kcal)": labelData.nutricao.energia, "Carbo (g)": labelData.nutricao.carbo,
+        "Proteina (g)": labelData.nutricao.proteina, "Gordura (g)": labelData.nutricao.gordura,
+        "Sodio (mg)": labelData.nutricao.sodio,
+      },
+    }), printer, { drawerKick: false })
+      .then((result) => {
+        setLastPrintTime(new Date().toLocaleTimeString());
+        toast({ title: result.queued ? "Etiqueta na fila local" : "Impressão enviada!",
+          description: result.queued ? result.warnings.join(" ") : undefined });
+      })
+      .catch((err: any) => toast({ title: "Erro na Impressão",
+        description: String(err?.message || err).slice(0, 240), variant: "destructive" }));
   };
 
   return (
@@ -365,9 +412,53 @@ export default function LabelSystem() {
               </div>
             </div>
 
+            <div className="grid grid-cols-3 gap-2">
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase text-zinc-500 tracking-widest pl-1">Papel</label>
+                <select aria-label="Papel da etiqueta" value={printer.paper}
+                  onChange={(e) => setPrinter({ paper: e.target.value as PaperProfileId })}
+                  className="h-11 w-full bg-black border border-white/10 text-white text-xs font-black rounded-xl px-2">
+                  {PAPER_PROFILE_LIST.filter((profile) => profile.kind !== "sheet").map((profile) => (
+                    <option key={profile.id} value={profile.id}>{profile.label}</option>))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase text-zinc-500 tracking-widest pl-1">Impressora</label>
+                <select aria-label="Transporte da etiqueta" value={printer.transport}
+                  onChange={(e) => setPrinter({ transport: e.target.value as PrintTransportKind })}
+                  className="h-11 w-full bg-black border border-white/10 text-white text-xs font-black rounded-xl px-2">
+                  {printTransportAvailability().map((t) => (
+                    <option key={t.kind} value={t.kind} disabled={!t.available}>
+                      {{ browser: "Navegador", pdf: "PDF", "aura-printer": "AuraPrinter",
+                         network: "Rede via AuraPrinter", webusb: "WebUSB",
+                         webbluetooth: "Bluetooth" }[t.kind]}{t.available ? "" : " (indisponível)"}
+                    </option>))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase text-zinc-500 tracking-widest pl-1">Cópias</label>
+                <Input type="number" min={1} max={10} value={printer.copies}
+                  onChange={(e) => setPrinter({ copies: Number(e.target.value) || 1 })}
+                  className="h-11 bg-black border-white/10 text-white text-center font-black rounded-xl" />
+              </div>
+            </div>
+            {(printer.transport === "network" || printer.transport === "aura-printer") && (
+              <div className="grid grid-cols-2 gap-2">
+                <Input placeholder={printer.transport === "network" ? "IP/host da impressora" : "Nome da impressora (opcional)"}
+                  value={printer.transport === "network" ? (printer.target.host ?? "") : (printer.target.printerName ?? "")}
+                  onChange={(e) => setPrinter({ target: { ...printer.target,
+                    ...(printer.transport === "network" ? { host: e.target.value } : { printerName: e.target.value }) } })}
+                  className="h-11 bg-black border-white/10 text-white text-xs font-bold rounded-xl" />
+                <Input type="number" min={1} max={65535} placeholder="Porta (9100)"
+                  value={printer.target.port ?? 9100} disabled={printer.transport !== "network"}
+                  onChange={(e) => setPrinter({ target: { ...printer.target, port: Number(e.target.value) || 9100 } })}
+                  className="h-11 bg-black border-white/10 text-white text-center text-xs font-bold rounded-xl" />
+              </div>
+            )}
+
             <Button
               className="w-full h-16 bg-primary hover:bg-white text-black font-black uppercase italic text-xl rounded-xl shadow-[0_0_20px_rgba(0,229,255,0.3)] transition-all flex gap-3"
-              disabled={!selectedItem || !bruto || printMutation.isPending || !status?.appConnected}
+              disabled={!selectedItem || !bruto || printMutation.isPending || (printer.transport === "aura-printer" && !status?.appConnected)}
               onClick={handlePrint}
             >
               {printMutation.isPending ? <Loader2 className="animate-spin" /> : (

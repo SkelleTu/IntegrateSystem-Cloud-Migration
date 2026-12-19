@@ -10,13 +10,38 @@ import { Loader2, PauseCircle, PlayCircle, Printer, Trash2 } from "lucide-react"
 import { cashierApi } from "@/features/cashier/cashier-api";
 import { centsToInput, discountAmountCents, formatBRL, parseBRLToCents } from "@/features/cashier/money";
 import type {
-  CashierSettings, DiscountDraft, DrawerMovementKind, ShiftReport, SuspendedSale,
+  CashierSettings, DenominationCount, DiscountDraft, DrawerMovementKind,
+  PaperProfileId, PrinterSettings, PrintTransportKind, ShiftReport, SuspendedSale,
 } from "@/features/cashier/types";
+import { DenominationCounter } from "@/components/cashier/DenominationCounter";
+import {
+  PAPER_PROFILE_LIST, buildDrawerMovementReceipt, buildShiftReportDocument,
+  denominationBreakdown, emptyDenominationCounts, normalizePrinterSettings,
+  printDocumentWithQueue, printTransportAvailability, resolvePrinterSettings,
+  type PrintDocument,
+} from "@/lib/print-system";
 
 const shell = "bg-zinc-950 border-white/10 text-white rounded-2xl";
 const titleCls = "uppercase italic font-black tracking-tighter";
 const inputCls = "h-12 bg-black border-white/10 text-white font-black italic rounded-xl focus:border-primary/50";
 const primaryBtn = "h-12 bg-primary text-black font-black uppercase italic rounded-xl";
+
+/** Imprime sem travar o fluxo do caixa: falha enfileirável vira fila local
+ *  com retry; falha local (browser/USB/BLE) avisa e o registro já feito fica. */
+async function printCashierDocument(doc: PrintDocument,
+  printerSettings: PrinterSettings | undefined, drawerKick: boolean,
+  toast: ReturnType<typeof useToast>["toast"]) {
+  try {
+    const result = await printDocumentWithQueue(doc, resolvePrinterSettings(printerSettings),
+      { drawerKick });
+    if (result.queued) {
+      toast({ title: "Impressão na fila local", description: result.warnings.join(" ") });
+    }
+  } catch (e) {
+    toast({ title: "Não foi possível imprimir",
+      description: String((e as Error)?.message || e).slice(0, 240), variant: "destructive" });
+  }
+}
 
 function useErrToast() {
   const { toast } = useToast();
@@ -28,9 +53,10 @@ function useErrToast() {
 }
 
 /* ---------------- Gaveta: abertura manual / sangria / suprimento ---------------- */
-export function DrawerDialog({ kind, open, onOpenChange, requireReason }: {
+export function DrawerDialog({ kind, open, onOpenChange, requireReason, operatorName, printerSettings }: {
   kind: DrawerMovementKind | null; open: boolean;
   onOpenChange: (o: boolean) => void; requireReason: boolean;
+  operatorName?: string; printerSettings?: PrinterSettings;
 }) {
   const { toast } = useToast(); const onError = useErrToast();
   const queryClient = useQueryClient();
@@ -44,10 +70,19 @@ export function DrawerDialog({ kind, open, onOpenChange, requireReason }: {
       if (!cents) throw new Error("Informe um valor válido.");
       return cashierApi.addMovement(kind!, cents, reason.trim());
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/drawer/movements"] });
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
       toast({ title: kind === "sangria" ? "Sangria registrada" : kind === "suprimento" ? "Suprimento registrado" : "Gaveta aberta" });
+      const settings = resolvePrinterSettings(printerSettings);
+      if (kind && settings.autoPrintDrawerMovement) {
+        const movement = data?.movement ?? data;
+        void printCashierDocument(buildDrawerMovementReceipt({
+          kind, amountCents: movement?.amountCents ?? parseBRLToCents(amount) ?? 0,
+          reason: movement?.reason ?? reason.trim(), operatorName,
+          createdAt: movement?.createdAt ?? new Date(),
+        }), printerSettings, settings.drawerKick, toast);
+      }
       onOpenChange(false);
     },
     onError,
@@ -257,26 +292,52 @@ function ReportBody({ report }: { report: ShiftReport }) {
       {report.countedDrawerCents != null && row("Contado", report.countedDrawerCents)}
       {report.differenceCents != null && row("Diferença", report.differenceCents,
         report.differenceCents === 0 ? "text-emerald-400" : "text-red-400")}
+      {(report.operatorName || report.openedByName) && (
+        <div className="flex justify-between"><span className="text-zinc-500">Operador</span>
+          <span>{report.operatorName || report.openedByName}</span></div>)}
+      {report.operators?.map((op, i) => (
+        <div key={`${op.operatorName}-${i}`} className="flex justify-between">
+          <span className="text-zinc-500">{op.operatorName} · {op.salesCount} vendas</span>
+          <span>{formatBRL(op.netCents)}</span></div>))}
+      {report.openingBreakdown?.length ? row("Contagem abertura",
+        report.openingBreakdown.reduce((sum, r) => sum + r.totalCents, 0)) : null}
+      {(report.countedBreakdown?.length || report.closingBreakdown?.length) ? row("Contagem fechamento",
+        (report.countedBreakdown?.length ? report.countedBreakdown : report.closingBreakdown)!
+          .reduce((sum, r) => sum + r.totalCents, 0)) : null}
     </div>
   );
 }
 
-export function ShiftReportDialog({ mode, open, onOpenChange, onClosed }: {
+export function ShiftReportDialog({ mode, open, onOpenChange, onClosed, operatorName, printerSettings }: {
   mode: "x" | "z" | "report" | null; open: boolean;
   onOpenChange: (o: boolean) => void; onClosed?: () => void;
+  operatorName?: string; printerSettings?: PrinterSettings;
 }) {
+  const { toast } = useToast();
   const onError = useErrToast(); const queryClient = useQueryClient();
   const [counted, setCounted] = useState(""); const [zReport, setZReport] = useState<ShiftReport | null>(null);
-  useEffect(() => { if (open) { setCounted(""); setZReport(null); } }, [open, mode]);
+  const [countedCounts, setCountedCounts] = useState<DenominationCount[]>(emptyDenominationCounts());
+  useEffect(() => {
+    if (open) { setCounted(""); setZReport(null); setCountedCounts(emptyDenominationCounts()); }
+  }, [open, mode]);
 
   const { data: xReport, isLoading, error: xError } = useQuery({
     queryKey: ["/api/cash-register/shift-report", "x"], queryFn: cashierApi.shiftReportX,
-    enabled: open && mode !== "z",
+    enabled: open,
   });
   const closeZ = useMutation({
-    mutationFn: () => cashierApi.shiftReportZ(parseBRLToCents(counted) ?? 0),
+    mutationFn: () => cashierApi.shiftReportZ(parseBRLToCents(counted) ?? 0,
+      denominationBreakdown(countedCounts)),
     onSuccess: (report) => {
       setZReport(report);
+      const settings = resolvePrinterSettings(printerSettings);
+      if (settings.autoPrintShiftReport) {
+        void printCashierDocument(buildShiftReportDocument({
+          ...report,
+          countedBreakdown: report.countedBreakdown?.length
+            ? report.countedBreakdown : denominationBreakdown(countedCounts),
+        }, { operatorName }), printerSettings, false, toast);
+      }
       queryClient.setQueryData(["/api/cash-register/open"], null);
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
       queryClient.invalidateQueries({ queryKey: ["/api/cash-registers/history"] });
@@ -289,7 +350,7 @@ export function ShiftReportDialog({ mode, open, onOpenChange, onClosed }: {
     : mode === "z" ? "Redução Z — fechar turno" : "Relatório do turno";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={`${shell} max-w-md`}>
+      <DialogContent className={`${shell} max-w-md max-h-[90vh] overflow-y-auto custom-scrollbar`}>
         <DialogHeader><DialogTitle className={titleCls}>{heading}</DialogTitle></DialogHeader>
         <div className="space-y-4">
           {mode === "x" && <p className="text-[10px] text-zinc-500 font-bold uppercase">Não fecha o caixa; só confere o turno até agora.</p>}
@@ -301,15 +362,26 @@ export function ShiftReportDialog({ mode, open, onOpenChange, onClosed }: {
             <>
               <p className="text-[10px] text-amber-400 font-bold uppercase">
                 A Redução Z encerra o turno e não pode ser desfeita. Conte a gaveta antes de confirmar.</p>
-              <Input autoFocus inputMode="decimal" placeholder="Valor contado na gaveta (R$)"
-                value={counted} onChange={(e) => setCounted(e.target.value)}
+              <DenominationCounter compact title="Contagem do fechamento" value={countedCounts}
+                expectedCents={xReport?.expectedDrawerCents ?? null}
+                onChange={(counts, totalCents) => {
+                  setCountedCounts(counts);
+                  setCounted((totalCents / 100).toFixed(2).replace(".", ","));
+                }} />
+              <Input inputMode="decimal" placeholder="Valor contado na gaveta (R$)"
+                value={counted} onChange={(e) => {
+                  setCounted(e.target.value);
+                  setCountedCounts(emptyDenominationCounts()); // manual ≠ contagem
+                }}
                 className={`${inputCls} text-2xl text-center`} />
             </>
           )}
         </div>
         <DialogFooter className="gap-2">
           {report && (
-            <Button variant="outline" className="rounded-xl border-white/10" onClick={() => window.print()}>
+            <Button variant="outline" className="rounded-xl border-white/10" onClick={() =>
+              void printCashierDocument(buildShiftReportDocument(report, { operatorName }),
+                printerSettings, false, toast)}>
               <Printer className="h-4 w-4 mr-2" /> Imprimir</Button>
           )}
           {mode === "z" && !zReport ? (
@@ -332,7 +404,20 @@ export function CashierSettingsDialog({ open, onOpenChange, settings, onSave }: 
   settings: CashierSettings; onSave: (s: CashierSettings) => void;
 }) {
   const [draft, setDraft] = useState(settings);
-  useEffect(() => { if (open) setDraft(settings); }, [open, settings]);
+  useEffect(() => {
+    if (open) setDraft({ ...settings, printer: normalizePrinterSettings(settings.printer) });
+  }, [open, settings]);
+  const printer = normalizePrinterSettings(draft.printer);
+  const setPrinter = (patch: Partial<PrinterSettings>) =>
+    setDraft({ ...draft, printer: normalizePrinterSettings({ ...printer, ...patch }) });
+  const printerToggle = (key: "drawerKick" | "cut" | "autoPrintOpening"
+      | "autoPrintShiftReport" | "autoPrintDrawerMovement", label: string) => (
+    <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
+      <Label className="text-[11px] font-black uppercase">{label}</Label>
+      <Switch checked={!!printer[key]} onCheckedChange={(v) => setPrinter({ [key]: v })} />
+    </div>
+  );
+  const selectCls = "h-12 w-full bg-black border border-white/10 text-white font-black italic rounded-xl px-3";
   const toggle = (key: keyof CashierSettings, label: string) => (
     <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
       <Label className="text-[11px] font-black uppercase">{label}</Label>
@@ -372,6 +457,61 @@ export function CashierSettingsDialog({ open, onOpenChange, settings, onSave }: 
           {toggle("printReceiptOnSale", "Imprimir comprovante ao vender")}
           {toggle("openDrawerOnCashSale", "Abrir gaveta em venda em dinheiro")}
           {toggle("confirmBeforeClearCart", "Confirmar antes de limpar carrinho")}
+
+          <p className="pt-2 text-[10px] font-black uppercase tracking-widest text-zinc-500">
+            Impressão (abertura, X/Z, sangria, etiquetas)
+          </p>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Papel</Label>
+              <select aria-label="Papel" className={selectCls} value={printer.paper}
+                onChange={(e) => setPrinter({ paper: e.target.value as PaperProfileId })}>
+                {PAPER_PROFILE_LIST.map((profile) => (
+                  <option key={profile.id} value={profile.id}>{profile.label}</option>))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Transporte</Label>
+              <select aria-label="Transporte de impressão" className={selectCls} value={printer.transport}
+                onChange={(e) => setPrinter({ transport: e.target.value as PrintTransportKind })}>
+                {printTransportAvailability().map((t) => (
+                  <option key={t.kind} value={t.kind} disabled={!t.available}>
+                    {{ browser: "Navegador", pdf: "PDF (diálogo)", "aura-printer": "AuraPrinter",
+                       network: "Rede via AuraPrinter", webusb: "WebUSB ESC/POS",
+                       webbluetooth: "WebBluetooth ESC/POS" }[t.kind]}
+                    {t.available ? "" : " (indisponível)"}
+                  </option>))}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Cópias</Label>
+              <Input type="number" min={1} max={10} value={printer.copies} className={inputCls}
+                onChange={(e) => setPrinter({ copies: Number(e.target.value) || 1 })} />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Impressora (nome)</Label>
+              <Input placeholder="Padrão do AuraPrinter" className={inputCls}
+                value={printer.target.printerName ?? ""}
+                onChange={(e) => setPrinter({ target: { ...printer.target, printerName: e.target.value } })} />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Rede: host/IP</Label>
+              <Input placeholder="192.168.0.50" className={inputCls}
+                value={printer.target.host ?? ""}
+                onChange={(e) => setPrinter({ target: { ...printer.target, host: e.target.value } })} />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[10px] uppercase tracking-widest text-zinc-500">Rede: porta</Label>
+              <Input type="number" min={1} max={65535} className={inputCls}
+                value={printer.target.port ?? 9100}
+                onChange={(e) => setPrinter({ target: { ...printer.target, port: Number(e.target.value) || 9100 } })} />
+            </div>
+          </div>
+          {printerToggle("autoPrintOpening", "Imprimir abertura de caixa")}
+          {printerToggle("autoPrintShiftReport", "Imprimir Redução Z ao fechar")}
+          {printerToggle("autoPrintDrawerMovement", "Imprimir sangria/suprimento/gaveta")}
+          {printerToggle("drawerKick", "Pulso ESC/POS na gaveta")}
+          {printerToggle("cut", "Cortar papel ao fim (térmica)")}
         </div>
         <DialogFooter>
           <Button variant="outline" className="rounded-xl border-white/10" onClick={() => onOpenChange(false)}>Cancelar</Button>

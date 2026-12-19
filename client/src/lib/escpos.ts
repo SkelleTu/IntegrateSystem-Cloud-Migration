@@ -24,11 +24,27 @@ const CMD = {
   // Corte
   CUT_FULL:     [GS,  0x56, 0x00],   // corte total
   CUT_PARTIAL:  [GS,  0x56, 0x01],   // corte parcial (mais seguro)
+  // Gaveta: ESC p m t1 t2 (pulso no pino m; t em unidades de 2ms)
+  DRAWER_KICK:  [ESC, 0x70],         // + pin, onTime, offTime
+  UNDERLINE_ON: [ESC, 0x2d, 0x01],
+  UNDERLINE_OFF:[ESC, 0x2d, 0x00],
+  DOUBLE_SIZE:  [GS,  0x21, 0x11],   // largura+altura 2x
 };
 
 // ─── Larguras por papel ───────────────────────────────────────────────────────
-const COL_58MM = 32;
-const COL_80MM = 48;
+export const COL_58MM = 32;
+export const COL_80MM = 48;
+
+/** Colunas ESC/POS (fonte A) p/ largura térmica. Aceita "58mm"/"80mm"/58/80/
+ *  "thermal58"/"thermal80"; desconhecido cai p/ 58mm (menor = nunca estoura). */
+export function columnsForPaperWidth(width: unknown): number {
+  const s = String(width ?? "").toLowerCase();
+  if (s.includes("80")) return COL_80MM;
+  return COL_58MM;
+}
+export function paperWidthMm(width: unknown): 58 | 80 {
+  return columnsForPaperWidth(width) === COL_80MM ? 80 : 58;
+}
 
 // ─── Helpers de formatação ────────────────────────────────────────────────────
 function pad(str: string, len: number, right = false): string {
@@ -90,6 +106,11 @@ function fmtMethod(method: string): string {
   return map[method] || method;
 }
 
+/** Aliases públicos dos helpers genéricos (reuso fora do DANFE). */
+export { pad as padEscPosText, line as separatorLine, cols2 as twoColumns,
+  wrap as wrapEscPosText, brl as formatBRLCents, fmtDate as formatPrintDateTime,
+  fmtMethod as formatPaymentMethod };
+
 // ─── QR Code nativo ESC/POS (GS ( k) ─────────────────────────────────────────
 function buildQRCode(url: string): number[] {
   const enc = new TextEncoder();
@@ -113,18 +134,150 @@ function buildQRCode(url: string): number[] {
   ];
 }
 
+/* ─── ESC/POS genérico (qualquer documento, não só DANFE) ────────────────────
+   Linha lógica: texto + alinhamento/negrito/tamanho. Marcadores legados
+   "__CENTER__" etc. continuam aceitos em textLinesToEscPosBytes. */
+export interface EscPosLine {
+  text: string;
+  align?: "left" | "center" | "right";
+  bold?: boolean;
+  size?: "normal" | "double-height" | "double";
+  underline?: boolean;
+}
+export interface EscPosOptions {
+  columns?: number;
+  cut?: boolean;              // padrão true
+  cutPartial?: boolean;       // padrão true
+  feedLines?: number;         // avanço antes do corte (padrão 3)
+  drawerKick?: boolean;
+  drawerPin?: 0 | 1;
+  transliterate?: boolean;    // padrão true: térmica sem codepage PT quebra acento
+}
+
+/** Remove diacríticos e troca símbolos comuns por ASCII seguro p/ térmica. */
+export function transliterateForThermal(text: string): string {
+  return String(text)
+    .replace(/[–—]/g, "-").replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
+    .normalize("NFD").replace(/[̀-ͯ]/g, "")
+    .replace(/[^\x09\x0a\x20-\x7e]/g, "?");
+}
+
+/** Pulso de abertura da gaveta: ESC p pin on off (25×2ms ligado, 250×2ms desligado). */
+export function drawerKickBytes(pin: 0 | 1 = 0, onTime = 25, offTime = 250): Uint8Array {
+  return new Uint8Array([...CMD.DRAWER_KICK, pin === 1 ? 1 : 0,
+    Math.max(0, Math.min(255, onTime)), Math.max(0, Math.min(255, offTime))]);
+}
+
+export class EscPosBuilder {
+  private bytes: number[] = [...CMD.INIT];
+  private enc = new TextEncoder();
+  private opts: EscPosOptions;
+  constructor(opts: EscPosOptions = {}) { this.opts = opts; }
+  private push(...b: number[]) { this.bytes.push(...b); return this; }
+  align(a: "left" | "center" | "right") {
+    return this.push(...(a === "center" ? CMD.CENTER : a === "right" ? CMD.RIGHT : CMD.LEFT));
+  }
+  bold(on = true) { return this.push(...(on ? CMD.BOLD_ON : CMD.BOLD_OFF)); }
+  size(s: EscPosLine["size"]) {
+    return this.push(...(s === "double" ? CMD.DOUBLE_SIZE
+      : s === "double-height" ? CMD.DOUBLE_HEIGHT : CMD.NORMAL_SIZE));
+  }
+  text(t: string) {
+    const s = this.opts.transliterate === false ? String(t) : transliterateForThermal(t);
+    return this.push(...Array.from(this.enc.encode(s)));
+  }
+  line(t = "") { this.text(t); return this.push(...CMD.LF); }
+  feed(n = 1) { for (let i = 0; i < n; i++) this.push(...CMD.LF); return this; }
+  separator(cols = this.opts.columns ?? COL_58MM) { return this.line(line(cols)); }
+  twoColumns(left: string, right: string, cols = this.opts.columns ?? COL_58MM) {
+    return this.line(cols2(left, right, cols));
+  }
+  wrapped(t: string, cols = this.opts.columns ?? COL_58MM) {
+    wrap(t, cols).forEach((l) => this.line(l)); return this;
+  }
+  qrCode(url: string) { this.align("center"); this.push(...buildQRCode(url)); return this.feed(1); }
+  drawerKick(pin: 0 | 1 = this.opts.drawerPin ?? 0) {
+    return this.push(...Array.from(drawerKickBytes(pin)));
+  }
+  cut(partial = this.opts.cutPartial !== false) {
+    return this.push(...(partial ? CMD.CUT_PARTIAL : CMD.CUT_FULL));
+  }
+  raw(b: Uint8Array | number[]) { return this.push(...Array.from(b)); }
+  build(): Uint8Array { return new Uint8Array(this.bytes); }
+}
+
+/** Converte linhas lógicas (ou marcadores legados) em bytes ESC/POS completos. */
+export function escPosLinesToBytes(lines: Array<EscPosLine | string>, opts: EscPosOptions = {}): Uint8Array {
+  const b = new EscPosBuilder(opts);
+  if (opts.drawerKick) b.drawerKick();
+  for (const l of lines) {
+    if (typeof l === "string") {
+      if (l === "__CENTER__") { b.align("center"); continue; }
+      if (l === "__LEFT__") { b.align("left"); continue; }
+      if (l === "__RIGHT__") { b.align("right"); continue; }
+      if (l === "__BOLD_ON__") { b.bold(true); continue; }
+      if (l === "__BOLD_OFF__") { b.bold(false); continue; }
+      if (l.startsWith("__QR:") && l.endsWith("__")) { b.qrCode(l.slice(5, -2)); continue; }
+      b.line(l); continue;
+    }
+    b.align(l.align ?? "left");
+    if (l.bold) b.bold(true);
+    if (l.size && l.size !== "normal") b.size(l.size);
+    if (l.underline) b.raw(CMD.UNDERLINE_ON);
+    b.line(l.text);
+    if (l.underline) b.raw(CMD.UNDERLINE_OFF);
+    if (l.size && l.size !== "normal") b.size("normal");
+    if (l.bold) b.bold(false);
+  }
+  b.feed(opts.feedLines ?? 3);
+  if (opts.cut !== false) b.cut();
+  return b.build();
+}
+
+/** Texto puro (linhas já formatadas) → ESC/POS. */
+export function textToEscPosBytes(text: string, opts: EscPosOptions = {}): Uint8Array {
+  return escPosLinesToBytes(String(text).split("\n"), opts);
+}
+
+/** Envia bytes ESC/POS via WebUSB (picker exige gesto). Lança se indisponível/falhar. */
+export async function sendEscPosViaWebUsb(bytes: Uint8Array): Promise<{ productName?: string }> {
+  const nav = navigator as any;
+  if (!nav?.usb) throw new Error("WebUSB indisponível neste navegador.");
+  const device = await nav.usb.requestDevice({ filters: [] });
+  await device.open();
+  try {
+    if (device.configuration === null) await device.selectConfiguration(1);
+    let lastErr: unknown = null;
+    for (let iface = 0; iface <= 2; iface++) {
+      try {
+        await device.claimInterface(iface);
+        const alt = device.configuration?.interfaces[iface]?.alternates[0];
+        const endpoint = alt?.endpoints?.find((e: any) => e.direction === "out");
+        if (!endpoint) continue;
+        for (let off = 0; off < bytes.length; off += 64) {
+          await device.transferOut(endpoint.endpointNumber, bytes.slice(off, off + 64));
+        }
+        return { productName: device.productName };
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("Nenhuma interface USB de saída na impressora.");
+  } finally {
+    try { await device.close(); } catch { /* já fechado */ }
+  }
+}
+
 // ─── Chave de Acesso formatada (grupos de 4) ──────────────────────────────────
-function fmtChave(chave: string): string[] {
+function fmtChave(chave: string, cols: number = COL_58MM): string[] {
   // 44 dígitos → 11 grupos de 4
   const groups: string[] = [];
   for (let i = 0; i < chave.length; i += 4) {
     groups.push(chave.substring(i, i + 4));
   }
-  // Divide em linhas de no máximo 32 chars (58mm)
+  // Divide em linhas de no máximo `cols` chars (largura real do papel)
   const lines: string[] = [];
   let cur = "";
   for (const g of groups) {
-    if ((cur + " " + g).trim().length <= COL_58MM) {
+    if ((cur + " " + g).trim().length <= cols) {
       cur = (cur + " " + g).trim();
     } else {
       if (cur) lines.push(cur);
@@ -136,8 +289,8 @@ function fmtChave(chave: string): string[] {
 }
 
 // ─── Monta o conteúdo textual do recibo ──────────────────────────────────────
-function buildReceiptLines(nfceData: any, saleData: any, settings: any): string[] {
-  const cols = settings.printerWidth === "80mm" ? COL_80MM : COL_58MM;
+export function buildReceiptLines(nfceData: any, saleData: any, settings: any): string[] {
+  const cols = columnsForPaperWidth(settings?.printerWidth ?? settings?.paper);
   const sep = line(cols);
   const L: string[] = [];
 
@@ -246,7 +399,7 @@ function buildReceiptLines(nfceData: any, saleData: any, settings: any): string[
   const chave = nfceData?.chaveAcesso || "";
   if (chave) {
     L.push("Consulte pela Chave de Acesso:");
-    fmtChave(chave).forEach((cl) => L.push(cl));
+    fmtChave(chave, cols).forEach((cl) => L.push(cl));
     L.push("");
   }
 
@@ -290,74 +443,32 @@ function buildReceiptLines(nfceData: any, saleData: any, settings: any): string[
 }
 
 // ─── Converte linhas + marcadores em bytes ESC/POS ────────────────────────────
-function linesToBytes(lines: string[]): Uint8Array {
-  const enc = new TextEncoder();
-  let bytes: number[] = [...CMD.INIT];
-
-  // Começa centralizado para o cabeçalho
-  bytes.push(...CMD.CENTER);
-
-  for (const l of lines) {
-    if (l === "__CENTER__") { bytes.push(...CMD.CENTER); continue; }
-    if (l === "__LEFT__")   { bytes.push(...CMD.LEFT);   continue; }
-    if (l === "__RIGHT__")  { bytes.push(...CMD.RIGHT);  continue; }
-    if (l === "__BOLD_ON__")  { bytes.push(...CMD.BOLD_ON);  continue; }
-    if (l === "__BOLD_OFF__") { bytes.push(...CMD.BOLD_OFF); continue; }
-    if (l.startsWith("__QR:") && l.endsWith("__")) {
-      const url = l.slice(5, -2);
-      bytes.push(...CMD.CENTER);
-      bytes.push(...buildQRCode(url));
-      bytes.push(...CMD.LF);
-      continue;
-    }
-    // Linha de texto normal
-    bytes.push(...Array.from(enc.encode(l)));
-    bytes.push(...CMD.LF);
-  }
-
-  // Corte parcial + espaço extra antes do corte
-  bytes.push(...CMD.LF, ...CMD.LF, ...CMD.LF);
-  bytes.push(...CMD.CUT_PARTIAL);
-
-  return new Uint8Array(bytes);
+export function linesToBytes(lines: string[], opts: EscPosOptions = {}): Uint8Array {
+  // Cabeçalho do DANFE começa centralizado (marcadores ajustam depois).
+  return escPosLinesToBytes(["__CENTER__", ...lines], opts);
 }
 
-// ─── Função de fallback: impressão via window.print() ─────────────────────────
-function printViaWindow(nfceData: any, saleData: any, settings: any): void {
-  const cols = 32;
-  const lines = buildReceiptLines(nfceData, saleData, settings);
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
 
-  // Filtra marcadores para texto puro
+// ─── Fallback: impressão via window.print() na LARGURA REAL do papel ─────────
+// (antes fixo em 58mm/32 colunas mesmo com printerWidth=80mm — corrigido.)
+export function printViaWindow(nfceData: any, saleData: any, settings: any): void {
+  const mm = paperWidthMm(settings?.printerWidth ?? settings?.paper);
+  const lines = buildReceiptLines(nfceData, saleData, settings);
   const plainLines = lines.filter(
-    (l) =>
-      !l.startsWith("__") ||
-      (l.startsWith("__QR:") && l.endsWith("__"))
-  ).map((l) => {
-    if (l.startsWith("__QR:") && l.endsWith("__")) {
-      return `[QR Code: ${l.slice(5, -2).substring(0, 40)}...]`;
-    }
-    return l;
-  });
+    (l) => !l.startsWith("__") || (l.startsWith("__QR:") && l.endsWith("__"))
+  ).map((l) => (l.startsWith("__QR:") && l.endsWith("__"))
+    ? `[QR Code: ${l.slice(5, -2).substring(0, 40)}...]` : l);
 
   const htmlContent = `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <title>DANFE NFC-e</title>
-  <style>
-    @media print { @page { margin: 0; size: 58mm auto; } }
-    body {
-      font-family: 'Courier New', monospace;
-      font-size: 10px;
-      width: 58mm;
-      margin: 0;
-      padding: 2mm;
-      white-space: pre;
-    }
-  </style>
-</head>
-<body>${plainLines.join("\n")}</body>
-</html>`;
+<html><head><meta charset="UTF-8"><title>DANFE NFC-e</title><style>
+@media print { @page { margin: 0; size: ${mm}mm auto; } }
+body { font-family: 'Courier New', monospace; font-size: ${mm === 80 ? 12 : 10}px;
+  width: ${mm}mm; margin: 0; padding: 2mm; white-space: pre; }
+</style></head><body>${escapeHtml(plainLines.join("\n"))}</body></html>`;
 
   const win = window.open("", "_blank", "width=300,height=600");
   if (win) {
@@ -367,62 +478,24 @@ function printViaWindow(nfceData: any, saleData: any, settings: any): void {
   }
 }
 
-// ─── Função principal: tenta WebUSB, cai para window.print() ─────────────────
+// ─── Principal: tenta WebUSB, cai para window.print() ─────────────────────────
 export async function printNFCe(
-  nfceData: any,
-  saleData: any,
-  settings: any
+  nfceData: any, saleData: any, settings: any,
 ): Promise<{ success: boolean; method: "usb" | "window" }> {
-
-  const receiptLines = buildReceiptLines(nfceData, saleData, settings);
-  const receiptBytes = linesToBytes(receiptLines);
-
-  // Tenta WebUSB (declaração de tipo para API experimental)
+  const cols = columnsForPaperWidth(settings?.printerWidth ?? settings?.paper);
+  const receiptBytes = linesToBytes(buildReceiptLines(nfceData, saleData, settings), { columns: cols });
   const nav = navigator as any;
   if (nav?.usb) {
     try {
-      const device = await nav.usb.requestDevice({ filters: [] });
-      console.log("[PRINT] Impressora selecionada:", device.productName);
-
-      await device.open();
-      if (device.configuration === null) await device.selectConfiguration(1);
-
-      // Tenta as interfaces disponíveis (0, 1, 2)
-      let claimed = false;
-      for (let iface = 0; iface <= 2 && !claimed; iface++) {
-        try {
-          await device.claimInterface(iface);
-          claimed = true;
-
-          // Encontra endpoint de saída
-          const alt = device.configuration?.interfaces[iface]?.alternates[0];
-          const endpoint = alt?.endpoints?.find((e: any) => e.direction === "out");
-
-          if (endpoint) {
-            // Envia em blocos de 64 bytes (compatibilidade USB)
-            const CHUNK = 64;
-            for (let offset = 0; offset < receiptBytes.length; offset += CHUNK) {
-              const chunk = receiptBytes.slice(offset, offset + CHUNK);
-              await device.transferOut(endpoint.endpointNumber, chunk);
-            }
-            console.log("[PRINT] ✅ Impressão USB concluída");
-            await device.close();
-            return { success: true, method: "usb" };
-          }
-        } catch (_e) {
-          // Tenta próxima interface
-        }
-      }
-
-      await device.close();
+      const { productName } = await sendEscPosViaWebUsb(receiptBytes);
+      console.log("[PRINT] Impressão USB concluída:", productName);
+      return { success: true, method: "usb" };
     } catch (usbErr: any) {
-      if (usbErr.name !== "NotFoundError") {
-        console.warn("[PRINT] USB falhou, usando window.print():", usbErr.message);
+      if (usbErr?.name !== "NotFoundError") {
+        console.warn("[PRINT] USB falhou, usando window.print():", usbErr?.message);
       }
     }
   }
-
-  // Fallback: janela de impressão do navegador
   printViaWindow(nfceData, saleData, settings);
   return { success: true, method: "window" };
 }
