@@ -7,6 +7,20 @@ const HOLD_KEY = "aura-hibernate-hold";
 const EVENT = "aura:hibernation";
 type HibDetail = { hibernating: boolean; epoch?: string };
 function emit(detail: HibDetail) { window.dispatchEvent(new CustomEvent<HibDetail>(EVENT, { detail })); }
+// APP INSTALADO NUNCA ACORDA A WEB (Victor 19/12/2026): entrou no app
+// com conta de funcionária e apareceu "acordar a Aura web" — errado. O
+// instalável (PWA standalone / Electron) roda no aparelho, independente
+// da web hibernando; sincroniza em silêncio quando houver servidor.
+// Nada de overlay, botão ACORDAR/HIBERNAR nem ping de atividade no app,
+// para nenhuma conta — subordinada então, jamais.
+export function isInstalledApp(): boolean {
+  try {
+    if (window.matchMedia("(display-mode: standalone)").matches) return true;
+    if ((window.navigator as { standalone?: boolean }).standalone === true) return true;
+    if (/Electron/i.test(window.navigator.userAgent || "")) return true;
+  } catch {}
+  return false;
+}
 function navigationType(): string {
   try { return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "navigate"; } catch { return "navigate"; }
 }
@@ -14,6 +28,7 @@ function navigationType(): string {
 export function useHibernating() {
   const [hibernating, setHibernating] = useState(false);
   useEffect(() => {
+    if (isInstalledApp()) return; // app: estado da web não interessa
     // Uma consulta só, sem polling: hibernando não pode acordar a instância.
     fetch("/api/hibernation").then((r) => r.json())
       .then((d) => setHibernating(Boolean(d.hibernating))).catch(() => {});
@@ -62,7 +77,7 @@ export function HibernationButton() {
   const [pending, setPending] = useState(false);
   const isMaster = String((user as any)?.role || "").toLowerCase() === "owner" ||
     String((user as any)?.username || "").toLowerCase() === "skelletu";
-  if (!isMaster) return null;
+  if (isInstalledApp() || !isMaster) return null;
   return (
     <button type="button" disabled={pending}
       onClick={() => { setPending(true); void setHibernation(!hibernating).catch(() => {}).finally(() => setPending(false)); }}
@@ -84,6 +99,7 @@ function useRealActivity(onIdleCheck: () => void) {
   const lastPing = useRef(0);
   const idleTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
+    if (isInstalledApp()) return; // app não mantém a web acordada nem hiberna
     const ping = () => {
       const now = Date.now();
       if (now - lastPing.current < 20_000) return;
@@ -143,6 +159,7 @@ export function HibernationOverlay() {
       }).catch(() => { if (attempt < 10) window.setTimeout(() => check(attempt + 1, autoWake), 20_000); });
   };
   useEffect(() => {
+    if (isInstalledApp()) return; // app: sem overlay, sem wake, sem consulta
     check(99, true);
     const onEvent = (e: Event) => {
       const detail = (e as CustomEvent<HibDetail>).detail;
@@ -154,7 +171,7 @@ export function HibernationOverlay() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useRealActivity(() => check(0)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s
-  if (!hibernating || dismissed) return null;
+  if (isInstalledApp() || !hibernating || dismissed) return null;
   // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
   // quem barra não-mestre é o servidor (403), exibido aqui.
   return (
