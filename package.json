@@ -27,7 +27,9 @@
     "test:terminal-test-strategy": "tsx scripts/verify-terminal-test-strategy.ts",
     "test:terminal-copy-test": "tsx scripts/verify-terminal-copy-test.ts",
     "test:terminal-session-override": "tsx scripts/verify-terminal-session-override.ts",
-    "test:trader-account": "tsx scripts/verify-trader-account.ts"
+    "test:trader-account": "tsx scripts/verify-trader-account.ts",
+    "test:mobility": "tsx scripts/verify-mobility.ts",
+    "test:obd2-parser": "tsx scripts/verify-obd2-parser.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

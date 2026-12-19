@@ -72,6 +72,9 @@ const Backup = lazy(() => import("./pages/Backup"));
 const SetupEnterprise = lazy(() => import("./pages/SetupEnterprise"));
 const MarketingHub = lazy(() => import("./pages/MarketingHub"));
 const TerminalDeriv = lazy(() => import("./pages/TerminalDeriv"));
+const DuzzyMobility = lazy(() => import("@/pages/DuzzyMobility"));
+const DuzzyMobilityEletrico = lazy(() =>
+  import("@/pages/DuzzyMobility").then((m) => ({ default: m.DuzzyMobilityEletrico })));
 import DatabaseManager from "@/pages/DatabaseManager";
 
 function RouteLoading() {
@@ -227,6 +230,8 @@ function Router() {
             <Route path="/database" component={DatabaseManager} />
             <Route path="/marketing" component={MarketingHub} />
             <Route path="/renda-variavel" component={TerminalDeriv} />
+            <Route path="/duzzy-mobility" component={DuzzyMobility} />
+            <Route path="/duzzy-mobility/eletrico" component={DuzzyMobilityEletrico} />
             <Route component={NotFound} />
           </Switch>
           </Suspense>

@@ -39,6 +39,7 @@ import { registerMarketingSqliteRoutes } from "./marketing-sqlite";
 import { registerCashierRoutes, validateSaleAgainstConfig } from "./cashier-sqlite";
 import { ensureCashierSchema, normalizeDenominationBreakdown, denominationBreakdownTotalCents } from "./cashier-schema.js";
 import { registerFinanceiroRoutes } from "./financeiro";
+import { registerMobilityRoutes } from "./mobility";
 
 const uploadStorage = multer.diskStorage({
   destination: (_req: any, _file: any, cb: any) => {
@@ -175,6 +176,7 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   if (p.startsWith("/api/admin/monitoring")) return "monitoring";
   if (p.startsWith("/api/marketing")) return "marketing";
   if (p.startsWith("/api/terminal")) return "variable_income";
+  if (p.startsWith("/api/mobility")) return "mobility"; // Duzzy Mobility (owner-only na rota)
   if (p.startsWith("/api/time-clock") || p.startsWith("/api/auth/register-fingerprint")) return "timeclock";
   if (p.startsWith("/api/fiscal")) return "fiscal";
   if (p.startsWith("/api/print/")) return null; // auth + permissão na rota
@@ -943,6 +945,15 @@ export async function registerRoutes(
         // Master/ramificação/unmapped: só dono do SISTEMA, owner de tenant não.
         return res.status(403).json({code:"SYSTEM_OWNER_REQUIRED",module,message:"Esta operação é exclusiva da conta master do sistema."});
       }
+      // Duzzy Mobility: módulo novo — permissões gravadas antes dele não têm
+      // a chave "mobility". Owner passa aqui e o guard owner-only da rota
+      // (server/mobility.ts) decide; admin/trader/staff seguem barrados.
+      if (module === "mobility") {
+        if (normalizeRole(user) !== "owner")
+          return res.status(403).json({code:"MOBILITY_OWNER_ONLY",module,message:"Duzzy Mobility é exclusivo do dono (owner) da empresa."});
+        user.__rbacChecked = `${method} ${pathOnly}`;
+        return next();
+      }
       const action = actionForApiRequest(method, req.path);
       // Cancelar venda da PRÓPRIA empresa: admin/owner do tenant ou grant
       // approve/administer do módulo — não exige dono do sistema.
@@ -974,6 +985,7 @@ export async function registerRoutes(
   registerMarketingSqliteRoutes(app);
   registerCashierRoutes(app);
   registerFinanceiroRoutes(app, isAuthenticated); // contas/DRE/fluxo/CSV (server/financeiro.ts)
+  registerMobilityRoutes(app, isAuthenticated); // Duzzy Mobility + elétrico do carro (server/mobility.ts)
 
   passport.use(
     new LocalStrategy(async (username, password, done) => {
@@ -1883,7 +1895,7 @@ export async function registerRoutes(
     `);
   }
 
-  const accountModules = ["dashboard","cashier","finance","reports","inventory","fiscal","labels","monitoring","timeclock","master","account_branches","settings","marketing","variable_income"];
+  const accountModules = ["dashboard","cashier","finance","reports","inventory","fiscal","labels","monitoring","timeclock","master","account_branches","settings","marketing","variable_income","mobility"];
   const defaultAccountPermissions = Object.fromEntries(accountModules.map((module) => [module, {
     view: false, create: false, edit: false, delete: false, approve: false, administer: false,
   }]));
@@ -1906,6 +1918,25 @@ export async function registerRoutes(
       );
     } catch (permissionMigrationError: any) {
       console.warn("[RBAC] Could not add variable_income permission defaults:", permissionMigrationError?.message || permissionMigrationError);
+    }
+    // Duzzy Mobility: concede só ao owner; demais papéis nascem sem acesso.
+    try {
+      await neonPool.query(
+        `UPDATE aura_account_controls AS controls
+         SET permissions = COALESCE(controls.permissions, '{}'::jsonb) ||
+           jsonb_build_object('mobility',
+             CASE WHEN LOWER(COALESCE(users.role, '')) = 'owner'
+               THEN $1::jsonb ELSE $2::jsonb END)
+         FROM users
+         WHERE users.id = controls.user_id
+           AND NOT (COALESCE(controls.permissions, '{}'::jsonb) ? 'mobility')`,
+        [
+          JSON.stringify({ view:true, create:true, edit:true, delete:true, approve:true, administer:true }),
+          JSON.stringify({ view:false, create:false, edit:false, delete:false, approve:false, administer:false }),
+        ],
+      );
+    } catch (permissionMigrationError: any) {
+      console.warn("[RBAC] Could not add mobility permission defaults:", permissionMigrationError?.message || permissionMigrationError);
     }
   }
   const auditAccountAction = async (req: any, targetUserId: number | null, action: string, details: any = {}) => {

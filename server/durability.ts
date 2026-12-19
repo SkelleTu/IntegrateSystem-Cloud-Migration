@@ -21,6 +21,9 @@ export const DURABLE_TABLES = new Set([
   // tem tabela Neon própria (aura_fiscal_numbering, fiscal-store).
   // fiscal_settings NÃO entra: contém PFX/senha/CSC (segredo não duplica).
   "nfce","fiscal_events",
+  // Duzzy Mobility (19/12): corridas/combustível e snapshots do carro
+  // write-through igual caixa/financeiro.
+  "mobility_entries","mobility_vehicles","mobility_vehicle_snapshots",
 ]);
 const revision = () => process.env.K_REVISION || process.env.AURA_REVISION || "local";
 let epoch: number | null = null;

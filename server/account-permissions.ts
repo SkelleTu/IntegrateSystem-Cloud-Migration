@@ -6,7 +6,7 @@
 export const ACCOUNT_MODULES = [
   "dashboard", "cashier", "finance", "reports", "inventory", "fiscal",
   "labels", "monitoring", "timeclock", "master", "account_branches",
-  "settings", "marketing", "variable_income",
+  "settings", "marketing", "variable_income", "mobility",
 ] as const;
 
 export const ACCOUNT_ACTIONS = [
@@ -30,7 +30,9 @@ export function defaultPermissionsForRole(role: string): AccountPermissions {
     for (const m of ACCOUNT_MODULES.filter((x) => x !== "master" && x !== "account_branches"))
       permissions[m] = grant(true, true, true, true, true, true);
   } else if (normalized === "admin") {
-    for (const m of ACCOUNT_MODULES.filter((x) => x !== "master" && x !== "account_branches"))
+    // Duzzy Mobility é pessoal do dono: admin NÃO recebe (guard owner-only
+    // em server/mobility.ts barra de qualquer forma; aqui nem concede).
+    for (const m of ACCOUNT_MODULES.filter((x) => x !== "master" && x !== "account_branches" && x !== "mobility"))
       permissions[m] = grant(true, true, true, true, true, false);
   } else if (normalized === "trader") {
     // Trader (ex.: sócio): só Renda Variável. Dashboard apenas para entrar;
