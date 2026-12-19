@@ -278,11 +278,15 @@ async function getAuthoritativeUserByUsername(username: string): Promise<any | u
 async function getAuthoritativeEnterprise(id: number): Promise<any | undefined> {
   const numericId = Number(id);
   if (!Number.isSafeInteger(numericId) || numericId <= 0) return undefined;
+  // SQLite é a fonte (igual usuário/sessão): réplica Neon atrasada com a
+  // web hibernando não pode invalidar conta de funcionária ativa.
+  const local = await storage.getEnterprise(numericId);
+  if (local) return local;
   if (neonPool && neonOperational) {
     const result = await neonPool.query('SELECT id,name,status FROM enterprises WHERE id=$1 LIMIT 1',[numericId]);
     if (result.rows[0]) return result.rows[0];
   }
-  return storage.getEnterprise(numericId);
+  return undefined;
 }
 
 import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";

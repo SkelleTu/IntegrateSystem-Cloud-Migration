@@ -41,6 +41,13 @@ export async function setHibernating(value: boolean, by: string) {
   // Checkpoint imediato: estado + dados sobrevivem a deploy/scale-to-zero.
   const checkpoint = backupSqliteToGoogleDrive().catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
 }
+// App instalado não depende da web acordada (Victor 19/12/2026):
+// bancos/login funcionam com a web hibernando, sem prompt de wake.
+// Hibernação é economia de custo da web, não trava do app; a sessão e
+// as permissões seguem exigidas normalmente nas rotas.
+export function isInstalledAppRequest(req: Request): boolean {
+  return String(req.headers["x-aura-client"] || "") === "installed-app";
+}
 export function hibernationEpoch(): string { isHibernating(); return cachedEpoch; }
 function isReloadNavigation(req: Request): boolean {
   const cc = JSON.stringify(req.headers); if (cc.includes("max-age=0") || cc.includes("no-cache")) return true;
@@ -156,6 +163,12 @@ export function registerHibernation(app: Express) {
   // Wake-on-entry fica só em app.ts (antes do estático), com decisão
   // reload × entrada nova. Aqui só o gate da API.
   app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+    if (isInstalledAppRequest(req)) {
+      // Uso real do app conta atividade só em escrita/login; polling de
+      // status não segura a instância acordada sozinho.
+      if (req.method !== "GET" && req.method !== "HEAD") noteRealActivity();
+      return next();
+    }
     if (!isHibernating()) return next();
     if (ALLOWED.some((r) => r.test(req.path))) return next();
     res.setHeader("Retry-After", "3600");

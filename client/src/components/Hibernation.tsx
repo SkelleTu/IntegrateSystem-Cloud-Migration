@@ -1,26 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { useUser } from "@/hooks/use-auth";
+import { isInstalledApp } from "@/lib/installed-app";
+export { isInstalledApp };
 
 const AUTO_HIBERNATE_MS = 5 * 60_000;
 const HOLD_KEY = "aura-hibernate-hold";
 const EVENT = "aura:hibernation";
 type HibDetail = { hibernating: boolean; epoch?: string };
 function emit(detail: HibDetail) { window.dispatchEvent(new CustomEvent<HibDetail>(EVENT, { detail })); }
-// APP INSTALADO NUNCA ACORDA A WEB (Victor 19/12/2026): entrou no app
-// com conta de funcionária e apareceu "acordar a Aura web" — errado. O
-// instalável (PWA standalone / Electron) roda no aparelho, independente
-// da web hibernando; sincroniza em silêncio quando houver servidor.
-// Nada de overlay, botão ACORDAR/HIBERNAR nem ping de atividade no app,
-// para nenhuma conta — subordinada então, jamais.
-export function isInstalledApp(): boolean {
-  try {
-    if (window.matchMedia("(display-mode: standalone)").matches) return true;
-    if ((window.navigator as { standalone?: boolean }).standalone === true) return true;
-    if (/Electron/i.test(window.navigator.userAgent || "")) return true;
-  } catch {}
-  return false;
-}
+// APP INSTALADO NUNCA ACORDA A WEB (Victor 19/12/2026): sem overlay,
+// sem botão ACORDAR/HIBERNAR para nenhuma conta. Atividade real do app
+// avisa em silêncio (não hiberna no meio do uso); polling não conta.
 function navigationType(): string {
   try { return (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "navigate"; } catch { return "navigate"; }
 }
@@ -99,7 +90,7 @@ function useRealActivity(onIdleCheck: () => void) {
   const lastPing = useRef(0);
   const idleTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (isInstalledApp()) return; // app não mantém a web acordada nem hiberna
+    const app = isInstalledApp(); // app: ping silencioso, sem overlay/idle-check
     const ping = () => {
       const now = Date.now();
       if (now - lastPing.current < 20_000) return;
@@ -107,6 +98,7 @@ function useRealActivity(onIdleCheck: () => void) {
       fetch("/api/hibernation/activity", { method: "POST" }).catch(() => {});
     };
     const arm = () => {
+      if (app) return;
       window.clearTimeout(idleTimer.current);
       idleTimer.current = window.setTimeout(onIdleCheck, AUTO_HIBERNATE_MS);
     };

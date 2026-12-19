@@ -2,6 +2,11 @@ import { createRoot } from "react-dom/client";
 import "./index.css";
 import { installAuraRuntimeMonitor } from "./lib/runtimeMonitor";
 import { installAuraWebMCP } from "./lib/webmcp";
+import { installInstalledAppHeader } from "./lib/installed-app";
+
+// Antes de qualquer tela: app instalado se identifica ao servidor e
+// não depende da Aura web acordada (bancos/login sem wake).
+installInstalledAppHeader();
 
 installAuraRuntimeMonitor();
 
