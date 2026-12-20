@@ -24,7 +24,12 @@ export const DURABLE_TABLES = new Set([
   // Duzzy Mobility (19/12): corridas/combustível e snapshots do carro
   // write-through igual caixa/financeiro.
   "mobility_entries","mobility_vehicles","mobility_vehicle_snapshots",
+  // Contas (19/12/2026, furo Nataly): Ramificação grava no SQLite em RAM e
+  // persistLocalSqlite() é no-op em produção; sem write-through, conta criada
+  // sumia se a instância morresse antes do checkpoint Drive de 5 min.
+  "users","aura_account_controls","aura_account_audit",
 ]);
+const DURABLE_PK: Record<string, string> = { aura_account_controls: "user_id" };
 const revision = () => process.env.K_REVISION || process.env.AURA_REVISION || "local";
 let epoch: number | null = null;
 let generation = 0;
@@ -90,7 +95,7 @@ export async function assertDurableWritable(): Promise<void> {
   if (epoch === null) await claimDurableWriter();
 }
 function sqliteRow(table: string, key: string): any | null {
-  const where = table === "platform_state" ? "enterprise_id=? AND user_id=?" : "id=?";
+  const where = table === "platform_state" ? "enterprise_id=? AND user_id=?" : `${DURABLE_PK[table] || "id"}=?`;
   const params = table === "platform_state" ? key.split(":").map(Number) : [Number(key)];
   const q = localSqlite.exec(`SELECT * FROM "${table}" WHERE ${where}`, params);
   if (!q[0]?.values?.[0]) return null;
@@ -104,7 +109,7 @@ export function queueDurableRow(table: string, key: string | number) {
 export function queueDurableRows(table: string, whereSql: string, params: any[] = []) {
   if (!DURABLE_TABLES.has(table)) return;
   try {
-    const q = localSqlite.exec(`SELECT ${table === "platform_state" ? "enterprise_id,user_id" : "id"} FROM "${table}" WHERE ${whereSql}`, params);
+    const q = localSqlite.exec(`SELECT ${table === "platform_state" ? "enterprise_id,user_id" : (DURABLE_PK[table] || "id")} FROM "${table}" WHERE ${whereSql}`, params);
     for (const v of q[0]?.values || [])
       queueDurableRow(table, table === "platform_state" ? `${v[0]}:${v[1]}` : v[0]);
   } catch (e: any) { lastError = e?.message || String(e); }
@@ -174,13 +179,13 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
         if (table === "platform_state") {
           const [e,u] = String(row.row_key).split(":").map(Number);
           localSqlite.run(`DELETE FROM "${table}" WHERE enterprise_id=? AND user_id=?`, [e,u]);
-        } else localSqlite.run(`DELETE FROM "${table}" WHERE id=?`, [Number(row.row_key)]);
+        } else localSqlite.run(`DELETE FROM "${table}" WHERE ${DURABLE_PK[table] || "id"}=?`, [Number(row.row_key)]);
       } else {
         const entries = Object.entries(row.payload).filter(([c]) => cols.has(c));
         if (!entries.length) continue;
         const names = entries.map(([c]) => `"${c}"`).join(",");
         const marks = entries.map(() => "?").join(",");
-        const pk = table === "platform_state" ? "enterprise_id,user_id" : "id";
+        const pk = table === "platform_state" ? "enterprise_id,user_id" : (DURABLE_PK[table] || "id");
         const updates = entries.filter(([c]) => !pk.split(",").includes(c))
           .map(([c]) => `"${c}"=excluded."${c}"`).join(",");
         localSqlite.run(
