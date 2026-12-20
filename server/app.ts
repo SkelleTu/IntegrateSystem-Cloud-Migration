@@ -74,6 +74,11 @@ app.set("trust proxy", 1);
 // Cloud Run health checks and external monitors must never receive index.html from /health.
 const healthPayload = () => ({
   status: appReady ? "ok" : "starting",
+  // Prontidão explícita p/ monitores (paridade 20/12/2026): ready e
+  // serverReady acompanham o appReady; /health segue liveness 200 e
+  // /ready segue 200 (probe do Cloud Run), quem decide é o corpo.
+  ready: appReady,
+  serverReady: appReady,
   service: "integrated-system",
   timestamp: new Date().toISOString(),
   uptimeSeconds: Math.floor(process.uptime()),

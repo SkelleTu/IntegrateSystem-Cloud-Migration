@@ -110,6 +110,11 @@ import {
   recalculateLimitOrderFromEntrySpot,
 } from "./partialEntry.js";
 import {
+  CHANNEL_WARM_TICK_MS,
+  RISK_GUARD_EXCLUDE_PROOF_SQL,
+  shouldWarmChannel,
+} from "./instantOpening.js";
+import {
   binanceKlines,
   binanceOrder,
   binanceTicker,
@@ -402,11 +407,14 @@ async function resolveDerivAccount(cred: DerivCredential): Promise<string | null
 // O socket autenticado persistente (deriv.ts) só fica pronto se alguém o
 // preparar ANTES do sinal validar; sem isso a primeira abertura paga
 // OTP+handshake e, no interno com terminal fechado, caía na tarefa de
-// reserva de 40-65s. Os ciclos do engine (análise 15min + monitor 5s)
-// pré-aquecem o canal da conta selecionada (e da DEMO, p/ cópia/teste/
-// override) enquanto a Aura está ACORDADA — hibernação intocada: nenhum
-// ciclo roda hibernando e nada aqui acorda a plataforma. Tentativas com
-// throttle de 60s/conta e só quando o canal não está pronto.
+// reserva de 40-65s. Monitor dedicado de 1min (CHANNEL_WARM_TICK_MS,
+// paridade 20/12/2026) pré-aquece o canal da conta selecionada (e da
+// DEMO, p/ cópia/teste/override) de todo usuário com automação/cópia/
+// teste ligado ou posição aberta — antes era só no início da rodada de
+// análise de 15min e canal caído entre rodadas voltava frio. Só com a
+// Aura ACORDADA: hibernando o ciclo retorna sem tocar rede/banco de
+// corretora e nada aqui acorda a plataforma. Tentativas com throttle de
+// 60s/conta e só quando o canal não está pronto.
 const channelWarmAttempts = new Map<string, number>();
 async function warmDerivChannelForUser(userId: UserId): Promise<void> {
   try {
@@ -419,9 +427,15 @@ async function warmDerivChannelForUser(userId: UserId): Promise<void> {
       if (isDemoAccountId(acc.id)) accountIds.add(acc.id);
     }
     for (const accountId of accountIds) {
-      if (getDerivChannelState(accountId).ready) continue;
-      const last = channelWarmAttempts.get(accountId) ?? 0;
-      if (Date.now() - last < 60_000) continue;
+      if (
+        !shouldWarmChannel({
+          ready: getDerivChannelState(accountId).ready,
+          hibernating: false, // quem chama já barrou hibernação
+          lastAttemptMs: channelWarmAttempts.get(accountId) ?? 0,
+          nowMs: Date.now(),
+        })
+      )
+        continue;
       channelWarmAttempts.set(accountId, Date.now());
       const state = await prepareDerivChannel(cred.pat, String(cred.appId), accountId);
       if (!state.ready && state.lastError) {
@@ -708,21 +722,23 @@ export async function getStrategyState(
   try {
     await ensureTerminalTables();
     const opsRows = await query<Row>(
-      `SELECT COUNT(*)::int AS ops FROM terminal_positions WHERE user_id = $1 AND opened_at >= ${SP_DAY_START}`,
+      `SELECT COUNT(*)::int AS ops FROM terminal_positions WHERE user_id = $1 AND opened_at >= ${SP_DAY_START} AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
       [userId],
     );
     opsToday = pickNumber(asRecord(opsRows?.[0]), ["ops"]) ?? 0;
 
     const pnlRows = await query<Row>(
       `SELECT COALESCE(SUM(pnl), 0) AS pnl FROM terminal_positions
-        WHERE user_id = $1 AND status = 'closed' AND closed_at >= ${SP_DAY_START}`,
+        WHERE user_id = $1 AND status = 'closed' AND closed_at >= ${SP_DAY_START}
+          AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
       [userId],
     );
     pnlToday = pickNumber(asRecord(pnlRows?.[0]), ["pnl"]) ?? 0;
 
     const lossRows = await query<Row>(
       `SELECT COUNT(*)::int AS losses FROM terminal_positions
-        WHERE user_id = $1 AND status = 'closed' AND pnl < 0 AND closed_at >= ${SP_DAY_START}`,
+        WHERE user_id = $1 AND status = 'closed' AND pnl < 0 AND closed_at >= ${SP_DAY_START}
+          AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
       [userId],
     );
     lossesToday = pickNumber(asRecord(lossRows?.[0]), ["losses"]) ?? 0;
@@ -731,6 +747,7 @@ export async function getStrategyState(
     const recentRows = await query<Row>(
       `SELECT pnl, closed_at FROM terminal_positions
         WHERE user_id = $1 AND status = 'closed' AND closed_at IS NOT NULL
+          AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}
         ORDER BY closed_at DESC LIMIT 5`,
       [userId],
     );
@@ -3618,6 +3635,9 @@ let monitorLastCycleAtMs: number | null = null;
 let analysisTimer: ReturnType<typeof setInterval> | null = null;
 let monitorTimer: ReturnType<typeof setInterval> | null = null;
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+let channelWarmTimer: ReturnType<typeof setInterval> | null = null;
+let channelWarmRunning = false;
+let channelWarmLastCycleAtMs: number | null = null;
 
 function toIso(ms: number | null): string | null {
   return ms === null ? null : new Date(ms).toISOString();
@@ -4122,6 +4142,47 @@ function runWatchdog(): void {
   void runAnalysisCycle(true);
 }
 
+/**
+ * Monitor de 1min do canal instantâneo: mantém o WS autenticado pronto
+ * p/ a abertura sair sub-segundo quando o sinal validar. Hibernando não
+ * faz nada (import dinâmico: engine não arrasta o módulo de hibernação
+ * no boot; se a leitura falhar, não aquece — hibernação é economia).
+ * Usuários: automação OU cópia OU teste ligados, ou posição aberta.
+ */
+async function runChannelWarmCycle(): Promise<void> {
+  if (channelWarmRunning || !terminalDbAvailable()) return;
+  channelWarmRunning = true;
+  channelWarmLastCycleAtMs = Date.now();
+  try {
+    const { isHibernating } = await import("../hibernation.js");
+    if (isHibernating()) return;
+    await ensureTerminalTables();
+    const rows = await query<Row>(
+      `SELECT user_id FROM terminal_strategy_settings WHERE enabled = true
+       UNION
+       SELECT user_id FROM terminal_copy_test_strategy WHERE enabled = true
+       UNION
+       SELECT user_id FROM terminal_test_strategy WHERE enabled = true
+       UNION
+       SELECT DISTINCT user_id FROM terminal_positions WHERE status = 'open'`,
+      [],
+    );
+    for (const raw of rows ?? []) {
+      const userId = asRecord(raw).user_id as UserId | undefined;
+      if (userId !== undefined && userId !== null) {
+        await warmDerivChannelForUser(userId);
+      }
+    }
+  } catch (error) {
+    console.error(
+      "[terminal] erro no monitor de pré-aquecimento do canal:",
+      error instanceof Error ? error.message : error,
+    );
+  } finally {
+    channelWarmRunning = false;
+  }
+}
+
 async function runMonitorCycle(): Promise<void> {
   if (monitorRunning) return; // trava anti-sobreposição
   monitorRunning = true;
@@ -4172,6 +4233,13 @@ export interface AutomationHealth {
     alive: boolean;
     lastCycleAt: string | null;
     running: boolean;
+    /** Monitor de 1min que pré-aquece o canal Deriv autenticado. */
+    channelWarm: {
+      tickMs: number;
+      alive: boolean;
+      lastCycleAt: string | null;
+      running: boolean;
+    };
   };
   risk: StrategyState;
   positions: {
@@ -4295,6 +4363,12 @@ export async function getAutomationHealth(
           nowMs - monitorLastCycleAtMs <= WATCHDOG_TICK_MS),
       lastCycleAt: toIso(monitorLastCycleAtMs),
       running: monitorRunning,
+      channelWarm: {
+        tickMs: CHANNEL_WARM_TICK_MS,
+        alive: channelWarmTimer !== null,
+        lastCycleAt: toIso(channelWarmLastCycleAtMs),
+        running: channelWarmRunning,
+      },
     },
     risk,
     positions: { openManaged },
@@ -4306,8 +4380,9 @@ export async function getAutomationHealth(
 
 /**
  * Sobe os loops: tick de análise a cada 60s (rodada só a cada 15min,
- * 24h; primeira rodada no primeiro tick), watchdog a cada 1min e
- * monitoramento a cada 5s. Sem usuários habilitados os loops
+ * 24h; primeira rodada no primeiro tick), watchdog a cada 1min,
+ * monitoramento a cada 5s e pré-aquecimento do canal Deriv a cada 1min.
+ * Sem usuários habilitados os loops
  * simplesmente não fazem nada. Idempotente: chamar de novo não
  * duplica timers.
  */
@@ -4326,6 +4401,13 @@ export function startTerminalEngine(): { stop: () => void } {
     monitorTimer = setInterval(() => void runMonitorCycle(), MONITOR_TICK_MS);
     monitorTimer.unref?.();
   }
+  if (!channelWarmTimer) {
+    channelWarmTimer = setInterval(
+      () => void runChannelWarmCycle(),
+      CHANNEL_WARM_TICK_MS,
+    );
+    channelWarmTimer.unref?.();
+  }
   return { stop: stopTerminalEngine };
 }
 
@@ -4333,9 +4415,11 @@ export function stopTerminalEngine(): void {
   if (analysisTimer) clearInterval(analysisTimer);
   if (watchdogTimer) clearInterval(watchdogTimer);
   if (monitorTimer) clearInterval(monitorTimer);
+  if (channelWarmTimer) clearInterval(channelWarmTimer);
   analysisTimer = null;
   watchdogTimer = null;
   monitorTimer = null;
+  channelWarmTimer = null;
   // Tentativa em andamento é abandonada: não grava nem executa depois
   // do stop (a trava de execução e o claim seguem valendo).
   analysisRoundGeneration += 1;

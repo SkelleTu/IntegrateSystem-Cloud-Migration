@@ -22,6 +22,7 @@ import {
   query,
   recordOperation,
   saveCredential,
+  updateOperation,
   setSelectedAccount,
   terminalDbAvailable,
   toNumber,
@@ -80,6 +81,10 @@ import {
   type SyncFieldInput,
 } from "./sync.js";
 import { clampRiskPct, recommendedFromBankroll } from "./autoConfig.js";
+import {
+  DEMO_PROOF_STRATEGY,
+  demoProofPreRegistrationMeta,
+} from "./instantOpening.js";
 import { currentBankroll, invalidateBankroll } from "./bankroll.js";
 import type {
   BinanceCredentialPayload,
@@ -1104,10 +1109,52 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           "Prova demo só roda com a conta demo selecionada. Selecione a conta demo e tente de novo.",
         );
       }
+      // PRÉ-REGISTRO (regra prova-latencia-2026-12-19): a prova é
+      // rotulada/gravada ANTES de abrir qualquer contrato e excluída do
+      // guarda de risco (meta excludeFromRiskGuard; engine exclui prova
+      // de ops/losses/P&L/pausa). Sem pré-registro confirmado, NÃO abre:
+      // contrato de prova sem explicação no extrato nunca mais.
+      const preRegisteredAt = new Date();
+      let operationId: number;
+      try {
+        operationId = await recordOperation({
+          userId,
+          broker: "deriv",
+          accountId: selectedAccountId,
+          symbol: "BOOM300N",
+          strategy: DEMO_PROOF_STRATEGY,
+          direction: "MULTDOWN",
+          stake: 1,
+          status: "proof_pre_registered",
+          openedAt: preRegisteredAt,
+          meta: demoProofPreRegistrationMeta({
+            accountId: selectedAccountId,
+            stakeUsd: 1,
+            preRegisteredAt: preRegisteredAt.toISOString(),
+          }),
+        });
+      } catch (err) {
+        throw new HttpError(
+          503,
+          `Prova demo não executada: pré-registro falhou (${err instanceof Error ? err.message : "erro"}). Nenhuma ordem foi enviada.`,
+        );
+      }
       let proof: Awaited<ReturnType<typeof derivDemoProof>>;
       try {
         proof = await derivDemoProof(payload.pat, payload.appId, selectedAccountId);
       } catch (err) {
+        // Fecha o pré-registro com o desfecho (contrato aberto sem
+        // fechamento fica visível na mesma linha) e relança o erro real.
+        const contractId =
+          err instanceof DerivError ? err.contractId ?? null : null;
+        await updateOperation(userId, operationId, {
+          status: contractId ? "proof_open_unclosed" : "proof_failed",
+          externalId: contractId,
+          meta: {
+            proofError: err instanceof Error ? err.message : "erro",
+            timings: err instanceof DerivError ? err.timings ?? null : null,
+          },
+        }).catch(() => undefined);
         // Prefixo não-demo (defesa em deriv.ts) também é 400 aqui; erro
         // depois do buy mantém contractId/timings via wrap (502).
         if (err instanceof DerivError && err.code === "DERIV_DEMO_ONLY") {
@@ -1115,35 +1162,26 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         }
         throw err;
       }
-      // Registra a prova (abriu e fechou) sem derrubar a resposta se o
-      // registro falhar: o contrato já foi fechado na Deriv.
-      let operationId: number | null = null;
+      // Fecha o pré-registro na mesma linha (sem duplicar operação).
       let warning: string | null = null;
       try {
         const buyPrice = toNumber(proof.buy?.buy_price);
         const soldFor = toNumber(proof.sell?.sold_for);
-        operationId = await recordOperation({
-          userId,
-          broker: "deriv",
-          accountId: selectedAccountId,
-          symbol: "BOOM300N",
-          strategy: "Demo Proof",
-          direction: "MULTDOWN",
+        await updateOperation(userId, operationId, {
+          status: "closed",
+          externalId: proof.contractId,
           stake: buyPrice ?? 1,
           payout: soldFor,
           profit:
             buyPrice !== null && soldFor !== null ? soldFor - buyPrice : null,
-          status: "closed",
-          externalId: proof.contractId,
-          openedAt: new Date(),
           closedAt: new Date(),
-          meta: { demoProof: true, multiplier: 100, timings: proof.timings },
+          meta: { timings: proof.timings },
         });
       } catch (err) {
         warning =
           err instanceof Error
-            ? `Prova executou, mas o registro falhou: ${err.message}`
-            : "Prova executou, mas o registro falhou.";
+            ? `Prova executou e fechou, mas atualizar o pré-registro falhou: ${err.message}`
+            : "Prova executou e fechou, mas atualizar o pré-registro falhou.";
       }
       res.json({
         ok: true,
@@ -1210,6 +1248,10 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           automationError === null &&
           derivHealth.connected &&
           derivHealth.channel?.ready === true,
+        // Prontidão explícita: servidor respondendo = serverReady; ready
+        // = canal Deriv autenticado pronto p/ abertura instantânea.
+        ready: derivHealth.channel?.ready === true,
+        serverReady: true,
         // Plano no topo (contrato do cliente) + aninhado p/ compatibilidade.
         ...(automation && typeof automation === "object" ? automation : {}),
         automation,
