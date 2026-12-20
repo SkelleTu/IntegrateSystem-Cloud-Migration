@@ -2,10 +2,14 @@ import fs from "fs";
 import { createHash } from "node:crypto";
 import path from "path";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
+import { assertDurableCheckpointWriter } from "./durability.js";
 
 const DEFAULT_BACKUP_DIR = "G:\\Meu Drive\\Aura System - Backups\\Banco de Dados\\sqlite";
 const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform === "win32" ? DEFAULT_BACKUP_DIR : "");
-const BACKUP_FILENAME = "sqlite-backup.db";
+// v2 = fencing contra escritor legado (split-brain Nataly 20/12/2026):
+// instância antiga sem este código segue gravando sqlite-backup.db, que o
+// restore novo só usa como fallback inicial; o canônico vivo é o v2.
+const BACKUP_FILENAME = "sqlite-backup-v2.db";
 const RETRY_UNAVAILABLE_MS = 60 * 1000;
 const BACKUP_INTERVAL_MS = 5 * 60 * 1000;
 const DAILY_ARCHIVE_LIMIT = 30;
@@ -136,15 +140,15 @@ function dateKeySP(date = new Date()): string {
   return p.year+"-"+p.month+"-"+p.day;
 }
 function archiveDateKey(name: string): string | null {
-  const iso = /^sqlite-(\d{4})-(\d{2})-(\d{2})\.db$/.exec(name);
+  const iso = /^sqlite-v2-(\d{4})-(\d{2})-(\d{2})\.db$/.exec(name);
   if (iso) return iso[1] + "-" + iso[2] + "-" + iso[3];
-  const br = /^sqlite-(\d{2})-(\d{2})-(\d{4})\.db$/.exec(name);
+  const br = /^sqlite-v2-(\d{2})-(\d{2})-(\d{4})\.db$/.exec(name);
   if (br) return br[3] + "-" + br[2] + "-" + br[1];
   return null;
 }
 function archiveNameForDate(key: string): string {
   const [year, month, day] = key.split("-");
-  return "sqlite-" + day + "-" + month + "-" + year + ".db";
+  return "sqlite-v2-" + day + "-" + month + "-" + year + ".db";
 }
 async function renameDriveFile(fileId: string, name: string, token: string) {
   await driveRequest("/files/" + encodeURIComponent(fileId) + "?fields=id,name", {
@@ -333,6 +337,7 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
       return null;
     }
 
+    await assertDurableCheckpointWriter();
     const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
     if (rssMiB > 1400) {
       lastErrorMessage = `Export adiado: rss=${rssMiB}MiB acima do teto seguro de 1400MiB (limite 2Gi).`;
@@ -353,6 +358,7 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
     }
     if (bizRows === 0) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
 
+    await assertDurableCheckpointWriter(); // fencing de novo: export demorou
     const uploaded = await uploadSqliteBackup(exported, token);
     if (!uploaded?.id || Number(uploaded.size || exported.byteLength) <= 0) {
       throw new Error("Google Drive não confirmou o arquivo SQLite.");

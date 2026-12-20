@@ -84,6 +84,30 @@ export async function claimDurableWriter(): Promise<void> {
   } catch (e) { await client.query("ROLLBACK").catch(()=>{}); throw e; }
   finally { client.release(); }
 }
+/** Fencing do checkpoint Drive: só a revisão/epoch escritora atual grava o
+ *  canônico. Revisão velha (split-brain Nataly) é recusada antes de exportar
+ *  e de novo antes do upload; o arquivo v2 também a isola do legado. */
+export async function assertDurableCheckpointWriter(): Promise<void> {
+  if (!neonPool) {
+    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+      throw new Error("[DURABILITY] Neon ausente em produção: checkpoint sem fencing recusado.");
+    return;
+  }
+  if (epoch === null) await claimDurableWriter();
+  const client = await neonPool.connect();
+  try {
+    await client.query("BEGIN"); await ensurePg(client);
+    const r = await client.query(
+      `UPDATE public.aura_durable_meta
+         SET lease_until=now()+interval '10 minutes', updated_at=now()
+       WHERE id=1 AND epoch=$1 AND writer_revision=$2 RETURNING epoch`,
+      [epoch, revision()]);
+    if (!r.rows.length)
+      throw new Error("[DURABILITY] Checkpoint recusado por fencing: outra revisão é a escritora atual.");
+    await client.query("COMMIT");
+  } catch (e) { await client.query("ROLLBACK").catch(()=>{}); throw e; }
+  finally { client.release(); }
+}
 /** Pré-checagem fail-closed ANTES de mutar estoque: sem Neon/fencing em
  *  produção a rota nem começa (503), em vez de gravar local e falhar depois. */
 export async function assertDurableWritable(): Promise<void> {

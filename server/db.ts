@@ -48,7 +48,7 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   }
   const token = String(tokenBody.access_token);
   const escapedFolder = folderId.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  const query = "'" + escapedFolder + "' in parents and trashed = false and (name = 'sqlite-backup.db' or name contains 'sqlite-')";
+  const query = "'" + escapedFolder + "' in parents and trashed = false and (name = 'sqlite-backup-v2.db' or name = 'sqlite-backup.db' or name contains 'sqlite-')";
   const listResponse = await fetch(
     "https://www.googleapis.com/drive/v3/files?q=" + encodeURIComponent(query) +
     "&pageSize=100&orderBy=modifiedTime desc&fields=files(id,name,size,modifiedTime,md5Checksum)",
@@ -56,7 +56,12 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   );
   if (!listResponse.ok) throw new Error("[DB FATAL] Listagem do Google Drive falhou (HTTP " + listResponse.status + ").");
   const files = (((await listResponse.json()) as any).files || []) as Array<{id:string;name:string;size?:string;modifiedTime?:string;md5Checksum?:string}>;
+  const isV2Checkpoint = (name: string) =>
+    name === "sqlite-backup-v2.db" ||
+    /^sqlite-v2-\d{4}-\d{2}-\d{2}\.db$/.test(name) ||
+    /^sqlite-v2-\d{2}-\d{2}-\d{4}\.db$/.test(name);
   const validFiles = files.filter(file =>
+    isV2Checkpoint(file.name) ||
     file.name === "sqlite-backup.db" ||
     /^sqlite-\d{4}-\d{2}-\d{2}\.db$/.test(file.name) ||
     /^sqlite-\d{2}-\d{2}-\d{4}\.db$/.test(file.name)
@@ -72,6 +77,10 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // candidatos invalidos/vazios ja foram filtrados e quick_check/bizRows
   // seguem barrando checkpoint ruim, caindo para o proximo mais novo.
   const candidates = [...validFiles].sort((a,b) => {
+    // Fencing split-brain: existindo checkpoint v2, legado mais novo de
+    // instância velha NUNCA vence; legado só é fallback de migração inicial.
+    const byGeneration = Number(isV2Checkpoint(b.name)) - Number(isV2Checkpoint(a.name));
+    if (byGeneration !== 0) return byGeneration;
     const byTime = String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || ""));
     if (byTime !== 0) return byTime;
     return Number(b.size || 0) - Number(a.size || 0);
@@ -312,9 +321,12 @@ export async function restoreVerifiedMasterPasswordFromDriveArchives(
 
   const files = (((await listResponse.json()) as any).files || []) as Array<{ id: string; name: string }>;
   const archives = files.filter((file) =>
+    /^sqlite-v2-\d{4}-\d{2}-\d{2}\.db$/.test(file.name) ||
+    /^sqlite-v2-\d{2}-\d{2}-\d{4}\.db$/.test(file.name) ||
     /^sqlite-\d{4}-\d{2}-\d{2}\.db$/.test(file.name) ||
     /^sqlite-\d{2}-\d{2}-\d{4}\.db$/.test(file.name)
-  ).filter((file) => file.name !== lastRestoredDriveFileName);
+  ).filter((file) => file.name !== lastRestoredDriveFileName)
+   .sort((a, b) => Number(b.name.startsWith("sqlite-v2-")) - Number(a.name.startsWith("sqlite-v2-")));
 
   // Drive returns archives ordered by modifiedTime desc. Only the newest prior
   // checkpoint is eligible; never walk the entire archive history.

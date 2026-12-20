@@ -327,8 +327,24 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // sem elas o restoreDurableMerge pularia mobility_* commitadas no Neon.
     const { ensureMobilitySchema } = await import("./mobility");
     ensureMobilitySchema();
+    // Contas ANTES do merge durável: sem controls/audit o merge pulava a
+    // conta subordinada commitada no Neon (furo Nataly/split-brain).
+    const { localSqlite } = await import("./db");
+    localSqlite.exec(
+      "CREATE TABLE IF NOT EXISTS aura_account_controls(user_id INTEGER PRIMARY KEY,status TEXT NOT NULL DEFAULT 'active',permissions TEXT NOT NULL DEFAULT '{}',updated_by INTEGER,updated_at INTEGER NOT NULL DEFAULT 0);" +
+      "CREATE TABLE IF NOT EXISTS aura_account_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,actor_user_id INTEGER,target_user_id INTEGER,action TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}',ip_address TEXT,user_agent TEXT,created_at INTEGER NOT NULL DEFAULT 0)",
+    );
     const { restoreDurableMerge, migrateStockUnitsToGramsOnce } = await import("./durability");
-    await restoreDurableMerge();
+    const durableMerge = await restoreDurableMerge();
+    // Split-brain Nataly: boot de legado ou merge Neon precisa materializar
+    // o checkpoint v2 (fencing) sem esperar escrita nova; atraso evita pico
+    // de memória do restore+export no mesmo instante.
+    const { lastRestoredDriveFileName } = await import("./db");
+    if (durableMerge.merged > 0 || lastRestoredDriveFileName !== "sqlite-backup-v2.db") {
+      const { requestDurableCheckpoint } = await import("./googleDriveBackup");
+      const t = setTimeout(() => requestDurableCheckpoint("boot-v2-fencing"), 60_000);
+      t.unref?.();
+    }
     // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)
     // antes das rotas: nenhuma venda/CRUD com unidade ambígua.
     await migrateStockUnitsToGramsOnce();
@@ -520,7 +536,32 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       res.json({ accepted: true, fileId: result });
     });
 
-    app.get("/api/google-drive/status", async (_req: Request, res: Response) => {
+    app.get("/api/google-drive/status", async (req: Request, res: Response) => {
+      const user = (req as any).user;
+      const masterUsernames = new Set(
+        String(process.env.AURA_SYSTEM_OWNER_USERNAMES || "skelletu,orquideas")
+          .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+      );
+      const fullStatus = Boolean(
+        (req as any).auroraOperator || (req as any).mcpClaims ||
+        user?.__masterAccessAuthorized === true ||
+        masterUsernames.has(String(user?.username || "").trim().toLowerCase()),
+      );
+      if (!fullStatus) {
+        const status = await getGoogleDriveBackupStatusDetailed();
+        return res.json({
+          available: status.available,
+          provider: "google-drive-sqlite",
+          durable: status.available && !status.durableCheckpointPending,
+          lastSuccessfulBackupAt: status.lastSuccessfulBackupAt,
+          durableCheckpointPending: status.durableCheckpointPending,
+          lastErrorMessage: status.available ? null : "Google Drive indisponível no momento.",
+          message: status.available
+            ? "Google Drive conectado."
+            : "Google Drive indisponível no momento.",
+          timestamp: Date.now(),
+        });
+      }
       res.json({ ...(await getGoogleDriveBackupStatusDetailed()), replicas: getReplicaSyncStatus() });
     });
 
