@@ -456,6 +456,50 @@ export async function recordOperation(
   return rows[0].id;
 }
 
+/**
+ * Atualiza uma operação já registrada (ex.: fechar o pré-registro do
+ * trade de prova com contract_id/resultado na MESMA linha, sem duplicar).
+ * Isolado por user_id: nunca toca linha de outro usuário.
+ */
+export async function updateOperation(
+  userId: number,
+  operationId: number,
+  patch: {
+    status?: string | null;
+    externalId?: string | null;
+    stake?: number | null;
+    payout?: number | null;
+    profit?: number | null;
+    closedAt?: Date | string | null;
+    meta?: Record<string, unknown>;
+  },
+): Promise<void> {
+  await ensureTerminalTables();
+  await query(
+    `UPDATE terminal_operations
+        SET status = COALESCE($3, status),
+            external_id = COALESCE($4, external_id),
+            stake = COALESCE($5, stake),
+            payout = COALESCE($6, payout),
+            profit = COALESCE($7, profit),
+            closed_at = COALESCE($8, closed_at),
+            meta = CASE WHEN $9::jsonb IS NULL THEN meta
+                        ELSE meta || $9::jsonb END
+      WHERE id = $1 AND user_id = $2`,
+    [
+      operationId,
+      userId,
+      patch.status ?? null,
+      patch.externalId ?? null,
+      patch.stake ?? null,
+      patch.payout ?? null,
+      patch.profit ?? null,
+      patch.closedAt ?? null,
+      patch.meta ? JSON.stringify(patch.meta) : null,
+    ],
+  );
+}
+
 /** Converte numeric do pg (string) p/ number|null sem NaN silencioso. */
 export function toNumber(value: unknown): number | null {
   if (value == null) return null;

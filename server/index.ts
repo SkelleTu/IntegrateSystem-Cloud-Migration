@@ -81,6 +81,8 @@ function buildBootstrapApp(): Express {
   const bootstrap = express();
   const startingPayload = () => ({
     status: "starting",
+    ready: false,
+    serverReady: false,
     service: "integrated-system",
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
