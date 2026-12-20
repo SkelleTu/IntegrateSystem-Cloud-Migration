@@ -1005,7 +1005,8 @@ export default function Cashier() {
   }
 
   return (
-    <CashierContent 
+    <CashierContent
+      operatorName={operatorName}
       register={register}
       menuItems={menuItems}
       cart={cart}
@@ -1059,8 +1060,8 @@ export default function Cashier() {
   );
 }
 
-function CashierContent({ 
-  register, menuItems, cart, setCart, addToCart, removeFromCart, total, 
+function CashierContent({
+  operatorName, register, menuItems, cart, setCart, addToCart, removeFromCart, total,
   searchTerm, setSearchTerm, filteredMenuItems, searchTicket, setSearchTicket, 
   loadTicketMutation, payments, setPayments, currentMethod, setCurrentMethod, 
   customerAmount, setCustomerAmount, paymentModalOpen, setPaymentModalOpen, 

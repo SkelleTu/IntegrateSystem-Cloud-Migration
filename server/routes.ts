@@ -181,6 +181,12 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   if (p.startsWith("/api/terminal")) return "variable_income";
   if (p.startsWith("/api/mobility")) return "mobility"; // Duzzy Mobility (owner-only na rota)
   if (p.startsWith("/api/time-clock") || p.startsWith("/api/auth/register-fingerprint")) return "timeclock";
+  // Leituras que a tela do caixa precisa p/ operar (catálogo/estoque da venda
+  // e config fiscal mascarada p/ imprimir DANFE): quem tem caixa lê; escrita
+  // segue nos módulos inventory/fiscal. Sem isso a subordinada abria o caixa
+  // com catálogo parcial e 403 (logs 20/12/2026 02:08, conta Nataly).
+  if (m === "GET" && (p === "/api/fiscal/settings" || p === "/api/inventory" ||
+      p === "/api/products" || p === "/api/products/cashier-items")) return "cashier";
   if (p.startsWith("/api/fiscal")) return "fiscal";
   if (p.startsWith("/api/print/")) return null; // auth + permissão na rota
   if (p.startsWith("/api/labels")) return "labels";
@@ -205,10 +211,13 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
 }
 function actionForApiRequest(method: string, pathname: string): string {
   const p = String(pathname || "").toLowerCase();
+  // Leitura é sempre view: palavra no caminho (suspended-sales, pending-review)
+  // não transforma GET em approve — era o 403 da subordinada no caixa.
+  if (method === "GET" || method === "HEAD") return "view";
   if (method === "DELETE" && p.includes("/suspended-sales/")) return "edit";
   if (/\/(cancel|cancelar)(\/|$)/.test(p)) return "administer";
-  if (/(approve|review|authorize|emitir|emit-fiscal|suspend|reactivate|restore|settle|reverse)/.test(p)) return "approve";
-  if (method === "GET" || method === "HEAD") return "view";
+  // Suspender/retomar venda é operação normal do caixa (create/edit), não approve.
+  if (/(approve|review|authorize|emitir|emit-fiscal|reactivate|restore|settle|reverse)/.test(p)) return "approve";
   if (method === "DELETE") return "delete";
   if (method === "POST") return "create";
   return "edit";
@@ -2854,10 +2863,25 @@ export async function registerRoutes(
   };
 
   app.get("/api/fiscal/settings", isAuthenticated, async (req, res) => {
-    const user = fiscalAdmin(req, res); if (!user) return;
+    // Leitura mascarada p/ quem opera o caixa (imprimir DANFE); escrita abaixo
+    // segue fiscalAdmin. Segredos já saem mascarados por maskFiscalSecrets.
+    const user = req.user as any;
+    if (!Number.isSafeInteger(Number(user?.enterpriseId)) || Number(user.enterpriseId) <= 0) {
+      return res.status(409).json({ message: "Conta sem estabelecimento vinculado." });
+    }
     const settings = await storage.getFiscalSettings(user.enterpriseId);
     if (!settings) {
       const enterprise = await storage.getEnterprise(user.enterpriseId);
+      if (!hasAdminRole(user)) {
+        return res.json(maskFiscalSecrets({
+          enterpriseId: user.enterpriseId, razaoSocial: enterprise?.name ?? "",
+          nomeFantasia: enterprise?.name ?? "", cnpj: enterprise?.taxId ?? "",
+          inscricaoEstadual: "", logradouro: enterprise?.address ?? "", numero: "",
+          bairro: "", municipio: enterprise?.city ?? "", codigoIbge: "",
+          uf: enterprise?.state ?? "SP", cep: "", regimeTributario: "1",
+          ambiente: "homologacao", simulacaoReal: false,
+        } as any));
+      }
       const created = await storage.upsertFiscalSettings({
         enterpriseId: user.enterpriseId,
         razaoSocial: enterprise?.name ?? "", nomeFantasia: enterprise?.name ?? "",
@@ -2874,7 +2898,7 @@ export async function registerRoutes(
       const needsSync = (!settings.cnpj && enterprise.taxId) || (!settings.razaoSocial && enterprise.name)
         || (!settings.nomeFantasia && enterprise.name) || (!settings.logradouro && enterprise.address)
         || (!settings.municipio && enterprise.city) || (!settings.uf && enterprise.state);
-      if (needsSync) {
+      if (needsSync && hasAdminRole(user)) {
         const updated = await storage.upsertFiscalSettings({
           ...settings,
           razaoSocial: settings.razaoSocial || enterprise.name || "",
