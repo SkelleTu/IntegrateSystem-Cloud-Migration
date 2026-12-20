@@ -34,6 +34,10 @@ assert(drive.includes('const BACKUP_FILENAME = "sqlite-backup-v2.db"'), "canôni
 assert.equal((drive.match(/await assertDurableCheckpointWriter\(\)/g) || []).length, 2,
   "fencing antes de exportar e antes de subir");
 assert(drive.includes('"sqlite-v2-" + day'), "diário v2");
+assert(drive.includes('"/copy?fields=id,name,size,md5Checksum,modifiedTime"'),
+  "diário v2 por cópia server-side do canônico (sem re-upload de 177MiB)");
+assert(!drive.includes("Google Drive archive HTTP"), "diário não re-sobe buffer");
+assert(drive.includes("saveDailyArchive(uploaded.id,"), "diário copia do canônico verificado");
 
 const db = readFileSync("server/db.ts", "utf8");
 assert(db.includes("isV2Checkpoint"), "restore reconhece v2");
