@@ -1212,6 +1212,107 @@ export async function derivPortfolio(
   return res.portfolio ?? res;
 }
 
+/**
+ * Detalhe de um contrato (proposal_open_contract) pelo canal persistente:
+ * entry_spot real do fill, limit_order vigente (value/order_amount),
+ * is_sold/status e sell_price. É a fonte da verdade p/ recálculo de
+ * TP/SL do entrySpot e p/ confirmação de liquidação da parcial
+ * (19/12/2026: preço no alvo sozinho nunca marca parcial realizada).
+ * audit_details (enorme) é descartado aqui.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function derivContractDetail(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+  contractId: string | number,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any> {
+  const { entry, ws } = await ensureDerivChannel(pat, appId, accountId);
+  const res = await channelRequest(
+    entry,
+    ws,
+    { proposal_open_contract: 1, contract_id: Number(contractId) },
+    ["proposal_open_contract"],
+  );
+  const detail = { ...((res.proposal_open_contract as Record<string, unknown>) ?? {}) };
+  delete detail.audit_details;
+  return detail;
+}
+
+/**
+ * Statement recente da conta pelo canal: transações buy/sell por contrato.
+ * Liquidação da parcial só conta com a transação de venda aqui (ou
+ * contrato vendido no detalhe) — nunca só pelo preço tocando o alvo.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function derivStatement(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+  limit = 50,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any[]> {
+  const { entry, ws } = await ensureDerivChannel(pat, appId, accountId);
+  const res = await channelRequest(
+    entry,
+    ws,
+    { statement: 1, description: 1, limit },
+    ["statement"],
+  );
+  const stmt = res.statement as Record<string, unknown> | undefined;
+  const txs = stmt?.transactions;
+  return Array.isArray(txs) ? txs : [];
+}
+
+/**
+ * Atualiza TP/SL (valores em USD) de um contrato multiplier aberto pelo
+ * canal persistente (contract_update). Usado logo após o fill p/ recalcular
+ * os valores a partir do entrySpot real — o TP calculado da entrada
+ * teórica exigia spot acima do alvo 1 (posição #7, 19/12/2026).
+ */
+export async function derivContractUpdate(
+  pat: string,
+  appId: string | null | undefined,
+  accountId: string,
+  params: {
+    contractId: string | number;
+    takeProfitAmount?: number | null;
+    stopLossAmount?: number | null;
+  },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any> {
+  const entry = tradeEntry(accountId);
+  return withTradeLock(entry, async () => {
+    const { ws } = await ensureDerivChannel(pat, appId, accountId);
+    const limitOrder: Record<string, number> = {};
+    if (params.takeProfitAmount != null) {
+      limitOrder.take_profit = Math.round(params.takeProfitAmount * 100) / 100;
+    }
+    if (params.stopLossAmount != null) {
+      limitOrder.stop_loss = Math.round(params.stopLossAmount * 100) / 100;
+    }
+    if (Object.keys(limitOrder).length === 0) {
+      throw new DerivError(
+        "contract_update sem take_profit/stop_loss.",
+        "DERIV_CONTRACT_UPDATE_EMPTY",
+      );
+    }
+    const res = await channelRequest(
+      entry,
+      ws,
+      {
+        contract_update: 1,
+        contract_id: Number(params.contractId),
+        limit_order: limitOrder,
+      },
+      ["contract_update"],
+    );
+    entry.lastError = null;
+    return res.contract_update ?? res;
+  });
+}
+
 /** Prefixos de conta demo/virtual da Deriv (DOT=demo options, VRTC/VR=virtual). */
 const DEMO_ACCOUNT_PREFIX = /^(DOT|VRTC|VR)/i;
 

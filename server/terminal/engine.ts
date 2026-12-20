@@ -71,6 +71,16 @@
 // - getStrategyState(userId): guardas de risco do dia (máx. 5 operações,
 //   pausa de 1h após 2 losses seguidos, para o dia após 3 losses).
 //
+// - Canal instantâneo + parcial confirmada (19/12/2026, furos da posição
+//   #7 da cópia): canal autenticado persistente pré-aquecido nos ciclos
+//   do engine (análise/monitor, só com a Aura acordada — hibernação
+//   intocada), abertura proposal+buy como unidade serializada com
+//   timings logados (medido na demo: 265-340ms com canal pronto contra
+//   40-65s pela tarefa de reserva do interno); após o fill, entrySpot
+//   real lido do contrato e TP/SL recalculados dele (contract_update)
+//   p/ liquidar nos preços absolutos do sinal; parcial só conta com
+//   liquidação confirmada (statement/contrato vendido/venda com
+//   sold_for) — preço no alvo sozinho nunca marca partial_done.
 // Guardas nunca são afrouxadas para forçar trade. Erros externos nunca
 // derrubam o processo: tudo em try/catch com log. Credencial nunca é logada.
 
@@ -84,12 +94,21 @@ import {
   terminalDbAvailable,
 } from "./db.js";
 import {
-  derivBuy,
+  derivContractDetail,
+  derivContractUpdate,
   derivListAccounts,
-  derivProposal,
+  derivProposalAndBuy,
   derivPublicCandles,
   derivSell,
+  derivStatement,
+  getDerivChannelState,
+  prepareDerivChannel,
 } from "./deriv.js";
+import {
+  limitOrderOffsetUsd,
+  partialLiquidationConfirmed,
+  recalculateLimitOrderFromEntrySpot,
+} from "./partialEntry.js";
 import {
   binanceKlines,
   binanceOrder,
@@ -373,6 +392,46 @@ async function resolveDerivAccount(cred: DerivCredential): Promise<string | null
     return pickString(chosen, ["loginid", "account_id", "accountId", "id"]);
   } catch {
     return null;
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Canal instantâneo pré-aquecido (19/12/2026)
+// ---------------------------------------------------------------------------
+// O socket autenticado persistente (deriv.ts) só fica pronto se alguém o
+// preparar ANTES do sinal validar; sem isso a primeira abertura paga
+// OTP+handshake e, no interno com terminal fechado, caía na tarefa de
+// reserva de 40-65s. Os ciclos do engine (análise 15min + monitor 5s)
+// pré-aquecem o canal da conta selecionada (e da DEMO, p/ cópia/teste/
+// override) enquanto a Aura está ACORDADA — hibernação intocada: nenhum
+// ciclo roda hibernando e nada aqui acorda a plataforma. Tentativas com
+// throttle de 60s/conta e só quando o canal não está pronto.
+const channelWarmAttempts = new Map<string, number>();
+async function warmDerivChannelForUser(userId: UserId): Promise<void> {
+  try {
+    const cred = await loadDerivCredential(userId);
+    if (!cred) return;
+    const accountIds = new Set<string>();
+    const selected = await resolveDerivAccount(cred);
+    if (selected) accountIds.add(selected);
+    for (const acc of cred.accounts) {
+      if (isDemoAccountId(acc.id)) accountIds.add(acc.id);
+    }
+    for (const accountId of accountIds) {
+      if (getDerivChannelState(accountId).ready) continue;
+      const last = channelWarmAttempts.get(accountId) ?? 0;
+      if (Date.now() - last < 60_000) continue;
+      channelWarmAttempts.set(accountId, Date.now());
+      const state = await prepareDerivChannel(cred.pat, String(cred.appId), accountId);
+      if (!state.ready && state.lastError) {
+        console.error(
+          `[terminal] canal Deriv ${accountId} não pré-aqueceu: ${state.lastError}`,
+        );
+      }
+    }
+  } catch {
+    // Pré-aquecimento é best-effort; a abertura reprepara e loga o erro real.
   }
 }
 
@@ -906,6 +965,88 @@ interface PartialExecutionError extends Error {
   multiplier?: number | null;
 }
 
+
+/**
+ * Pós-fill (19/12/2026): lê o entrySpot REAL do contrato e recalcula os
+ * valores do limit_order (TP no alvo absoluto, SL no stop absoluto) a
+ * partir dele, calibrando o offset comissão/spread do limit_order
+ * vigente, e aplica via contract_update no canal persistente. Sem isso o
+ * TP calculado da entrada teórica exigia spot acima do alvo 1 e a
+ * parcial só liquidava muito depois (posição #7). Falha aqui NÃO desfaz
+ * a compra: loga e o monitor reconcilia no próximo ciclo.
+ */
+async function reconcileContractToEntrySpot(args: {
+  userId: UserId;
+  cred: DerivCredential;
+  accountId: string;
+  contractId: string;
+  asset: AssetCode;
+  direction: Direction;
+  halfStake: number;
+  multiplier: number;
+  targetPrice: number;
+  stopPrice: number;
+  theoreticalEntry: number;
+}): Promise<number | null> {
+  try {
+    let detail: Row = {};
+    let entrySpot: number | null = null;
+    // entry_spot pode vir null no primeiro detalhe logo após o buy
+    // (medido na demo 19/12/2026); relê poucas vezes em ~1s.
+    for (let attempt = 0; attempt < 5 && entrySpot === null; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+      detail = asRecord(
+        await (derivContractDetail as AnyFn)(
+          args.cred.pat, args.cred.appId, args.accountId, args.contractId,
+        ),
+      );
+      entrySpot = pickNumber(detail, ["entry_spot", "entrySpot", "entry_tick"]);
+    }
+    if (entrySpot === null || entrySpot <= 0) {
+      await log(args.userId, args.asset, "warn",
+        `contrato #${args.contractId}: entrySpot ainda indisponível pós-fill — TP/SL seguem os da entrada teórica ${fmt(args.theoreticalEntry)} até o monitor reconciliar`);
+      return null;
+    }
+    const limitOrder = asRecord(detail.limit_order);
+    const leg = (key: string) => {
+      const raw = asRecord(limitOrder[key]);
+      return {
+        value: pickNumber(raw, ["value"]),
+        orderAmount: pickNumber(raw, ["order_amount", "orderAmount"]),
+      };
+    };
+    const offset =
+      limitOrderOffsetUsd({
+        stake: args.halfStake,
+        multiplier: args.multiplier,
+        entrySpot,
+        takeProfit: leg("take_profit"),
+        stopLoss: leg("stop_loss"),
+      }) ?? pickNumber(detail, ["commission"]);
+    const recalc = recalculateLimitOrderFromEntrySpot({
+      direction: args.direction,
+      stake: args.halfStake,
+      multiplier: args.multiplier,
+      entrySpot,
+      targetPrice: args.targetPrice,
+      stopPrice: args.stopPrice,
+      offsetUsd: offset,
+    });
+    await (derivContractUpdate as AnyFn)(args.cred.pat, args.cred.appId, args.accountId, {
+      contractId: args.contractId,
+      takeProfitAmount: recalc.takeProfitAmount,
+      stopLossAmount: recalc.stopLossAmount,
+    });
+    await log(args.userId, args.asset, "info",
+      `contrato #${args.contractId}: fill real entrySpot ${fmt(entrySpot)} (teórica ${fmt(args.theoreticalEntry)}, deslocamento ${fmt(entrySpot - args.theoreticalEntry)}) — TP/SL recalculados do entrySpot (TP USD ${recalc.takeProfitAmount.toFixed(2)} p/ liquidar no alvo ${fmt(args.targetPrice)}, SL USD ${recalc.stopLossAmount.toFixed(2)} p/ liquidar no stop ${fmt(args.stopPrice)}, offset comissão/spread USD ${recalc.offsetUsd.toFixed(3)}); break-even = entrySpot`);
+    return entrySpot;
+  } catch (error) {
+    await log(args.userId, args.asset, "warn",
+      `contrato #${args.contractId}: recálculo TP/SL do entrySpot falhou (${error instanceof Error ? error.message : "erro"}) — monitor reconcilia no próximo ciclo; posição segue protegida pelo limit_order vigente e pelo monitor`);
+    return null;
+  }
+}
+
 /**
  * Deriv: entrada dividida em 2 contratos multiplicadores (metade mira o TP1,
  * metade o TP2), ambos com stop. limit_order é numérico (valor em moeda):
@@ -957,6 +1098,7 @@ async function executeOnDeriv(
   const contractIds: string[] = [];
   const details: string[] = [];
 
+  const entrySpots: number[] = [];
   try {
   for (let i = 0; i < 2; i++) {
     const tpDistancePct = Math.abs(targets[i] - signal.entry) / signal.entry;
@@ -971,44 +1113,58 @@ async function executeOnDeriv(
       multiplier,
     };
 
-    let proposal: unknown = null;
+    // Abertura como unidade serializada no canal persistente pré-aquecido
+    // (proposal+buy no mesmo socket já aberto; preparação medida à parte).
+    // Canal pronto = abertura sub-segundo (demo 19/12/2026: 265-340ms);
+    // canal frio paga OTP+handshake uma vez e fica pronto p/ as próximas.
+    let opened: Row;
     try {
-      proposal = await (derivProposal as AnyFn)(cred.pat, cred.appId, accountId, {
-        ...baseParams,
-        limitOrder: { take_profit: takeProfit, stop_loss: stopLoss },
-      });
+      opened = asRecord(
+        await (derivProposalAndBuy as AnyFn)(cred.pat, cred.appId, accountId, {
+          ...baseParams,
+          limitOrder: { take_profit: takeProfit, stop_loss: stopLoss },
+        }),
+      );
     } catch (error) {
+      // limit_order recusado na proposal: tenta sem TP/SL embutido pela
+      // mesma unidade (monitor + recálculo pós-fill protegem). Buy já
+      // enviado nunca é repetido: derivProposalAndBuy só lança antes do
+      // buy ou com erro definitivo da Deriv nesta unidade.
       await log(userId, signal.asset, "warn",
-        `proposta Deriv ${i + 1}/2 com limit_order falhou (${error instanceof Error ? error.message : "erro"}); tentando sem TP/SL embutido — monitoramento protege`);
-      proposal = await (derivProposal as AnyFn)(cred.pat, cred.appId, accountId, baseParams);
+        `abertura Deriv ${i + 1}/2 com limit_order falhou (${error instanceof Error ? error.message : "erro"}); tentando sem TP/SL embutido — monitoramento protege`);
+      opened = asRecord(
+        await (derivProposalAndBuy as AnyFn)(cred.pat, cred.appId, accountId, baseParams),
+      );
     }
-
-    const proposalRecord = asRecord(proposal);
-    const proposalInner = asRecord(proposalRecord.proposal);
-    const proposalId =
-      pickString(proposalInner, ["id", "proposal_id"]) ??
-      pickString(proposalRecord, ["id", "proposal_id"]);
-    const askPrice =
-      pickNumber(proposalInner, ["ask_price", "askPrice"]) ??
-      pickNumber(proposalRecord, ["ask_price", "askPrice"]) ??
-      half;
-    if (!proposalId) throw new Error(`proposta Deriv ${i + 1}/2 sem id na resposta`);
-
-    const buyFn = derivBuy as AnyFn;
-    const buyResult = await buyFn(cred.pat, cred.appId, accountId, {
-      proposalId,
-      price: askPrice,
-    });
-    const buyRecord = asRecord(buyResult);
-    const buyInner = asRecord(buyRecord.buy);
+    const buyRecord = asRecord(opened.buy);
     const contractId =
-      pickString(buyInner, ["contract_id", "contractId", "id"]) ??
-      pickString(buyRecord, ["contract_id", "contractId", "id"]);
+      pickString(buyRecord, ["contract_id", "contractId", "id"]) ??
+      pickString(asRecord(buyRecord.buy), ["contract_id", "contractId", "id"]);
     if (!contractId) throw new Error(`compra Deriv ${i + 1}/2 sem contract_id na resposta`);
     contractIds.push(contractId);
+    const timings = asRecord(opened.timings);
+    const proposalMs = pickNumber(timings, ["proposalMs"]);
+    const buyMs = pickNumber(timings, ["buyMs"]);
+    const preparationMs = pickNumber(timings, ["preparationMs"]);
+    const channelReadyBefore = pickBool(timings, ["channelReadyBefore"]);
     details.push(
-      `contrato ${i + 1}/2 ${signal.direction === "buy" ? "MULTUP" : "MULTDOWN"} ${symbol} stake ${half} x${multiplier} TP ${takeProfit} SL ${stopLoss} (alvo ${fmt(targets[i])})`,
+      `contrato ${i + 1}/2 ${signal.direction === "buy" ? "MULTUP" : "MULTDOWN"} ${symbol} stake ${half} x${multiplier} TP ${takeProfit} SL ${stopLoss} (alvo ${fmt(targets[i])}) abertura ${proposalMs !== null && buyMs !== null ? `${Math.round(proposalMs + buyMs)}ms (proposal ${Math.round(proposalMs)}ms + buy ${Math.round(buyMs)}ms, canal ${channelReadyBefore ? "já pronto" : `preparado em ${Math.round(preparationMs ?? 0)}ms`})` : "sem timings"}`,
     );
+    // Recálculo imediato do entrySpot real (alvo/stop absolutos do sinal).
+    const entrySpot = await reconcileContractToEntrySpot({
+      userId,
+      cred,
+      accountId,
+      contractId,
+      asset: signal.asset,
+      direction: signal.direction,
+      halfStake: half,
+      multiplier,
+      targetPrice: targets[i],
+      stopPrice: signal.stop,
+      theoreticalEntry: signal.entry,
+    });
+    if (entrySpot !== null) entrySpots.push(entrySpot);
   }
   } catch (error) {
     // Compra dividida parcial: quem chamou precisa saber que já existe
@@ -1023,7 +1179,12 @@ async function executeOnDeriv(
 
   return {
     broker: "deriv",
-    entryPrice: signal.entry,
+    // Entrada gerenciada = entrySpot real do fill (média dos contratos),
+    // nunca a teórica do sinal: break-even/1R/trailing partem daqui.
+    entryPrice:
+      entrySpots.length > 0
+        ? entrySpots.reduce((a, b) => a + b, 0) / entrySpots.length
+        : signal.entry,
     quantity: null,
     contractIds,
     multiplier,
@@ -2811,7 +2972,14 @@ interface ManagedPosition {
 // a mesma posição duas vezes e nunca deixa o stop piorar entre ciclos.
 const positionOverrides = new Map<
   string,
-  { stopPrice: number; partialDone: boolean; breakevenDone: boolean; closed: boolean }
+  {
+    stopPrice: number;
+    partialDone: boolean;
+    breakevenDone: boolean;
+    closed: boolean;
+    /** entrySpot real já reconciliado (entrada/TP/SL) nesta sessão. */
+    entryReconciled?: boolean;
+  }
 >();
 let positionUpdateErrorLogged = false;
 
@@ -2933,6 +3101,7 @@ async function updatePositionRow(
     currentPrice?: number;
     pnl?: number;
     closeReason?: string;
+    entryPrice?: number;
   },
 ): Promise<void> {
   try {
@@ -2945,6 +3114,7 @@ async function updatePositionRow(
          current_price = COALESCE($6, current_price),
          pnl = COALESCE($7, pnl),
          close_reason = COALESCE($8, close_reason),
+         entry_price = COALESCE($9, entry_price),
          closed_at = CASE WHEN $2 = 'closed' THEN now() ELSE closed_at END,
          updated_at = now()
        WHERE (signal_key IS NOT NULL AND signal_key = $1) OR id::text = $1`,
@@ -2957,6 +3127,7 @@ async function updatePositionRow(
         fields.currentPrice ?? null,
         fields.pnl ?? null,
         fields.closeReason ?? null,
+        fields.entryPrice ?? null,
       ],
     );
   } catch (error) {
@@ -3024,7 +3195,57 @@ async function closePositionFraction(
       if (toClose.length === 0) throw new Error("sem contract_id para fechar na Deriv");
       const sellFn = derivSell as AnyFn;
       for (const contractId of toClose) {
-        await sellFn(cred.pat, cred.appId, accountId, { contractId, price: 0 });
+        // Liquidação confirmada (19/12/2026): parcial/fechamento só conta
+        // com evidência da corretora — sold_for da venda, transação de
+        // venda no statement ou contrato vendido no detalhe. Se o TP da
+        // corretora liquidou antes, o sell falha ("já fechado") mas a
+        // evidência confirma; sem evidência, lança e o monitor tenta de
+        // novo — nunca marca partial_done só pelo preço no alvo.
+        let confirmed = false;
+        try {
+          const sold = asRecord(
+            await sellFn(cred.pat, cred.appId, accountId, { contractId, price: 0 }),
+          );
+          confirmed = partialLiquidationConfirmed({
+            soldFor: pickNumber(sold, ["sold_for", "soldFor"]),
+            balanceAfter: pickNumber(sold, ["balance_after", "balanceAfter"]),
+          });
+        } catch (sellError) {
+          const detail = asRecord(
+            await (derivContractDetail as AnyFn)(
+              cred.pat, cred.appId, accountId, contractId,
+            ).catch(() => ({})),
+          );
+          const txs = (await (derivStatement as AnyFn)(
+            cred.pat, cred.appId, accountId, 50,
+          ).catch(() => [])) as unknown[];
+          const sellTx = (Array.isArray(txs) ? txs : [])
+            .map((t) => asRecord(t))
+            .find(
+              (t) =>
+                String(t.contract_id ?? t.contractId ?? "") === String(contractId) &&
+                String(t.action_type ?? t.actionType ?? "").toLowerCase() === "sell",
+            );
+          confirmed = partialLiquidationConfirmed({
+            isSold: pickNumber(detail, ["is_sold", "isSold"]),
+            status: pickString(detail, ["status"]),
+            sellPrice: pickNumber(detail, ["sell_price", "sellPrice"]),
+            statementSellAmount: sellTx
+              ? pickNumber(sellTx, ["amount"])
+              : null,
+            statementBalanceAfter: sellTx
+              ? pickNumber(sellTx, ["balance_after", "balanceAfter"])
+              : null,
+          });
+          if (!confirmed) throw sellError;
+          await log(pos.userId, pos.asset, "info",
+            `contrato #${contractId} já liquidado na Deriv (TP/stop da corretora) — liquidação confirmada no statement/detalhe, parcial conta a partir da evidência, não do preço`);
+        }
+        if (!confirmed) {
+          throw new Error(
+            `venda do contrato #${contractId} sem liquidação confirmada (sem sold_for/statement/contrato vendido) — parcial NÃO marcada`,
+          );
+        }
       }
     } else {
       const cred = await loadBinanceCredential(pos.userId);
@@ -3106,8 +3327,64 @@ async function monitorPosition(
       partialDone: pos.partialDone,
       breakevenDone: pos.breakevenDone,
       closed,
+      entryReconciled: override?.entryReconciled,
     });
   };
+
+  // Reconciliação do fill real (19/12/2026): posição gravada com entrada
+  // teórica (legado ou recálculo pós-fill falhou) é corrigida pelo
+  // entrySpot do contrato A/B — entrada gerenciada, break-even/1R e
+  // TP/SL em valor passam a partir do fill real, alvos/stop absolutos.
+  if (
+    pos.broker === "deriv" &&
+    !pos.partialDone &&
+    pos.contractIds.length > 0 &&
+    !override?.entryReconciled
+  ) {
+    try {
+      const cred = await loadDerivCredential(pos.userId);
+      const accountId = pos.accountId ?? (cred ? await resolveDerivAccount(cred) : null);
+      if (cred && accountId) {
+        void warmDerivChannelForUser(pos.userId);
+        const targets = [pos.tp1Price, pos.tp2Price];
+        const spots: number[] = [];
+        for (let i = 0; i < Math.min(2, pos.contractIds.length); i++) {
+          const spot = await reconcileContractToEntrySpot({
+            userId: pos.userId,
+            cred,
+            accountId,
+            contractId: pos.contractIds[i],
+            asset: pos.asset,
+            direction: pos.direction,
+            halfStake: round2(pos.stake / 2),
+            multiplier: isTestStrategyPosition(pos) ? TEST_STRATEGY_MULTIPLIER : 100,
+            targetPrice: targets[i],
+            stopPrice: pos.stopPrice,
+            theoreticalEntry: pos.entryPrice,
+          });
+          if (spot !== null) spots.push(spot);
+        }
+        if (spots.length > 0) {
+          const realEntry = spots.reduce((a, b) => a + b, 0) / spots.length;
+          if (Math.abs(realEntry - pos.entryPrice) / pos.entryPrice > 0.0001) {
+            await log(pos.userId, pos.asset, "info",
+              `entrada gerenciada corrigida da teórica ${fmt(pos.entryPrice)} p/ entrySpot real ${fmt(realEntry)} — break-even/1R/trailing e TP/SL recalculados do fill`);
+            pos.entryPrice = realEntry;
+            await updatePositionRow(pos, { entryPrice: realEntry });
+          }
+          positionOverrides.set(key, {
+            stopPrice: pos.stopPrice,
+            partialDone: pos.partialDone,
+            breakevenDone: pos.breakevenDone,
+            closed: false,
+            entryReconciled: true,
+          });
+        }
+      }
+    } catch {
+      // Reconciliação é best-effort por ciclo; monitor segue protegendo.
+    }
+  }
 
   const dir = pos.direction === "buy" ? 1 : -1;
   const riskDistance = Math.abs(pos.entryPrice - pos.stopPrice);
@@ -3194,7 +3471,7 @@ async function monitorPosition(
         currentPrice: price,
       });
       await log(pos.userId, pos.asset, "info",
-        `parcial realizada; stop movido para break-even ${fmt(pos.stopPrice)}`);
+        `parcial realizada com liquidação confirmada na corretora; stop movido para break-even ${fmt(pos.stopPrice)} (entrySpot real)`);
     }
     if (!forcedClose) return;
   }
@@ -3768,6 +4045,10 @@ async function runAnalysisCycle(force = false): Promise<void> {
         (u.copyEnabled ? ASSETS.length : 0),
       0,
     );
+    // Pré-aquece o canal instantâneo em paralelo à análise pesada: quando
+    // o sinal validar (~minutos depois), proposal+buy saem no socket já
+    // aberto (sub-segundo), sem pagar OTP+handshake na hora da ordem.
+    for (const user of users) void warmDerivChannelForUser(user.userId);
     for (const user of users) {
       if (generation !== analysisRoundGeneration) return; // watchdog substituiu
       if (user.settingsEnabled) {
