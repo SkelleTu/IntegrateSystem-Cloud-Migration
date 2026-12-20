@@ -2,6 +2,8 @@ import type { Express } from "express";
 import { randomBytes, scrypt } from "node:crypto";
 import { promisify } from "node:util";
 import { localSqlite, persistLocalSqlite } from "./db.js";
+import { queueDurableRow, flushDurableRows } from "./durability.js";
+import { requestDurableCheckpoint } from "./googleDriveBackup.js";
 import {
   ACCOUNT_ACTIONS,
   ACCOUNT_MODULES,
@@ -60,12 +62,45 @@ function ensure() {
   );
 }
 
-function audit(req: any, target: number | null, action: string, details: any = {}) {
+function audit(req: any, target: number | null, action: string, details: any = {}): number {
   localSqlite.run(
     "INSERT INTO aura_account_audit(actor_user_id,target_user_id,action,details,created_at) VALUES(?,?,?,?,?)",
     [Number(req.user.id), target, action, JSON.stringify(details), Date.now()],
   );
+  return Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0] || 0);
 }
+
+// Durabilidade da conta (furo Nataly 19/12/2026): SQLite vive em RAM no
+// Cloud Run e persistLocalSqlite() é no-op em produção — responder 201 sem
+// confirmar fora da RAM fazia a conta sumir no próximo restart/checkpoint
+// antigo. Write-through Neon (mesmo padrão do caixa) ANTES de responder +
+// checkpoint Drive em seguida; se não confirmar, desfaz e responde 503.
+async function confirmAccountDurable(userId: number, auditId: number): Promise<void> {
+  queueDurableRow("users", userId);
+  queueDurableRow("aura_account_controls", userId);
+  if (auditId > 0) queueDurableRow("aura_account_audit", auditId);
+  await flushDurableRows(); // lança se Neon não confirmar (fail-closed)
+  requestDurableCheckpoint("account-branches");
+  persistLocalSqlite();
+}
+function snapshotAccount(id: number) {
+  const u = localSqlite.exec("SELECT username,email,password,role,enterprise_id FROM users WHERE id=?", [id])[0]?.values?.[0];
+  const c = localSqlite.exec("SELECT status,permissions FROM aura_account_controls WHERE user_id=?", [id])[0]?.values?.[0];
+  return { u: u ? [...u] : null, c: c ? [...c] : null };
+}
+function restoreAccount(req: any, id: number, snap: ReturnType<typeof snapshotAccount>) {
+  if (snap.u) localSqlite.run(
+    "INSERT INTO users(id,username,email,password,role,enterprise_id) VALUES(?,?,?,?,?,?) " +
+    "ON CONFLICT(id) DO UPDATE SET username=excluded.username,email=excluded.email,password=excluded.password,role=excluded.role,enterprise_id=excluded.enterprise_id",
+    [id, ...snap.u]);
+  else localSqlite.run("DELETE FROM users WHERE id=?", [id]);
+  if (snap.c) setControls(req, id, String(snap.c[0]), j(snap.c[1]));
+  else localSqlite.run("DELETE FROM aura_account_controls WHERE user_id=?", [id]);
+}
+const durableError = (res: any) => res.status(503).json({
+  message: "Não foi possível confirmar a gravação durável da conta. Nada foi alterado; tente de novo.",
+  code: "ACCOUNT_DURABILITY_NOT_CONFIRMED",
+});
 
 function setControls(req: any, userId: number, status: string, permissions: any) {
   localSqlite.run(
@@ -153,15 +188,21 @@ export function registerAccountBranchesSqliteRoutes(app: Express) {
     );
     const id = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0]);
     setControls(req, id, "active", plan.permissions);
-    audit(req, id, "account.created", { username, role: plan.role, enterpriseId: plan.enterpriseId });
-    persistLocalSqlite();
+    const auditId = audit(req, id, "account.created", { username, role: plan.role, enterpriseId: plan.enterpriseId });
+    try { await confirmAccountDurable(id, auditId); } catch (e: any) {
+      console.error("[ACCOUNT-BRANCHES] create durability failed:", e?.message || e);
+      localSqlite.run("DELETE FROM aura_account_controls WHERE user_id=?", [id]);
+      localSqlite.run("DELETE FROM aura_account_audit WHERE id=?", [auditId]);
+      localSqlite.run("DELETE FROM users WHERE id=?", [id]);
+      return durableError(res);
+    }
     return res.status(201).json({
       id, username, email: plan.email, role: plan.role,
       enterpriseId: plan.enterpriseId, status: "active", permissions: plan.permissions,
     });
   });
 
-  app.post("/api/admin/account-branches/link-existing", (req: any, res: any) => {
+  app.post("/api/admin/account-branches/link-existing", async (req: any, res: any) => {
     if (!isOwner(req)) return res.status(403).json({ message: "Acesso restrito à conta master." });
     const u = String(req.body?.username || "").trim(), e = eid(req);
     if (e <= 0) return res.status(409).json({ message: "A conta master precisa estar vinculada a um estabelecimento." });
@@ -180,8 +221,13 @@ export function registerAccountBranchesSqliteRoutes(app: Express) {
     const existing = localSqlite.exec("SELECT status FROM aura_account_controls WHERE user_id=?", [Number(r[0])])[0]?.values?.[0];
     if (role === "trader" || !existing)
       setControls(req, Number(r[0]), String(existing?.[0] || "active"), defaults(role));
-    audit(req, Number(r[0]), "account.linked", { enterpriseId: e, role });
-    persistLocalSqlite();
+    const auditId = audit(req, Number(r[0]), "account.linked", { enterpriseId: e, role });
+    try { await confirmAccountDurable(Number(r[0]), auditId); } catch (err: any) {
+      console.error("[ACCOUNT-BRANCHES] link durability failed:", err?.message || err);
+      localSqlite.run("UPDATE users SET enterprise_id=? WHERE id=?", [r[3], Number(r[0])]);
+      localSqlite.run("DELETE FROM aura_account_audit WHERE id=?", [auditId]);
+      return durableError(res);
+    }
     return res.json({ ok: true, id: Number(r[0]), enterpriseId: e, role });
   });
 
@@ -221,6 +267,7 @@ export function registerAccountBranchesSqliteRoutes(app: Express) {
     if (b.password && !isValidPasswordForRole(effectiveRole, String(b.password)))
       return res.status(400).json({ message: passwordRuleMessage(effectiveRole) });
 
+    const snap = snapshotAccount(id);
     if (b.username !== undefined) localSqlite.run("UPDATE users SET username=? WHERE id=?", [String(b.username).trim(), id]);
     if (b.email !== undefined) localSqlite.run("UPDATE users SET email=? WHERE id=?", [String(b.email || "").trim().toLowerCase() || null, id]);
     if (b.role !== undefined) localSqlite.run("UPDATE users SET role=? WHERE id=?", [effectiveRole, id]);
@@ -243,22 +290,33 @@ export function registerAccountBranchesSqliteRoutes(app: Express) {
     if (b.status !== undefined || b.permissions || b.role !== undefined)
       setControls(req, id, status, permissions);
 
-    audit(req, id, "account.updated", { fields: Object.keys(b), role: effectiveRole });
-    persistLocalSqlite();
+    const auditId = audit(req, id, "account.updated", { fields: Object.keys(b), role: effectiveRole });
+    try { await confirmAccountDurable(id, auditId); } catch (e: any) {
+      console.error("[ACCOUNT-BRANCHES] update durability failed:", e?.message || e);
+      restoreAccount(req, id, snap);
+      localSqlite.run("DELETE FROM aura_account_audit WHERE id=?", [auditId]);
+      return durableError(res);
+    }
     return res.json(rows(req).find((x: any) => x.id === id) || { ok: true, id });
   });
 
-  app.delete("/api/admin/account-branches/:id", (req: any, res: any) => {
+  app.delete("/api/admin/account-branches/:id", async (req: any, res: any) => {
     if (!isOwner(req)) return res.status(403).json({ message: "Acesso restrito à conta master." });
     const id = Number(req.params.id);
     const r = localSqlite.exec("SELECT username,role,enterprise_id FROM users WHERE id=?", [id])[0]?.values?.[0];
     if (!r || Number(r[2]) !== eid(req)) return res.status(404).json({ message: "Conta não encontrada." });
     if (id === Number(req.user.id) || String(r[0]).toLowerCase() === "skelletu" || String(r[1]).toLowerCase() === "owner")
       return res.status(403).json({ message: "Conta master não pode ser removida por este fluxo." });
+    const snap = snapshotAccount(id);
     localSqlite.run("DELETE FROM aura_account_controls WHERE user_id=?", [id]);
     localSqlite.run("DELETE FROM users WHERE id=?", [id]);
-    audit(req, id, "account.deleted", { username: r[0], role: r[1] });
-    persistLocalSqlite();
+    const auditId = audit(req, id, "account.deleted", { username: r[0], role: r[1] });
+    try { await confirmAccountDurable(id, auditId); } catch (e: any) {
+      console.error("[ACCOUNT-BRANCHES] delete durability failed:", e?.message || e);
+      restoreAccount(req, id, snap);
+      localSqlite.run("DELETE FROM aura_account_audit WHERE id=?", [auditId]);
+      return durableError(res);
+    }
     return res.json({ ok: true, id });
   });
 }
