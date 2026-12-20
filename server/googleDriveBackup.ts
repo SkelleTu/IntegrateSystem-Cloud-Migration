@@ -159,9 +159,9 @@ async function renameDriveFile(fileId: string, name: string, token: string) {
 }
 async function listDailyArchives(token: string) {
   const q = "'" + driveConfig.folderId + "' in parents and name contains 'sqlite-' and trashed = false";
-  const r = await driveRequest("/files?q="+encodeURIComponent(q)+"&pageSize=1000&fields=files(id,name,size,modifiedTime)",{},token);
+  const r = await driveRequest("/files?q="+encodeURIComponent(q)+"&pageSize=1000&fields=files(id,name,size,md5Checksum,modifiedTime)",{},token);
   const b:any = await r.json();
-  return ((b.files||[]) as Array<{id:string;name:string;size?:string;modifiedTime?:string}>)
+  return ((b.files||[]) as Array<{id:string;name:string;size?:string;md5Checksum?:string;modifiedTime?:string}>)
     .filter(f=>archiveDateKey(f.name) !== null)
     .sort((a,b)=>(archiveDateKey(b.name) || "").localeCompare(archiveDateKey(a.name) || "") || String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || "")));
 }
@@ -175,27 +175,30 @@ async function createDriveFile(name: string, token: string): Promise<string> {
   if (!b.id) throw new Error("Google Drive não criou arquivo " + name);
   return String(b.id);
 }
-async function saveDailyArchive(buffer: Buffer, token: string, key: string) {
+async function saveDailyArchive(canonicalId: string, expectedSize: number, expectedMd5: string, token: string, key: string) {
+  // Diario por copia server-side do canonico ja verificado (20/12/2026):
+  // re-upload de ~177MiB do mesmo buffer derrubava/reiniciava a instancia
+  // no meio (canonico 01:48 e 02:07 ok, diario v2 ficou 0 bytes e o
+  // processo reiniciou as 02:08). files.copy nao move bytes pelo processo.
   const name = archiveNameForDate(key);
   const files = await listDailyArchives(token);
   const matches = files.filter(f => archiveDateKey(f.name) === key);
-  const target = matches.find(f => f.name === name) || matches[0];
-  let result:any;
-  if(target) {
-    if (target.name !== name) await renameDriveFile(target.id, name, token);
-    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+encodeURIComponent(target.id)+"?uploadType=media&fields=id,name,size,modifiedTime",{method:"PATCH",headers:{Authorization:"Bearer "+token,"Content-Type":"application/x-sqlite3","Content-Length":String(buffer.byteLength)},body: buffer as unknown as BodyInit });
-    if(!r.ok) throw new Error("Google Drive archive HTTP "+r.status+": "+(await r.text()).slice(0,400));
-    result=await r.json();
-    for(const duplicate of matches.filter(f => f.id !== target.id)) await driveRequest("/files/"+encodeURIComponent(duplicate.id),{method:"DELETE"},token);
-  } else {
-    // Create metadata first, then media PATCH: avoids Buffer.concat copying
-    // the whole 300+ MiB checkpoint a second time (export OOM peak).
-    const createdId = await createDriveFile(name, token);
-    const r=await fetch("https://www.googleapis.com/upload/drive/v3/files/"+encodeURIComponent(createdId)+"?uploadType=media&fields=id,name,size,modifiedTime",{method:"PATCH",headers:{Authorization:"Bearer "+token,"Content-Type":"application/x-sqlite3","Content-Length":String(buffer.byteLength)},body: buffer as unknown as BodyInit});
-    if(!r.ok) throw new Error("Google Drive archive HTTP "+r.status+": "+(await r.text()).slice(0,400));
-    result=await r.json();
+  const current = matches.find(f => f.name === name && Number(f.size) === expectedSize && String(f.md5Checksum || "").toLowerCase() === expectedMd5);
+  if (current) return current;
+  const r = await driveRequest("/files/" + encodeURIComponent(canonicalId) + "/copy?fields=id,name,size,md5Checksum,modifiedTime", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, parents: [driveConfig.folderId] }),
+  }, token);
+  const copied: any = await r.json();
+  if (!copied?.id || Number(copied.size) !== expectedSize || String(copied.md5Checksum || "").toLowerCase() !== expectedMd5) {
+    throw new Error("Google Drive nao confirmou a copia diaria " + name + " (size/md5 divergentes do canonico).");
   }
-  return result as {id:string;name:string;size?:string;modifiedTime?:string};
+  // So remove diario velho/zerado depois da copia verificada.
+  for (const stale of matches.filter(f => f.id !== copied.id)) {
+    await driveRequest("/files/" + encodeURIComponent(stale.id), { method: "DELETE" }, token);
+  }
+  return copied as {id:string;name:string;size?:string;modifiedTime?:string};
 }
 async function enforceDailyRetention(token: string) {
   const files = await listDailyArchives(token);
@@ -367,9 +370,8 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
 
     const today = dateKeySP();
     if (lastDailyArchiveDate !== today) {
-      const daily = await saveDailyArchive(exported, token, today);
+      const daily = await saveDailyArchive(uploaded.id, exported.byteLength, createHash("md5").update(exported).digest("hex"), token, today);
       if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
-      await verifyUploadedSqlite(daily.id, exported, token, "Arquivo diário " + daily.name);
       await enforceDailyRetention(token);
       lastDailyArchiveDate = today;
       lastDailyArchiveAt = Date.now();
