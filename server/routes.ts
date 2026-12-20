@@ -166,6 +166,9 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
       p === "/api/hibernation/activity" ||
       (m === "POST" && p === "/api/runtime/event") ||
       (m === "GET" && p === "/api/my-enterprises") ||
+      // Status mínimo da barra: subordinada autenticada lê só o resumo
+      // sanitizado nas rotas; admin/backup/config seguem master-only.
+      (m === "GET" && (p === "/api/db/status" || p === "/api/google-drive/status")) ||
       (m === "PUT" && /^\/api\/my-enterprises\/\d+\/select$/.test(p))) return null;
   if (p === "/api/my-enterprises") return "master"; // criar empresa: só sistema
   if (p.startsWith("/api/diag") || p.startsWith("/api/universal")) return "monitoring";
@@ -1239,6 +1242,21 @@ export async function registerRoutes(
     const replicas = getReplicaSyncStatus();
     const production = process.env.NODE_ENV === "production";
     const checkpointFresh = driveBackup.available && checkpointAgeMs !== null && checkpointAgeMs <= 600000;
+    const fullStatus = isMasterAccount((req as any).user) || Boolean((req as any).auroraOperator || (req as any).mcpClaims);
+    if (!fullStatus) {
+      // Subordinada: estado real sem detalhe administrativo. HTTP 200 mesmo
+      // degradado p/ a StatusBar mostrar INSTÁVEL, não "SEM CONEXÃO" falso.
+      return res.json({
+        status: checkpointFresh ? "online" : "unstable",
+        provider: "google-drive-sqlite",
+        durable: checkpointFresh,
+        lastSuccessfulBackupAt,
+        message: checkpointFresh
+          ? "Banco principal ativo e checkpoint confirmado no Google Drive."
+          : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
+        timestamp: Date.now(),
+      });
+    }
 
     // SQLite/Google Drive is authoritative. A secondary Neon/Supabase outage or
     // an active replica cycle must never mark the primary database as unavailable.

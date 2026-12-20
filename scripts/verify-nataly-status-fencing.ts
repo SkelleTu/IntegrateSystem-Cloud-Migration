@@ -1,0 +1,42 @@
+// Prova estática: status subordinada + fencing checkpoint (split-brain Nataly).
+import { readFileSync } from "node:fs";
+import assert from "node:assert";
+
+const routes = readFileSync("server/routes.ts", "utf8");
+assert(routes.includes('(m === "GET" && (p === "/api/db/status" || p === "/api/google-drive/status"))'),
+  "GET status mínimo self-service");
+assert(!routes.includes('(m === "POST" && (p === "/api/db/status"'), "status não libera escrita");
+assert(routes.includes('status: checkpointFresh ? "online" : "unstable"'),
+  "subordinada vê online/unstable real, não offline falso");
+const subBlock = routes.slice(routes.indexOf("if (!fullStatus)"), routes.indexOf("if (!fullStatus)") + 700);
+for (const leak of ["replicas", "durableWriteGeneration", "lastError", "fileId"])
+  assert(!subBlock.includes(leak), `status subordinada não vaza ${leak}`);
+assert(routes.includes('p.startsWith("/api/database") || p.startsWith("/api/db")'),
+  "admin/backup seguem master-only fora do GET exato");
+
+const app = readFileSync("server/app.ts", "utf8");
+assert(app.includes("aura_account_controls(user_id INTEGER PRIMARY KEY"), "controls antes do merge");
+assert(app.indexOf("aura_account_controls(user_id") < app.indexOf("await restoreDurableMerge()"),
+  "schema de contas antes do merge Neon");
+assert(app.includes('available: status.available'), "drive status sanitizado subordinada");
+const driveStart = app.indexOf("if (!fullStatus) {", app.indexOf("/api/google-drive/status"));
+const driveSub = app.slice(driveStart, app.indexOf("timestamp: Date.now(),", driveStart));
+for (const leak of ["lastDriveFileId", "dailyArchives", "replicas"])
+  assert(!driveSub.includes(leak), `drive subordinada não vaza ${leak}`);
+
+const dur = readFileSync("server/durability.ts", "utf8");
+assert(dur.includes("export async function assertDurableCheckpointWriter"), "fencing checkpoint exportado");
+assert(dur.includes("WHERE id=1 AND epoch=$1 AND writer_revision=$2"), "fencing epoch+revisão");
+assert(dur.includes("Checkpoint recusado por fencing"), "escritor velho recusado");
+
+const drive = readFileSync("server/googleDriveBackup.ts", "utf8");
+assert(drive.includes('const BACKUP_FILENAME = "sqlite-backup-v2.db"'), "canônico v2");
+assert.equal((drive.match(/await assertDurableCheckpointWriter\(\)/g) || []).length, 2,
+  "fencing antes de exportar e antes de subir");
+assert(drive.includes('"sqlite-v2-" + day'), "diário v2");
+
+const db = readFileSync("server/db.ts", "utf8");
+assert(db.includes("isV2Checkpoint"), "restore reconhece v2");
+assert(db.includes("Number(isV2Checkpoint(b.name)) - Number(isV2Checkpoint(a.name))"),
+  "v2 vence legado mais novo de instância velha");
+console.log("verify-nataly-status-fencing: OK (status mínimo + fencing v2/epoch)");
