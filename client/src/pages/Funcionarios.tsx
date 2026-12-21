@@ -8,8 +8,8 @@ import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
 import { useUser } from "@/hooks/use-auth";
 import { apiRequest } from "@/lib/queryClient";
-import { b64uToBuf, bufToB64u, sensorAvailable, useCamera } from "./TimeClock";
-import { CalendarClock, Camera, Check, CreditCard, Fingerprint, PiggyBank, Plus, ScanFace, UserRound, Wallet, X } from "lucide-react";
+import { b64uToBuf, bufToB64u, sensorAvailable, TimeClockPanel, useCamera } from "./TimeClock";
+import { CalendarClock, Camera, Check, ClipboardList, Clock, CreditCard, Fingerprint, PiggyBank, Plus, ScanFace, UserRound, Wallet, X } from "lucide-react";
 
 // Funcionários + crédito mensal + cadastro EM CADEIA (Victor, 21/12/2026
 // 19:09): apertar "Cadastrar funcionário" abre o wizard que solicita em
@@ -97,7 +97,7 @@ function formFromEmployee(employee: any) {
   return { ...base, ...(employee?.onboarding?.draft || {}) };
 }
 
-function ProfileForm({ employee, master, onSaved, saveUrl }: any) {
+function ProfileForm({ employee, master, onSaved, saveUrl, showPayment = true }: any) {
   const { toast } = useToast();
   const [form, setForm] = useState<any>({});
   useEffect(() => { setForm(formFromEmployee(employee)); }, [employee.id]);
@@ -114,11 +114,35 @@ function ProfileForm({ employee, master, onSaved, saveUrl }: any) {
       {master ? "Ficha completa do funcionário" : "Meus dados (somente leitura)"}</CardTitle></CardHeader>
     <CardContent className="space-y-4">
       <PersonalFields form={form} setForm={setForm} readOnly={!master} />
-      {master && <PaymentFields form={form} setForm={setForm} />}
+      {master && showPayment && <PaymentFields form={form} setForm={setForm} />}
       {master
         ? <Button disabled={save.isPending} onClick={() => save.mutate()} className="bg-cyan-400 text-black font-black">
             {save.isPending ? "Salvando..." : "Salvar dados"}</Button>
         : <p className="text-xs text-white/40">Você pode ver suas informações aqui. Para alterar qualquer dado, peça à Conta Mestre.</p>}
+    </CardContent>
+  </Card>;
+}
+
+
+function PaymentForm({ employee, onSaved }: any) {
+  const { toast } = useToast();
+  const [form, setForm] = useState<any>({});
+  useEffect(() => { setForm(formFromEmployee(employee)); }, [employee.id]);
+  const save = useMutation({
+    mutationFn: async () => {
+      const r = await apiRequest("PUT", `/api/employees/${employee.id}`, paymentBody(form));
+      return r.json();
+    },
+    onSuccess: () => { toast({ title: "Pagamento salvo" }); onSaved(); },
+    onError: (e: Error) => toast({ title: "Não foi possível salvar", description: errMsg(e), variant: "destructive" }),
+  });
+  return <Card className="bg-white/[.03] border-white/10">
+    <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2"><Wallet className="w-4 h-4 text-cyan-300" />
+      Pagamento, tolerância e crédito</CardTitle></CardHeader>
+    <CardContent className="space-y-4">
+      <PaymentFields form={form} setForm={setForm} />
+      <Button disabled={save.isPending} onClick={() => save.mutate()} className="bg-cyan-400 text-black font-black">
+        {save.isPending ? "Salvando..." : "Salvar pagamento"}</Button>
     </CardContent>
   </Card>;
 }
@@ -473,8 +497,18 @@ function EmployeeCalendar({ employee, editable, onChanged, beforeToggle }: any) 
   </Card>;
 }
 
-function EmployeeDashboard({ employee, master, onChanged, onContinue, editable }: any) {
+function EmployeeDashboard({ employee, master, onChanged, onContinue, editable, initialTab }: any) {
   const { toast } = useToast();
+  // Opção ÚNICA do funcionário (Victor, 21/12/2026 20:00): tudo do
+  // funcionário em abas internas organizadas, nada separado no menu.
+  const tabs = master
+    ? [["cadastro", "Cadastro em cadeia", ClipboardList], ["pagamento", "Pagamento/Calendário", CalendarClock],
+       ["ponto", "Ponto", Clock], ["credito", "Crédito/Compras", CreditCard], ["perfil", "Perfil", UserRound]]
+    : [["resumo", "Resumo/Crédito", Wallet], ["ponto", "Ponto", Clock],
+       ["calendario", "Calendário", CalendarClock], ["perfil", "Perfil/Dados", UserRound],
+       ["compras", "Compras/Descontos", CreditCard]];
+  const [tab, setTab] = useState<string>(initialTab || tabs[0][0]);
+  useEffect(() => { if (initialTab) setTab(initialTab); }, [initialTab]);
   const settle = useMutation({
     mutationFn: async () => {
       const r = await apiRequest("POST", `/api/employees/${employee.id}/settle`, { competence: employee.competence });
@@ -483,12 +517,35 @@ function EmployeeDashboard({ employee, master, onChanged, onContinue, editable }
     onSuccess: (d: any) => { toast({ title: `Folha fechada: ${brl(d.total)} descontado do salário` }); onChanged(); },
     onError: (e: Error) => toast({ title: "Não foi possível concluir", description: errMsg(e), variant: "destructive" }),
   });
-  const statusBadge = (s: string) => s === "open"
+  const statusBadge = (st: string) => st === "open"
     ? <Badge className="text-amber-300 border-amber-400/30 bg-amber-500/10">A descontar</Badge>
-    : s === "settled"
+    : st === "settled"
       ? <Badge className="text-emerald-300 border-emerald-400/30 bg-emerald-500/10">Descontado</Badge>
       : <Badge className="text-white/50 border-white/20 bg-white/5">Cancelado</Badge>;
   const ob = employee.onboarding;
+  const stats = <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+    <Stat title="Salário do mês (calendário)" value={brl(employee.salary)} Icon={Wallet} />
+    <Stat title="Horas / dias no mês" value={`${employee.timeClock?.totalHours ?? 0}h • ${employee.timeClock?.daysWorked ?? 0}d`} Icon={CalendarClock} />
+    <Stat title={`Crédito mensal (${employee.creditPct}%)`} value={brl(employee.creditLimit)} Icon={CreditCard} />
+    <Stat title="Em aberto" value={brl(employee.openDebt)} Icon={PiggyBank} />
+    <Stat title="Disponível" value={brl(employee.available)} Icon={CreditCard} />
+    <Stat title={`Desconto ${employee.competence}`} value={brl(employee.competenceTotal)} Icon={CalendarClock} />
+    <Stat title="Salário após desconto" value={brl(employee.salaryAfterDeductions)} Icon={Wallet} />
+  </div>;
+  const compras = <Card className="bg-white/[.03] border-white/10">
+    <CardHeader><CardTitle className="text-sm text-white">Compras e descontos</CardTitle></CardHeader>
+    <CardContent className="space-y-2">
+      {(employee.deductions || []).length === 0 && <p className="text-sm text-white/40">Nenhuma compra no crédito ainda. Compras no caixa pelo CPF entram aqui automaticamente.</p>}
+      {(employee.deductions || []).map((d: any) => <div key={d.id} className="p-3 rounded-lg border border-white/5 bg-black/20 flex flex-wrap items-center gap-3">
+        <div className="flex-1 min-w-[180px]">
+          <b className="text-white text-sm">{d.description}</b>
+          <div className="text-xs text-white/40">{new Date(d.created_at).toLocaleDateString("pt-BR")} • competência {d.competence} • {d.source === "caixa" ? "caixa (CPF)" : d.source === "funcionario" ? "lançado pelo funcionário" : "crédito interno"}</div>
+        </div>
+        <b className="text-white">{brl(d.amount)}</b>
+        {statusBadge(d.status)}
+      </div>)}
+    </CardContent>
+  </Card>;
   return <div className="space-y-4">
     {ob && !ob.complete && <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-sm text-amber-200 flex flex-wrap items-center gap-3">
       <span className="flex-1">Cadastro em cadeia incompleto: {ob.done}/{ob.total} etapas. Falta: {STEP_KEYS
@@ -497,45 +554,56 @@ function EmployeeDashboard({ employee, master, onChanged, onContinue, editable }
         ? <Button size="sm" onClick={onContinue} className="bg-cyan-400 text-black font-black">Continuar cadastro em cadeia</Button>
         : <span>Peça à Conta Mestre para completar.</span>}
     </div>}
-    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-      <Stat title="Salário do mês (calendário)" value={brl(employee.salary)} Icon={Wallet} />
-      <Stat title="Horas / dias no mês" value={`${employee.timeClock?.totalHours ?? 0}h • ${employee.timeClock?.daysWorked ?? 0}d`} Icon={CalendarClock} />
-      <Stat title={`Crédito mensal (${employee.creditPct}%)`} value={brl(employee.creditLimit)} Icon={CreditCard} />
-      <Stat title="Em aberto" value={brl(employee.openDebt)} Icon={PiggyBank} />
-      <Stat title="Disponível" value={brl(employee.available)} Icon={CreditCard} />
-      <Stat title={`Desconto ${employee.competence}`} value={brl(employee.competenceTotal)} Icon={CalendarClock} />
-      <Stat title="Salário após desconto" value={brl(employee.salaryAfterDeductions)} Icon={Wallet} />
+    <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Funções do funcionário">
+      {tabs.map(([id, label, Icon]: any) => <Button key={id} size="sm" variant="outline" role="tab"
+        aria-selected={tab === id} onClick={() => setTab(id)}
+        className={tab === id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
+        <Icon className="w-3.5 h-3.5 mr-1.5" />{label}</Button>)}
     </div>
-    <EmployeeCalendar employee={employee} editable={Boolean(master || editable)} onChanged={onChanged} />
-    <div className="grid lg:grid-cols-2 gap-4">
-      <ProfileForm employee={employee} master={Boolean(master || editable)} onSaved={onChanged}
-        saveUrl={master ? undefined : "/api/employees/me"} />
-      <div className="space-y-4">
-        {master && <Card className="bg-white/[.03] border-white/10">
-          <CardHeader><CardTitle className="text-sm text-white">Fechamento de folha</CardTitle></CardHeader>
-          <CardContent className="space-y-2">
-            <p className="text-sm text-white/60">Competência {employee.competence}: <b className="text-white">{brl(employee.competenceTotal)}</b> a descontar do salário de {brl(employee.salary)}.</p>
-            <Button disabled={settle.isPending || !employee.competenceTotal} onClick={() => settle.mutate()} className="w-full bg-cyan-400 text-black font-black">
-              Fechar folha e descontar
-            </Button>
-          </CardContent>
-        </Card>}
-        <Card className="bg-white/[.03] border-white/10">
-          <CardHeader><CardTitle className="text-sm text-white">Compras e descontos</CardTitle></CardHeader>
-          <CardContent className="space-y-2">
-            {(employee.deductions || []).length === 0 && <p className="text-sm text-white/40">Nenhuma compra no crédito ainda. Compras no caixa pelo CPF entram aqui automaticamente.</p>}
-            {(employee.deductions || []).map((d: any) => <div key={d.id} className="p-3 rounded-lg border border-white/5 bg-black/20 flex flex-wrap items-center gap-3">
-              <div className="flex-1 min-w-[180px]">
-                <b className="text-white text-sm">{d.description}</b>
-                <div className="text-xs text-white/40">{new Date(d.created_at).toLocaleDateString("pt-BR")} • competência {d.competence} • {d.source === "caixa" ? "caixa (CPF)" : d.source === "funcionario" ? "lançado pelo funcionário" : "crédito interno"}</div>
-              </div>
-              <b className="text-white">{brl(d.amount)}</b>
-              {statusBadge(d.status)}
-            </div>)}
-          </CardContent>
-        </Card>
-      </div>
-    </div>
+    {tab === "resumo" && stats}
+    {tab === "cadastro" && <div className="space-y-4">
+      {stats}
+      <Card className="bg-white/[.03] border-white/10">
+        <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2">
+          <ClipboardList className="w-4 h-4 text-cyan-300" />Cadastro em cadeia</CardTitle></CardHeader>
+        <CardContent className="space-y-2">
+          {STEP_NAMES.map((n, i) => {
+            const done = i < 6 ? ob?.steps?.[STEP_KEYS[i]] : ob?.complete;
+            return <div key={n} className="flex items-center gap-3 p-3 rounded-lg border border-white/5 bg-black/20">
+              <span className={`w-6 h-6 rounded-full flex items-center justify-center ${done ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                {done ? <Check className="w-3.5 h-3.5" /> : "!"}</span>
+              <b className="text-white text-sm flex-1">{i + 1}. {n}</b>
+              <span className="text-sm text-white/50">{done ? "registrado" : "faltando"}</span>
+            </div>;
+          })}
+          {ob && !ob.complete
+            ? <Button onClick={onContinue} className="w-full bg-cyan-400 text-black font-black">Continuar cadastro em cadeia</Button>
+            : <p className="text-sm text-emerald-300">Cadastro completo, tudo registradinho em cadeia.</p>}
+        </CardContent>
+      </Card>
+    </div>}
+    {tab === "pagamento" && <div className="space-y-4">
+      <PaymentForm employee={employee} onSaved={onChanged} />
+      <EmployeeCalendar employee={employee} editable onChanged={onChanged} />
+    </div>}
+    {tab === "calendario" && <EmployeeCalendar employee={employee} editable={Boolean(editable)} onChanged={onChanged} />}
+    {tab === "ponto" && <TimeClockPanel master={Boolean(master)} employeeId={employee.id} />}
+    {tab === "credito" && <div className="space-y-4">
+      {stats}
+      <Card className="bg-white/[.03] border-white/10">
+        <CardHeader><CardTitle className="text-sm text-white">Fechamento de folha</CardTitle></CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-sm text-white/60">Competência {employee.competence}: <b className="text-white">{brl(employee.competenceTotal)}</b> a descontar do salário de {brl(employee.salary)}.</p>
+          <Button disabled={settle.isPending || !employee.competenceTotal} onClick={() => settle.mutate()} className="w-full bg-cyan-400 text-black font-black">
+            Fechar folha e descontar
+          </Button>
+        </CardContent>
+      </Card>
+      {compras}
+    </div>}
+    {tab === "compras" && compras}
+    {tab === "perfil" && <ProfileForm employee={employee} master={Boolean(master || editable)}
+      showPayment={!master} onSaved={onChanged} saveUrl={master ? undefined : "/api/employees/me"} />}
   </div>;
 }
 
@@ -586,16 +654,17 @@ export default function Funcionarios() {
     queryFn: async () => { const r = await fetch("/api/employees"); if (!r.ok) throw new Error("Falha"); return r.json(); },
   });
   const employees: any[] = list.data?.employees || [];
+  const initialTab = new URLSearchParams(window.location.search).get("aba") || undefined;
   const current = employees.find((e) => e.id === selected) || employees[0];
   const refreshList = () => qc.invalidateQueries({ queryKey: ["employees-list"] });
   return <div className="min-h-screen px-4 md:px-8 pt-24 pb-24 text-white"><div className="max-w-[1750px] mx-auto">
     <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
       <div>
         <div className="text-[10px] font-black uppercase tracking-[.45em] text-cyan-400/60">Funcionários</div>
-        <h1 className="text-4xl md:text-5xl font-black mt-2">{isMaster ? "Funcionários" : "Meu Crédito"}</h1>
+        <h1 className="text-4xl md:text-5xl font-black mt-2">{isMaster ? "Funcionários" : "Meu Perfil"}</h1>
         <p className="text-white/40 text-sm mt-2">{isMaster
           ? "Cadastro em cadeia, salário, crédito mensal, compras e desconto de cada funcionário."
-          : "Seu salário, horas, crédito mensal e compras — somente para ver."}</p>
+          : "Resumo e crédito, ponto, calendário, seus dados e compras — tudo aqui, somente para ver."}</p>
       </div>
       {isMaster && <Button onClick={() => setWizard({ employee: null })} className="bg-cyan-400 text-black font-black uppercase tracking-widest">
         <Plus className="w-4 h-4 mr-2" />Cadastrar funcionário</Button>}
@@ -621,7 +690,7 @@ export default function Funcionarios() {
     {!isMaster && (me.isLoading
       ? <p className="text-white/40">Carregando...</p>
       : me.data?.employee
-        ? <EmployeeDashboard employee={me.data.employee} master={false} editable={editing} onChanged={() => qc.invalidateQueries({ queryKey: ["employees-me"] })} />
+        ? <EmployeeDashboard employee={me.data.employee} master={false} editable={editing} initialTab={initialTab} onChanged={() => qc.invalidateQueries({ queryKey: ["employees-me"] })} />
         : <p className="text-white/40">Conta não vinculada a um funcionário.</p>)}
     {isMaster && (list.isLoading
       ? <p className="text-white/40">Carregando...</p>
@@ -635,7 +704,7 @@ export default function Funcionarios() {
           </Button>)}
           {employees.length === 0 && <p className="text-white/40">Nenhum funcionário ainda. Aperte “Cadastrar funcionário”.</p>}
         </div>
-        {current && <EmployeeDashboard employee={current} master onChanged={refreshList}
+        {current && <EmployeeDashboard employee={current} master initialTab={initialTab} onChanged={refreshList}
           onContinue={() => setWizard({ employee: current })} />}
       </>)}
     {askPassword && <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">

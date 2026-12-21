@@ -14,9 +14,7 @@ import {
   LogOut, 
   User,
   Menu,
-  Fingerprint,
   Users,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Network,
@@ -50,7 +48,6 @@ export function Navbar() {
   const [isDraggingNav, setIsDraggingNav] = useState(false);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
-  const [funcionariosOpen, setFuncionariosOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const performanceStorageKey = `aura:performance-mode:${String(user?.id ?? user?.username ?? "anonymous").trim().toLowerCase()}`;
@@ -142,7 +139,7 @@ export function Navbar() {
       "/app":"dashboard", "/caixa":"cashier", "/financeiro":"finance",
       "/relatorios":"reports", "/inventory":"inventory", "/fiscal":"fiscal",
       "/admin/labels":"labels", "/admin/monitoring":"monitoring",
-      "/ponto":"timeclock", "/admin/master":"master",
+      "/admin/master":"master",
       "/admin/account-branches":"account_branches", "/admin/credito-interno":"credit_internal",
       "/renda-variavel":"variable_income",
       "/marketing":"marketing",
@@ -181,9 +178,11 @@ export function Navbar() {
       : []),
   ];
 
+  // Opção ÚNICA do funcionário (Victor, 21/12/2026 20:00): crédito,
+  // perfil, cadastro, ponto, calendário e salário vivem em abas dentro
+  // dela — nada de "Ponto" e "Meu Crédito" separados no menu.
   const funcionariosItems = [
-    { title: "Ponto", url: "/ponto", icon: Fingerprint },
-    { title: isMasterAccount ? "Funcionários" : "Meu Crédito", url: "/funcionarios", icon: CreditCard },
+    { title: isMasterAccount ? "Funcionários" : "Meu Perfil", url: "/funcionarios", icon: Users },
   ];
 
   const isFuncionariosActive = funcionariosItems.some(i => location === i.url);
@@ -215,7 +214,6 @@ export function Navbar() {
       drag.moved = true;
       suppressNextClick.current = true;
       setIsDraggingNav(true);
-      setFuncionariosOpen(false);
       setMobileMenuOpen(false);
       window.getSelection()?.removeAllRanges();
       try { el.setPointerCapture(event.pointerId); } catch { /* already released */ }
@@ -352,99 +350,45 @@ export function Navbar() {
                 );
               })}
 
-              <DropdownMenu modal={false} open={funcionariosOpen} onOpenChange={setFuncionariosOpen}>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    className="relative group flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-200 shrink-0 outline-none whitespace-nowrap"
-                    style={{
-                      background: isFuncionariosActive
-                        ? "linear-gradient(135deg, rgba(0,229,255,0.12), rgba(0,180,220,0.06))"
-                        : "transparent",
-                      border: isFuncionariosActive
-                        ? "1px solid rgba(0,229,255,0.3)"
-                        : "1px solid transparent",
-                      boxShadow: isFuncionariosActive
-                        ? "0 0 12px rgba(0,229,255,0.15), inset 0 0 8px rgba(0,229,255,0.04)"
-                        : "none",
-                    }}
-                    onMouseEnter={e => {
-                      if (!isFuncionariosActive) {
-                        (e.currentTarget as HTMLElement).style.background = "rgba(0,229,255,0.06)";
-                        (e.currentTarget as HTMLElement).style.border = "1px solid rgba(0,229,255,0.15)";
-                      }
-                    }}
-                    onMouseLeave={e => {
-                      if (!isFuncionariosActive) {
-                        (e.currentTarget as HTMLElement).style.background = "transparent";
-                        (e.currentTarget as HTMLElement).style.border = "1px solid transparent";
-                      }
-                    }}
-                  >
-                    <Users
-                      className="w-3 h-3"
-                      style={{
-                        color: isFuncionariosActive ? "#00e5ff" : "rgba(160,160,180,1)",
-                        filter: isFuncionariosActive ? "drop-shadow(0 0 4px rgba(0,229,255,0.7))" : "none",
-                      }}
-                    />
-                    <span
-                      className="text-[9px] font-black uppercase tracking-widest"
-                      style={{
-                        color: isFuncionariosActive ? "#00e5ff" : "rgba(160,160,180,1)",
-                        textShadow: isFuncionariosActive ? "0 0 10px rgba(0,229,255,0.6)" : "none",
-                        letterSpacing: "0.12em",
-                      }}
-                    >
-                      Funcionários
-                    </span>
-                    <ChevronDown
-                      className="w-2.5 h-2.5 transition-transform duration-200 group-data-[state=open]:rotate-180"
-                      style={{ color: isFuncionariosActive ? "#00e5ff" : "rgba(120,120,140,1)" }}
-                    />
-                    {isFuncionariosActive && (
-                      <span
-                        className="absolute bottom-0 left-1/2 -translate-x-1/2 w-3/5 h-px rounded-full"
-                        style={{ background: "linear-gradient(90deg, transparent, #00e5ff, transparent)" }}
-                      />
-                    )}
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  className="min-w-[160px] p-1.5 z-[200]"
-                  align="center"
+              <button
+                onClick={() => handleNavigation("/funcionarios")}
+                className="relative group flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-all duration-200 shrink-0 outline-none whitespace-nowrap"
+                style={{
+                  background: isFuncionariosActive
+                    ? "linear-gradient(135deg, rgba(0,229,255,0.12), rgba(0,180,220,0.06))"
+                    : "transparent",
+                  border: isFuncionariosActive
+                    ? "1px solid rgba(0,229,255,0.3)"
+                    : "1px solid transparent",
+                  boxShadow: isFuncionariosActive
+                    ? "0 0 12px rgba(0,229,255,0.15), inset 0 0 8px rgba(0,229,255,0.04)"
+                    : "none",
+                }}
+              >
+                <Users
+                  className="w-3 h-3"
                   style={{
-                    background: "linear-gradient(135deg, rgba(0,0,0,0.93) 0%, rgba(0,15,25,0.96) 100%)",
-                    backdropFilter: "blur(20px)",
-                    border: "1px solid rgba(0,229,255,0.18)",
-                    boxShadow: "0 0 0 1px rgba(0,229,255,0.05), 0 16px 40px rgba(0,0,0,0.7), 0 0 20px rgba(0,229,255,0.07)",
-                    borderRadius: "12px",
+                    color: isFuncionariosActive ? "#00e5ff" : "rgba(160,160,180,1)",
+                    filter: isFuncionariosActive ? "drop-shadow(0 0 4px rgba(0,229,255,0.7))" : "none",
+                  }}
+                />
+                <span
+                  className="text-[9px] font-black uppercase tracking-widest"
+                  style={{
+                    color: isFuncionariosActive ? "#00e5ff" : "rgba(160,160,180,1)",
+                    textShadow: isFuncionariosActive ? "0 0 10px rgba(0,229,255,0.6)" : "none",
+                    letterSpacing: "0.12em",
                   }}
                 >
-                  <DropdownMenuLabel className="px-2 pb-1 text-[8px] font-black uppercase tracking-[0.2em]" style={{ color: "rgba(0,229,255,0.4)" }}>
-                    Funcionários
-                  </DropdownMenuLabel>
-                  <DropdownMenuSeparator style={{ background: "rgba(0,229,255,0.1)", margin: "4px 0" }} />
-                  {funcionariosItems.map((item) => {
-                    const active = isActive(item.url);
-                    return (
-                      <DropdownMenuItem
-                        key={item.url}
-                        className="flex items-center gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-all duration-150 outline-none focus:outline-none"
-                        style={{
-                          background: active ? "rgba(0,229,255,0.1)" : "transparent",
-                          border: active ? "1px solid rgba(0,229,255,0.2)" : "1px solid transparent",
-                        }}
-                        onSelect={(e:any)=>{e.preventDefault();setFuncionariosOpen(false);handleNavigation(item.url);}}
-                      >
-                        <item.icon className="w-3.5 h-3.5 shrink-0" style={{ color: active ? "#00e5ff" : "rgba(160,160,180,1)", filter: active ? "drop-shadow(0 0 4px rgba(0,229,255,0.6))" : "none" }} />
-                        <span className="text-[9px] font-black uppercase tracking-widest" style={{ color: active ? "#00e5ff" : "#ffffff", textShadow: active ? "0 0 8px rgba(0,229,255,0.5)" : "none", letterSpacing: "0.12em" }}>
-                          {item.title}
-                        </span>
-                      </DropdownMenuItem>
-                    );
-                  })}
-                </DropdownMenuContent>
-              </DropdownMenu>
+                  {isMasterAccount ? "Funcionários" : "Meu Perfil"}
+                </span>
+                {isFuncionariosActive && (
+                  <span
+                    className="absolute bottom-0 left-1/2 -translate-x-1/2 w-3/5 h-px rounded-full"
+                    style={{ background: "linear-gradient(90deg, transparent, #00e5ff, transparent)" }}
+                  />
+                )}
+              </button>
 
               <div className="w-px h-5 mx-1 shrink-0" style={{ background: "rgba(0,229,255,0.15)" }} />
 

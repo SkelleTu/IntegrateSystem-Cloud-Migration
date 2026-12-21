@@ -42,7 +42,7 @@ check("editar perfil pede senha da Conta Mestre", page.includes("Editar perfil/f
 check("funcionário somente leitura sem senha", page.includes("somente leitura") && page.includes("editable={editing}"));
 
 const sw = read("client/public/sw.js");
-check("SW novo força shell", sw.includes("aura-system-pwa-v17"));
+check("SW novo força shell", sw.includes("aura-system-pwa-v18"));
 
 if (fails) { console.error(`${fails} verificação(ões) falharam`); process.exit(1); }
 console.log("verify-calendario-funcionario: tudo OK");

@@ -351,7 +351,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
 
   const navItems = [
     { title: "Dashboard", url: "/app", icon: Home },
-    { title: "Ponto", url: "/ponto", icon: Fingerprint },
+    { title: "Funcionários", url: "/funcionarios", icon: Fingerprint },
     { title: "Caixa", url: "/caixa", icon: ClipboardList },
     { title: "Financeiro", url: "/financeiro", icon: Landmark, adminOnly: true },
     { title: "Fiscal / Impressão", url: "/fiscal", icon: FileText, adminOnly: true },
@@ -371,7 +371,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
     const isMasterAccount = user?.role === "owner" ||
       String(user?.username || "").trim().toLowerCase() === "skelletu";
     const routeModules: Record<string, string> = {
-      "/app": "dashboard", "/ponto": "timeclock", "/caixa": "cashier",
+      "/app": "dashboard", "/caixa": "cashier",
       "/financeiro": "finance", "/fiscal": "fiscal", "/aura-windows": "settings",
       "/relatorios": "reports", "/inventory": "inventory", "/admin/labels": "labels",
       "/marketing": "marketing", "/duzzy-mobility": "mobility",
@@ -385,7 +385,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
     const legacyAllowed = ownerOnly ? isMasterAccount
       : adminOnly ? ["admin", "owner"].includes(String(user?.role || "").toLowerCase())
       : ["admin", "owner", "barber"].includes(String(user?.role || "").toLowerCase());
-    const allowed = isMasterAccount || (hasConfiguredScopes ? (module ? hasView : url === "/cart") : legacyAllowed);
+    const allowed = isMasterAccount || url === "/funcionarios" || (hasConfiguredScopes ? (module ? hasView : url === "/cart") : legacyAllowed);
 
     if (allowed) {
       setLocation(url);
