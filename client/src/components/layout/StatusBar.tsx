@@ -26,6 +26,8 @@ interface DBStatus {
 declare const __AURA_BUILD__: string;
 const CLIENT_BUILD = typeof __AURA_BUILD__ !== "undefined" ? __AURA_BUILD__ : "dev";
 const shortBuild = (build?: string) => (build && build !== "dev" ? build.slice(0, 7) : "dev");
+// Papel legado no banco ("barber") é exibido como Funcionário (Victor 21/12/2026).
+const roleLabel = (role?: string) => ({ barber: "Funcionário", admin: "Administradora", owner: "Master", trader: "Trader" } as Record<string,string>)[String(role||"").toLowerCase()] || role;
 
 interface GoogleDriveStatus {
   available: boolean;
@@ -119,10 +121,10 @@ export function StatusBar() {
               <div className="flex items-center gap-1.5 cursor-help shrink-0">
                 <div className={cn("w-2 h-2 rounded-full", effectiveDbStatus ? "animate-pulse" : "", getStatusColor(effectiveDbStatus || "unknown"))} />
                 <span className={cn("hidden xs:inline", effectiveDbStatus === "online" ? "text-green-500" : effectiveDbStatus === "unstable" ? "text-yellow-500" : effectiveDbStatus ? "text-red-500" : "text-zinc-500")}>
-                  {effectiveDbStatus === "online" ? "AURA" : effectiveDbStatus === "unstable" ? "INSTÁVEL" : effectiveDbStatus ? "SEM CONEXÃO" : "VERIFICANDO"}
+                  {effectiveDbStatus === "online" ? "CONEXÃO ÍNTEGRA" : effectiveDbStatus === "unstable" ? "INSTÁVEL" : effectiveDbStatus ? "SEM CONEXÃO" : "VERIFICANDO"}
                 </span>
                 <span className="hidden sm:inline text-[8px] text-zinc-600 normal-case tracking-normal" title={`Cliente ${CLIENT_BUILD} · Servidor ${dbStatus?.serverBuild || "?"}`}>
-                  v{CLIENT_BUILD !== "dev" ? shortBuild(CLIENT_BUILD) : shortBuild(dbStatus?.serverBuild)}{CLIENT_BUILD !== "dev" && dbStatus?.serverBuild ? `/${shortBuild(dbStatus.serverBuild)}` : ""}
+                  · versão {CLIENT_BUILD !== "dev" ? shortBuild(CLIENT_BUILD) : shortBuild(dbStatus?.serverBuild)}{CLIENT_BUILD !== "dev" && dbStatus?.serverBuild ? `/${shortBuild(dbStatus.serverBuild)}` : ""}
                 </span>
               </div>
             </TooltipTrigger>
@@ -134,7 +136,7 @@ export function StatusBar() {
           <div className="flex items-center gap-1.5 border-l border-white/5 pl-3 md:pl-6 shrink-0">
             <UserIcon className="w-3 h-3 text-primary" />
             <span className="text-zinc-200 truncate max-w-[80px] md:max-w-none">{user.username}</span>
-            <span className="hidden sm:inline text-[8px] bg-white/10 px-1.5 py-0.5 rounded text-zinc-400">{user.role}</span>
+            <span className="hidden sm:inline text-[8px] bg-white/10 px-1.5 py-0.5 rounded text-zinc-400">{roleLabel(user.role)}</span>
           </div>
         )}
 

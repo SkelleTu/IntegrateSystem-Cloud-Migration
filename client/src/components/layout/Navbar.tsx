@@ -572,7 +572,7 @@ export function Navbar() {
                   {user.username}
                 </p>
                 <p className="text-[7px] font-bold uppercase tracking-widest mt-0.5" style={{ color: "rgba(0,229,255,0.5)" }}>
-                  {user.role}
+                  {({ barber: "Funcionário", admin: "Administradora", owner: "Master", trader: "Trader" } as Record<string,string>)[String(user.role||"").toLowerCase()] || user.role}
                 </p>
               </div>
             </div>

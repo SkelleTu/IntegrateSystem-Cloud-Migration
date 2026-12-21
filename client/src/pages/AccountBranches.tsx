@@ -9,7 +9,7 @@ const actionLabels:Record<Action,string> = { view:"Visualizar",create:"Criar",ed
 type AccessMode = "none" | "view" | "full";
 const accessLabels:Record<AccessMode,string> = { none:"Sem acesso", view:"Somente visualizar", full:"Acesso completo" };
 const moduleLabels:Record<string,string> = { dashboard:"Dashboard",cashier:"Caixa",finance:"Financeiro",reports:"Relatórios",inventory:"Estoque",fiscal:"Fiscal",labels:"Etiquetas",monitoring:"Monitor",timeclock:"Ponto e funcionários",master:"Controle mestre",account_branches:"Ramificação de contas",variable_income:"Renda Variável",settings:"Configurações",marketing:"Marketing",mobility:"Duzzy Mobility (só dono)" };
-const roleLabels:Record<string,string> = { barber:"Subordinada",admin:"Administradora",owner:"Master",trader:"Trader — só Renda Variável" };
+const roleLabels:Record<string,string> = { barber:"Funcionário",admin:"Administradora",owner:"Master",trader:"Trader — só Renda Variável" };
 const allActions:Action[] = ["view","create","edit","delete","approve","administer"];
 const fmtDate=(v?:string|null,empty="Nunca")=>{if(!v)return empty;const d=new Date(v);return Number.isFinite(d.getTime())&&d.getFullYear()>1970?d.toLocaleString("pt-BR"):empty;};
 
@@ -98,7 +98,7 @@ export default function AccountBranches() {
 
         <div className="flex flex-wrap gap-3">
           <label className="text-sm">Status <select id="account-status" defaultValue={activeAccount.status} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="active">Ativa</option><option value="suspended">Suspensa</option></select></label>
-          <label className="text-sm">Perfil <select id="account-role" defaultValue={activeAccount.role} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="barber">Subordinada</option><option value="trader">Trader — só Renda Variável</option><option value="admin">Administradora</option><option value="owner">Master</option></select></label>
+          <label className="text-sm">Perfil <select id="account-role" defaultValue={activeAccount.role} className="ml-2 rounded-xl bg-black/60 border border-white/20 p-2 text-white"><option value="barber">Funcionário</option><option value="trader">Trader — só Renda Variável</option><option value="admin">Administradora</option><option value="owner">Master</option></select></label>
           <button type="button" onClick={()=>{
             const roleSelect=document.getElementById("account-role") as HTMLSelectElement|null;
             if(roleSelect) roleSelect.value="trader";
