@@ -15,6 +15,14 @@
 //   disponível, nenhum sucesso novo ainda e NENHUM erro vigente (erro na
 //   1ª tentativa cancela a graça na hora). `durable` continua exigindo
 //   checkpoint fresco: graça nunca finge confirmação.
+// - Graça de WAKE (21/12 16:59, bolinha amarela voltou): entre usos a
+//   instância hiberna, o checkpoint envelhece >30min e, ao reabrir, a
+//   graça de boot não valia (já havia sucesso posterior ao restore) —
+//   amarelo em operação saudável até o export de ~179MB fechar. Verde =
+//   operando sem erro real: scheduler (re)iniciado há <15min (wake/boot)
+//   OU export em andamento (tentativa há <30min), sempre sem erro
+//   vigente. Idade do checkpoint sozinha nunca amarela quem está
+//   operando/exportando; `durable` segue separado e honesto.
 // - Checkpoint confirmado pode vir do metadado do Drive (outra instância
 //   escreveu): confirmedSource="drive" — a servidora aprende o alheio.
 
@@ -52,6 +60,12 @@ export type DbStatusInput = {
   schedulerStartedAt: number | null;
   /** Erro canônico com timestamp/estágio (listagem/diário têm os seus). */
   error: BackupErrorInfo | null;
+  /** Export de checkpoint em andamento agora. */
+  exportInFlight?: boolean;
+  /** Início da última tentativa de export. */
+  lastAttemptAt?: number | null;
+  /** Export adiado (RSS/lock) — retry curto, não é erro. */
+  deferredAt?: number | null;
 };
 
 export type DbStatusComputed = {
@@ -61,6 +75,8 @@ export type DbStatusComputed = {
   checkpointFresh: boolean;
   checkpointHealthy: boolean;
   bootGrace: boolean;
+  wakeGrace: boolean;
+  exporting: boolean;
   errorCurrent: boolean;
   online: boolean;
 };
@@ -87,6 +103,22 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     now - input.schedulerStartedAt < BOOT_GRACE_MS &&
     !errorCurrent &&
     (confirmedAt === null || confirmedAt <= input.restoredAt + 1000);
+  // Wake pós-hibernação: scheduler reiniciou há pouco e nenhum erro
+  // vigente — operando, mesmo com checkpoint velho e sucesso anterior
+  // ao restore (caso 21/12 16:59). Erro cancela na hora.
+  const wakeGrace =
+    driveAvailable &&
+    input.schedulerStartedAt !== null &&
+    now - input.schedulerStartedAt < BOOT_GRACE_MS &&
+    !errorCurrent;
+  // Export em andamento (tentativa recente): operando/exportando nunca
+  // amarela por idade do checkpoint. Tentativa >30min = travado, cai.
+  const exporting =
+    driveAvailable &&
+    !errorCurrent &&
+    ((Boolean(input.exportInFlight) &&
+      (input.lastAttemptAt == null || now - input.lastAttemptAt < CHECKPOINT_HEALTHY_MS)) ||
+      (input.deferredAt != null && now - input.deferredAt < BOOT_GRACE_MS));
   return {
     confirmedAt,
     confirmedSource,
@@ -94,7 +126,9 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     checkpointFresh,
     checkpointHealthy,
     bootGrace,
+    wakeGrace,
+    exporting,
     errorCurrent,
-    online: checkpointHealthy || bootGrace,
+    online: checkpointHealthy || bootGrace || wakeGrace || exporting,
   };
 }

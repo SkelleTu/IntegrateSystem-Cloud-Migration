@@ -82,10 +82,13 @@ assert.equal(st.online, false, "erro na 1a tentativa = amarelo honesto");
 st = computeDbStatus({ ...boot, schedulerStartedAt: NOW - BOOT_GRACE_MS - MIN });
 assert.equal(st.bootGrace, false);
 assert.equal(st.online, false);
-//    Sem restore não há graça (nada confirmado p/ se apoiar).
+//    Sem restore não há graça de BOOT, mas scheduler recém-(re)iniciado
+//    sem erro = operando (graça de wake), sem fingir durable.
 st = computeDbStatus({ ...base, schedulerStartedAt: NOW - MIN });
 assert.equal(st.bootGrace, false);
-assert.equal(st.online, false);
+assert.equal(st.wakeGrace, true);
+assert.equal(st.online, true);
+assert.equal(st.checkpointFresh, false);
 //    Drive indisponível não tem graça nem verde.
 st = computeDbStatus({ ...boot, driveAvailable: false });
 assert.equal(st.online, false);
@@ -95,6 +98,43 @@ assert.equal(st.online, false);
 for (let ageMin = 0; ageMin <= 29; ageMin += 1) {
   st = computeDbStatus({ ...base, localConfirmedAt: NOW - ageMin * MIN });
   assert.equal(st.online, true, `idade ${ageMin}min deveria ser verde`);
+}
+
+// 7) WAKE pós-hibernação (21/12 16:59, bolinha voltou amarela): sucesso
+//    anterior ao restore já existia, checkpoint envelheceu 90min entre
+//    usos, scheduler reiniciou no wake há 1min, sem erro => VERDE
+//    operando, durable honesto false. Erro vigente cancela.
+const wake = {
+  ...base,
+  localConfirmedAt: NOW - 90 * MIN,
+  restoredAt: NOW - 5 * 60 * MIN,
+  schedulerStartedAt: NOW - MIN,
+};
+st = computeDbStatus(wake);
+assert.equal(st.bootGrace, false, "graça de boot não valia neste caso");
+assert.equal(st.wakeGrace, true);
+assert.equal(st.online, true, "wake operando sem erro = verde");
+assert.equal(st.checkpointFresh, false, "durable não finge checkpoint fresco");
+st = computeDbStatus({ ...wake, error: { message: "upload falhou", at: NOW - MIN, stage: "upload" } });
+assert.equal(st.online, false, "erro vigente no wake = amarelo honesto");
+//    Export em andamento há 20min (179MB) com checkpoint de 90min: verde.
+st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 20 * MIN });
+assert.equal(st.exporting, true);
+assert.equal(st.online, true, "exportando sem erro = verde");
+//    Export travado há >30min: amarelo.
+st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 31 * MIN });
+assert.equal(st.online, false, "export travado = amarelo");
+//    Deferred recente (RSS/lock, retry curto): verde operando.
+st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, deferredAt: NOW - 2 * MIN });
+assert.equal(st.online, true, "deferred recente = verde");
+//    Ciclo completo sustentado: wake -> exportando -> confirmado fresco,
+//    verde em todas as fases, sem piscar amarelo no meio.
+for (const phase of [
+  { ...wake },
+  { ...wake, schedulerStartedAt: NOW - 16 * MIN, exportInFlight: true, lastAttemptAt: NOW - 14 * MIN },
+  { ...base, localConfirmedAt: NOW - MIN },
+]) {
+  assert.equal(computeDbStatus(phase).online, true, "ciclo wake/export/confirmação sempre verde");
 }
 
 console.log("verify-bolinha-definitiva comportamento OK");
@@ -143,7 +183,7 @@ assert(statusBar.includes("visibilitychange"), "poll ao voltar visível");
 assert(statusBar.includes("SEM CONEXÃO"), "erro de refetch mostra SEM CONEXÃO");
 assert(statusBar.includes("__AURA_BUILD__"), "build visível na StatusBar");
 // SW v9 + registro imediato guard em memória.
-assert(sw.includes("aura-system-pwa-v9"), "SW v9");
+assert(/aura-system-pwa-v(9|10)/.test(sw), "SW v9+");
 assert(sw.includes("response.ok"), "SW só cacheia ok");
 assert(sw.includes('cache: "no-store"'), "navegação no-store");
 assert(sw.includes("HASHED_ASSET"), "sem-hash fora do cache-first");
