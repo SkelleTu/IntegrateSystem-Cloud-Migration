@@ -23,7 +23,7 @@
   --color-input: 220 20% 10%;
   --color-ring: 190 100% 50%;
   
-  --color-card: 220 25% 5%;
+  --color-card: 217 41% 9%; /* Aura card opaco padrao #0d1521 */
   --color-card-foreground: 210 20% 100%;
   --color-card-border: 190 100% 50% / 0.1;
   
@@ -409,58 +409,51 @@
 .tour-spotlight-border {
   animation: tour-pulse 2s ease-in-out infinite;
 }
-/* Caixa enquadrado na tela (Victor 21/12/2026): a interface inteira cabe
-   em 100dvh em qualquer dispositivo, SEM rolagem da página. Só as listas
-   internas rolam (produtos e itens do carrinho); cabeçalho, busca, total e
-   ações ficam sempre visíveis. Navbar fixa = 72px no topo, StatusBar = 32px
-   embaixo (padding do .cashier-layout). */
-.cashier-shell { height: 100dvh; }
+/* Cashier responsive layout: portrait tablets must not force two full-height flex children into one viewport. */
 @media (max-width: 1023px) and (orientation: portrait) {
   .cashier-shell {
     position: fixed;
     inset: 0;
-    height: 100dvh;
-    overflow: hidden !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
   }
+
   .cashier-layout {
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-    overflow: hidden !important;
-  }
-  /* Produtos ocupam a fatia de cima e rolam por dentro */
-  .cashier-products {
-    flex: 1 1 40%;
-    min-height: 0 !important;
+    flex: none !important;
+    min-height: auto !important;
     height: auto !important;
+    overflow: visible !important;
+    padding-top: 64px !important;
+  }
+
+  .cashier-products {
+    flex: none !important;
+    min-height: 0 !important;
+    height: 54vh !important;
     overflow: hidden !important;
   }
-  /* Carrinho/pagamento ocupam o resto, também sem vazar da tela */
+
   .cashier-sidebar {
-    flex: 1 1 60%;
     width: 100% !important;
     height: auto !important;
     min-height: 0 !important;
+    flex: none !important;
     border-left: 0 !important;
+    border-top: 1px solid rgba(255,255,255,0.10);
   }
-  .cashier-sidebar > div { flex: 1; min-height: 0 !important; }
-  .cashier-cart-list { flex: 1; min-height: 0; }
-}
-/* Celular deitado / tela baixa: lado a lado compacto, tudo visível */
-@media (max-width: 1023px) and (orientation: landscape) {
-  .cashier-shell { overflow: hidden !important; }
-  .cashier-layout { flex-direction: row; height: 100%; min-height: 0; overflow: hidden !important; }
-  .cashier-products { flex: 1 1 auto; min-width: 0; min-height: 0 !important; }
-  .cashier-sidebar {
-    flex: 0 0 340px;
-    width: 340px !important;
-    height: auto !important;
+
+  .cashier-sidebar > div {
     min-height: 0 !important;
   }
-  .cashier-sidebar > div { flex: 1; min-height: 0 !important; }
-  .cashier-cart-list { flex: 1; min-height: 0; }
-  .cashier-search { padding: 8px !important; }
 }
+
+@media (max-width: 767px) and (orientation: portrait) {
+  .cashier-products {
+    height: 50vh !important;
+    padding: 12px !important;
+  }
+}
+
 
 /* Modo Desempenho: interrompe animações, pulsos, brilhos e efeitos caros em dispositivos móveis. */
 .aura-performance-mode *,
@@ -482,4 +475,40 @@
 
 .aura-performance-mode {
   background-attachment: scroll !important;
+}
+
+
+/* REGRA BASE Aura System (Victor, 21/12/2026 20:25): todos os cards/elementos
+   de todos os modulos sao OPACOS, todos da mesma cor, mesmo padrao visual
+   artistico/profissional, sem poluicao visual. Hierarquia por borda, sombra
+   e tipografia; cor de estado (verde/amarelo/vermelho) so pontual em
+   chips/alertas. Overlays de modal (bg-black/80, /95) nao sao cards e
+   mantem o escurecimento da tela. */
+:root {
+  --aura-card: #0d1521;
+  --aura-card-border: rgba(0, 229, 255, 0.16);
+}
+.shadcn-card,
+[class~="bg-white/5"], [class~="bg-white/10"], [class~="bg-white/12"],
+[class~="bg-white/20"], [class~="bg-white/[0.02]"], [class~="bg-white/[0.025]"],
+[class~="bg-white/[0.03]"], [class~="bg-white/[0.035]"], [class~="bg-white/[0.04]"],
+[class~="bg-white/[0.06]"], [class~="bg-white/[0.08]"], [class~="bg-white/[.03]"],
+[class~="bg-white/[.025]"], [class~="bg-white/[.04]"], [class~="bg-white/[.06]"],
+[class~="bg-white/[.07]"],
+[class~="bg-black/5"], [class~="bg-black/10"], [class~="bg-black/20"],
+[class~="bg-black/25"], [class~="bg-black/30"], [class~="bg-black/35"],
+[class~="bg-black/40"], [class~="bg-black/50"], [class~="bg-black/55"],
+[class~="bg-black/60"], [class~="bg-black/70"] {
+  background-color: var(--aura-card) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+/* Botoes: nunca transparentes/translucidos; mesma cor opaca do card. */
+button[class*="bg-cyan-400/"], button[class~="bg-transparent"] {
+  background-color: var(--aura-card) !important;
+}
+button[class*="hover:bg-cyan-400/"]:hover,
+button[class*="hover:bg-white/"]:hover {
+  background-color: var(--aura-card) !important;
+  border-color: rgba(0, 229, 255, 0.55) !important;
 }
