@@ -153,6 +153,21 @@ function installHistoryTracking() {
   window.addEventListener("hashchange", () => routeChanged("hashchange"));
 }
 
+// Ruído esperado NÃO é erro do renderer (21/12/2026): 401 de sessão
+// pós-logout/hibernação e 404 do GET cash-register/open (turno fechado é
+// estado normal) viravam janelinha de erros. Filtra na coleta.
+const EXPECTED_401_PATHS = new Set([
+  "/api/user", "/api/auth/me", "/api/hibernation", "/api/hibernation/activity",
+]);
+function isExpectedHttpNoise(method: string, rawUrl: string, status: number): boolean {
+  let path = rawUrl;
+  try { path = new URL(rawUrl, window.location.href).pathname; } catch { /* mantém cru */ }
+  if (status === 401 && (EXPECTED_401_PATHS.has(path)
+    || window.location.pathname.startsWith("/login"))) return true;
+  if (status === 404 && method === "GET" && path === "/api/cash-register/open") return true;
+  return false;
+}
+
 function requestFinished(
   event: string,
   message: string,
@@ -241,7 +256,9 @@ function installFetchTracking() {
 
       // Só erro HTTP vira telemetria; sucesso é o caminho normal e não
       // precisa custar request nem escrita no servidor.
-      if (!response.ok) {
+      if (!response.ok && isExpectedHttpNoise(method, rawUrl, response.status)) {
+        pendingRequests = Math.max(0, pendingRequests - 1);
+      } else if (!response.ok) {
         requestFinished(
           "network-request-http-error",
           `${method} ${safeUrl(rawUrl)} ${response.status}`,
@@ -327,7 +344,8 @@ function installXHRTracking() {
     this.addEventListener(
       "load",
       () => {
-        if (this.status >= 200 && this.status < 400) {
+        if ((this.status >= 200 && this.status < 400)
+          || isExpectedHttpNoise(info.method, info.url, this.status)) {
           pendingRequests = Math.max(0, pendingRequests - 1);
           return;
         }

@@ -474,6 +474,21 @@ export class PrintTransportUnavailableError extends Error {
     super(message); this.name = "PrintTransportUnavailableError"; this.transport = transport;
   }
 }
+
+/** AuraPrinter/rede offline (503 PRINTER_OFFLINE): não é falha transitória
+ *  de job — enfileirar retry só imprime papel velho quando o Windows volta.
+ *  Quem chama avisa uma vez, sem JSON cru (21/12/2026, abertura Nataly). */
+export class PrintTransportOfflineError extends Error {
+  code = "PRINTER_OFFLINE";
+  status: number;
+  constructor(message: string, status = 503) {
+    super(message); this.name = "PrintTransportOfflineError"; this.status = status;
+  }
+}
+export const isPrintOfflineError = (e: unknown): boolean =>
+  e instanceof PrintTransportOfflineError
+  || (e as any)?.code === "PRINTER_OFFLINE"
+  || /PRINTER_OFFLINE|APP WINDOWS OFFLINE|impressora.*offline/i.test(String((e as Error)?.message || e || ""));
 export interface PrintResult {
   ok: true; transport: PrintTransportKind; paper: PaperProfileId; copies: number;
   jobId?: string; queued?: boolean; warnings: string[];
@@ -565,7 +580,18 @@ export async function printViaAuraPrinter(doc: PrintDocument, settings: PrinterS
       body: JSON.stringify(buildPrintJobRequest(doc, settings, opts)),
       signal: ctrl?.signal,
     });
-    if (!res.ok) throw new Error(`AuraPrinter recusou o job (${res.status}): ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) {
+      // Extrai message/code do JSON do servidor — nunca despejar JSON cru
+      // no toast do caixa.
+      const raw = await res.text().catch(() => "");
+      let parsed: any = null;
+      try { parsed = JSON.parse(raw); } catch { /* corpo não-JSON */ }
+      const message = String(parsed?.message || parsed?.error || raw || `AuraPrinter recusou o job (${res.status}).`).slice(0, 240);
+      if (res.status === 503 || parsed?.code === "PRINTER_OFFLINE") {
+        throw new PrintTransportOfflineError(message, res.status);
+      }
+      throw new Error(message);
+    }
     const data = await res.json().catch(() => ({}));
     return { jobId: data?.id ?? data?.jobId ?? data?.job?.id };
   } finally { if (timer) clearTimeout(timer); }
@@ -775,6 +801,9 @@ export async function printDocumentWithQueue(doc: PrintDocument,
     return await printDocument(doc, settings, opts);
   } catch (e) {
     if (!QUEUEABLE.includes(settings.transport)) throw e;
+    // Offline não entra na fila: retry imprimiria a abertura velha quando
+    // o Windows voltasse. Propaga p/ o chamador avisar uma única vez.
+    if (isPrintOfflineError(e)) throw e;
     const job = printQueue.enqueue(doc, settings, { drawerKick: opts.drawerKick });
     return {
       ok: true, transport: settings.transport, paper: settings.paper,

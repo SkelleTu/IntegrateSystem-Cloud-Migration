@@ -104,7 +104,7 @@ import type { CartLineSnapshot, CustomerDraft, DenominationCount, PaymentDraft }
 import { DenominationCounter } from "@/components/cashier/DenominationCounter";
 import {
   buildOpeningReceipt, denominationBreakdown, emptyDenominationCounts,
-  printDocumentWithQueue, resolvePrinterSettings,
+  isPrintOfflineError, printDocumentWithQueue, resolvePrinterSettings,
 } from "@/lib/print-system";
 
 // Linha do carrinho em memória (antes da serialização p/ CartLineSnapshot).
@@ -443,7 +443,10 @@ export default function Cashier() {
       if (!res.ok) throw new Error(`Falha ao consultar fechamentos pendentes (${res.status}).`);
       return res.json();
     },
-    enabled: !!user,
+    // Só admin/owner: subordinada não pode agir na revisão e o card não
+    // pode pipocar na abertura dela (21/12/2026).
+    enabled: !!user && (user?.role === "admin" || user?.role === "owner"
+      || (user as any)?.masterAccessAuthorized === true),
     staleTime: 15000,
     refetchOnWindowFocus: true,
   });
@@ -458,6 +461,11 @@ export default function Cashier() {
       }),
     onSuccess: (data: any, input) => {
       queryClient.invalidateQueries({ queryKey: ["/api/cash-register/open"] });
+      if (data?.alreadyOpen) {
+        // Turno já estava aberto (clique duplo/retry): entra sem reimprimir.
+        toast({ title: "Caixa já estava aberto", description: "Turno retomado sem nova abertura." });
+        return;
+      }
       toast({ title: "Caixa aberto com sucesso!" });
       // Comprovante de abertura SÓ após sucesso, com nome do operador e a
       // contagem que virou o saldo. Falha de impressão não desfaz a abertura.
@@ -473,8 +481,17 @@ export default function Cashier() {
             if (result.queued) toast({ title: "Impressão de abertura na fila local",
               description: result.warnings.join(" ") });
           })
-          .catch((e) => toast({ title: "Caixa aberto, mas não imprimiu a abertura",
-            description: String(e?.message || e).slice(0, 240), variant: "destructive" }));
+          .catch((e) => {
+            // Impressora Windows offline: aviso único e informativo, sem
+            // fila de retry nem JSON cru (21/12/2026).
+            if (isPrintOfflineError(e)) {
+              toast({ title: "Caixa aberto. Impressora Windows offline — abertura não impressa." });
+              return;
+            }
+            toast({ title: "Caixa aberto, mas não imprimiu a abertura",
+              description: String(e?.message || e).replace(/^\d+:\s*/, "").slice(0, 240),
+              variant: "destructive" });
+          });
       }
     },
     onError: (error: any) => {
@@ -508,11 +525,23 @@ export default function Cashier() {
           });
         }
         
+        if (fiscalData && fiscalData.success === false) {
+          toast({ title: "Venda registrada, mas a NFC-e não foi emitida",
+            description: String(fiscalData.message || fiscalData.xMotivo || "Verifique o fiscal e reemita.")
+              .replace(/^\d+:\s*/, "").slice(0, 240),
+            variant: "destructive" });
+          return { sale, fiscalError: fiscalData };
+        }
         return { sale, fiscal: fiscalData };
-      } catch (e) {
+      } catch (e: any) {
+        // Nunca silêncio: venda feita sem NFC-e precisa aparecer p/ quem
+        // opera (21/12/2026 — subordinada emitia e o erro sumia no console).
         console.error("Erro na emissão automática:", e);
+        toast({ title: "Venda registrada, mas a NFC-e não foi emitida",
+          description: String(e?.message || e).replace(/^\d+:\s*/, "").slice(0, 240),
+          variant: "destructive" });
+        return { sale, fiscalError: e };
       }
-      return { sale };
     },
     onError: (error: any) => {
       const message = error instanceof Error ? error.message : "Não foi possível concluir a venda.";
@@ -863,7 +892,7 @@ export default function Cashier() {
               </CardContent>
             </Card>
           )}
-          {pendingReviews.length > 0 && (
+          {isAdmin && pendingReviews.length > 0 && (
             <Card className="bg-amber-500/10 backdrop-blur-xl border-amber-400/40 shadow-2xl rounded-2xl overflow-hidden">
               <CardContent className="p-5 space-y-4">
                 <div className="flex items-start gap-3">
