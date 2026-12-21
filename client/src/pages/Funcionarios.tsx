@@ -452,6 +452,16 @@ export default function Funcionarios() {
       {isMaster && <Button onClick={() => setWizard({ employee: null })} className="bg-cyan-400 text-black font-black uppercase tracking-widest">
         <Plus className="w-4 h-4 mr-2" />Cadastrar funcionário</Button>}
     </div>
+    {!isMaster && <div role="alert" className="mb-6 rounded-3xl border-2 border-amber-400/70 bg-amber-400/10 p-5 md:p-7 shadow-[0_0_40px_rgba(251,191,36,.15)]">
+      <div className="text-amber-300 text-xs md:text-sm font-black uppercase tracking-[.35em]">⚠ Aviso importante</div>
+      <p className="mt-3 text-xl md:text-3xl font-black leading-snug text-amber-100">
+        Estas informações de salário e crédito são restritas, para uso pessoal do funcionário.
+      </p>
+      <p className="mt-3 text-base md:text-lg font-semibold leading-relaxed text-white/85">
+        Não devem ser compartilhadas com outros funcionários nem com nenhum cliente.
+        O descumprimento pode acarretar desligamento e outras medidas cabíveis.
+      </p>
+    </div>}
     {!isMaster && (me.isLoading
       ? <p className="text-white/40">Carregando...</p>
       : me.data?.employee
