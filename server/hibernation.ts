@@ -70,8 +70,16 @@ export async function setHibernating(value: boolean, by: string) {
   // pendência pelo scheduler reiniciado — nunca fica preso sem dono.
   if (value) stopGoogleDriveBackupScheduler();
 }
-// Gate p/ o scheduler/flush pularem ciclos hibernando (sem import circular).
-setBackupSchedulerGate(isHibernating);
+// Gate p/ o scheduler/flush pularem ciclos hibernando (sem import
+// circular). App instalado em uso conta como atividade p/ o backup
+// (ele não depende da web acordada): checkpoint roda durante o uso,
+// sem virar a flag de hibernação da web.
+let lastInstalledAppAt = 0;
+export function noteInstalledAppActivity() { lastInstalledAppAt = Date.now(); }
+export function backupShouldPause(): boolean {
+  return isHibernating() && Date.now() - lastInstalledAppAt > 10 * 60_000;
+}
+setBackupSchedulerGate(backupShouldPause);
 // App instalado não depende da web acordada (Victor 19/12/2026):
 // bancos/login funcionam com a web hibernando, sem prompt de wake.
 // Hibernação é economia de custo da web, não trava do app; a sessão e
@@ -196,7 +204,9 @@ export function registerHibernation(app: Express) {
   app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     if (isInstalledAppRequest(req)) {
       // Uso real do app conta atividade só em escrita/login; polling de
-      // status não segura a instância acordada sozinho.
+      // status não segura a instância acordada sozinho. P/ o backup,
+      // qualquer uso do app (inclusive status) libera o checkpoint.
+      noteInstalledAppActivity();
       if (req.method !== "GET" && req.method !== "HEAD") noteRealActivity();
       return next();
     }

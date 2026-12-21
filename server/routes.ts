@@ -1273,7 +1273,7 @@ export async function registerRoutes(
     const { getReplicaSyncStatus } = await import("./replicaSync.js");
     const replicas = getReplicaSyncStatus();
     const fullStatus = isMasterAccount((req as any).user) || Boolean((req as any).auroraOperator || (req as any).mcpClaims);
-    const serverBuild = process.env.AURA_BUILD_SHA || process.env.K_REVISION || "dev";
+    const serverBuild = (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev";
     const message = computed.checkpointFresh
       ? "Banco principal ativo e checkpoint confirmado no Google Drive."
       : computed.bootGrace
