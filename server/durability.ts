@@ -31,6 +31,7 @@ export const DURABLE_TABLES = new Set([
   // Funcionários + crédito mensal (21/12/2026): funcionário, descontos de
   // folha, auditoria e o crédito interno que o sustenta, write-through igual.
   "employees","employee_payroll_deductions","employee_audit",
+  "employee_time_punches","employee_face_enrollments",
   "credit_internal_customers","credit_internal_purchases",
   "credit_internal_payments","credit_internal_authorizations","credit_internal_audit",
 ]);

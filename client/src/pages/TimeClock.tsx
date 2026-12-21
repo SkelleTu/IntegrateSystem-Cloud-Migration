@@ -1,267 +1,245 @@
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useUser } from "@/hooks/use-auth";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { apiRequest, queryClient } from "@/lib/queryClient";
+import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
-import { Fingerprint, History, ArrowLeft, Clock, Calendar } from "lucide-react";
-import { useLocation } from "wouter";
-import { Card, CardContent } from "@/components/ui/card";
-import auraLogo from "@assets/AURA_1768346008566.png";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Camera, Clock, ScanFace } from "lucide-react";
+
+// Ponto do funcionário freelancer (21/12/2026): batido no aparelho mestre
+// da padaria. Câmera com foto de presença + prova de vida (piscar/mexer a
+// cabeça) + PIN do funcionário; foto de referência cadastrada uma vez com
+// consentimento para conferência visual do master. Horas/dias reais somam
+// o salário da competência e geram o crédito (Funcionários → Meu Crédito).
+const brl = (v: any) => new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(Number(v || 0));
+const errMsg = (e: Error) => { let m = e.message; try { m = JSON.parse(m.replace(/^\d+:\s*/, "")).message || m; } catch {} return m; };
+
+function useCamera() {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const [on, setOn] = useState(false);
+  const start = async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 } }, audio: false });
+    streamRef.current = stream;
+    if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
+    setOn(true);
+  };
+  const stop = () => { streamRef.current?.getTracks().forEach((t) => t.stop()); streamRef.current = null; setOn(false); };
+  useEffect(() => () => stop(), []);
+  const capture = (): string | null => {
+    const v = videoRef.current; if (!v || !v.videoWidth) return null;
+    const c = document.createElement("canvas");
+    const scale = Math.min(1, 480 / v.videoWidth);
+    c.width = Math.round(v.videoWidth * scale); c.height = Math.round(v.videoHeight * scale);
+    c.getContext("2d")?.drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", 0.72);
+  };
+  // Prova de vida simples: diferença entre quadros enquanto a pessoa pisca
+  // e mexe levemente a cabeça; foto parada não gera movimento suficiente.
+  const liveness = async (ms = 3500): Promise<number> => {
+    const v = videoRef.current; if (!v) return 0;
+    const c = document.createElement("canvas"); c.width = 96; c.height = 72;
+    const ctx = c.getContext("2d"); if (!ctx) return 0;
+    let prev: Uint8ClampedArray | null = null, events = 0, lastEvent = 0;
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      ctx.drawImage(v, 0, 0, 96, 72);
+      const data = ctx.getImageData(0, 0, 96, 72).data;
+      if (prev) {
+        let diff = 0;
+        for (let i = 0; i < data.length; i += 16) diff += Math.abs(data[i] - prev[i]);
+        const avg = diff / (data.length / 16);
+        if (avg > 6 && Date.now() - lastEvent > 500) { events++; lastEvent = Date.now(); }
+      }
+      prev = data;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    return events;
+  };
+  return { videoRef, on, start, stop, capture, liveness };
+}
+
+function MasterBoard() {
+  const { toast } = useToast();
+  const qc = useQueryClient();
+  const cam = useCamera();
+  const [selected, setSelected] = useState<number | null>(null);
+  const [pin, setPin] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState("");
+  const board = useQuery<any>({
+    queryKey: ["timeclock-board"],
+    queryFn: async () => { const r = await fetch("/api/employees/timeclock/board"); if (!r.ok) throw new Error("Falha"); return r.json(); },
+  });
+  const employees: any[] = board.data?.employees || [];
+  const emp = employees.find((e) => e.id === selected) || employees[0];
+  const refresh = () => { qc.invalidateQueries({ queryKey: ["timeclock-board"] }); qc.invalidateQueries({ queryKey: ["employees-list"] }); };
+  const fail = (e: Error) => toast({ title: "Não foi possível", description: errMsg(e), variant: "destructive" });
+
+  const enroll = useMutation({
+    mutationFn: async () => {
+      if (!consent) throw new Error("Confirme o consentimento do funcionário.");
+      if (!cam.on) await cam.start();
+      await new Promise((r) => setTimeout(r, 600));
+      const photo = cam.capture();
+      if (!photo) throw new Error("Câmera não capturou a foto.");
+      const r = await apiRequest("POST", `/api/employees/${emp.id}/face-enroll`, { photo, consent: true });
+      return r.json();
+    },
+    onSuccess: () => { toast({ title: "Foto de referência cadastrada" }); setConsent(false); refresh(); },
+    onError: fail,
+  });
+  const removeEnroll = useMutation({
+    mutationFn: async () => { const r = await apiRequest("DELETE", `/api/employees/${emp.id}/face-enroll`); return r.json(); },
+    onSuccess: () => { toast({ title: "Foto de referência apagada" }); refresh(); },
+    onError: fail,
+  });
+  const setPinMut = useMutation({
+    mutationFn: async () => { const r = await apiRequest("POST", `/api/employees/${emp.id}/pin`, { pin: newPin }); return r.json(); },
+    onSuccess: () => { toast({ title: "PIN definido" }); setNewPin(""); refresh(); },
+    onError: fail,
+  });
+  const punch = async (fallback = false) => {
+    try {
+      setBusy(fallback ? "fallback" : "punch");
+      let photo: string | null = null, blinks = 0;
+      if (!fallback) {
+        if (!cam.on) await cam.start();
+        toast({ title: "Olhe para a câmera", description: "Pisque e mexa levemente a cabeça..." });
+        blinks = await cam.liveness();
+        photo = cam.capture();
+        if (!photo) throw new Error("Câmera não capturou a foto.");
+        if (blinks < 1) throw new Error("Prova de vida não detectada: pisque e mexa a cabeça olhando para a câmera.");
+      }
+      const r = await apiRequest("POST", "/api/employees/timeclock/punch",
+        { employeeId: emp.id, pin, photo, blinks, fallback, reason });
+      const d = await r.json();
+      toast({ title: d.punch.type === "in" ? `Entrada registrada — ${d.employeeName}` : `Saída registrada — ${d.employeeName}`,
+        description: `${d.totalHours}h em ${d.daysWorked} dia(s) • salário apurado ${brl(d.accruedSalary)}` });
+      setPin(""); setReason(""); refresh();
+    } catch (e: any) { fail(e); } finally { setBusy(""); }
+  };
+
+  if (board.isLoading) return <p className="text-white/40">Carregando...</p>;
+  if (!emp) return <p className="text-white/40">Nenhum funcionário ativo. Cadastre em Funcionários.</p>;
+  return <div className="space-y-4">
+    <div className="flex flex-wrap gap-2">
+      {employees.map((e) => <Button key={e.id} size="sm" variant="outline" onClick={() => setSelected(e.id)}
+        className={emp.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
+        {e.fullName || e.username} • {e.openShift ? "trabalhando" : "fora"} • {e.totalHours}h
+      </Button>)}
+    </div>
+    <div className="grid lg:grid-cols-2 gap-4">
+      <Card className="bg-white/[.03] border-white/10">
+        <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2"><ScanFace className="w-4 h-4 text-cyan-300" />Bater ponto — {emp.fullName || emp.username}</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="relative rounded-xl overflow-hidden bg-black/60 border border-white/10 aspect-[4/3]">
+            <video ref={cam.videoRef} playsInline muted className="w-full h-full object-cover" />
+            {!cam.on && <div className="absolute inset-0 flex items-center justify-center text-white/40 text-sm">Câmera desligada</div>}
+            {emp.referencePhoto && <img src={emp.referencePhoto} alt="Referência" className="absolute bottom-2 right-2 w-16 h-16 object-cover rounded-lg border border-cyan-400/50" />}
+          </div>
+          <p className="text-xs text-white/50">
+            {emp.faceEnrolled ? "Foto de referência cadastrada (canto da câmera, para conferência)." : "Sem foto de referência: cadastre uma vez ao lado."}
+            {" "}{emp.openShift ? "Próxima batida: SAÍDA." : "Próxima batida: ENTRADA."}
+            {" "}Tolerância de {emp.toleranceMinutes} min. Mês: {emp.totalHours}h em {emp.daysWorked} dia(s), salário apurado {brl(emp.accruedSalary)}.
+          </p>
+          <div>
+            <Label className="text-white/60 text-xs">PIN do funcionário</Label>
+            <Input value={pin} inputMode="numeric" type="password" maxLength={6} onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
+              className="bg-white/5 border-white/10 text-white text-center text-2xl tracking-[.5em]" placeholder="••••" />
+          </div>
+          <div className="flex gap-2">
+            {!cam.on && <Button variant="outline" className="border-white/15 text-white" onClick={() => cam.start().catch(fail)}><Camera className="w-4 h-4 mr-2" />Ligar câmera</Button>}
+            <Button disabled={!!busy || pin.length < 4} onClick={() => punch(false)} className="flex-1 bg-cyan-400 text-black font-black h-12">
+              {busy === "punch" ? "Verificando..." : emp.openShift ? "Registrar SAÍDA" : "Registrar ENTRADA"}
+            </Button>
+          </div>
+          <div className="pt-2 border-t border-white/10 space-y-2">
+            <Label className="text-white/60 text-xs">Sem câmera (fallback, só com aprovação do master)</Label>
+            <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Motivo (ex.: câmera quebrada)"
+              className="bg-white/5 border-white/10 text-white" />
+            <Button disabled={!!busy || pin.length < 4 || !reason.trim()} variant="outline" onClick={() => punch(true)}
+              className="w-full border-amber-400/40 text-amber-300">Bater sem câmera (auditado)</Button>
+          </div>
+        </CardContent>
+      </Card>
+      <div className="space-y-4">
+        <Card className="bg-white/[.03] border-white/10">
+          <CardHeader><CardTitle className="text-sm text-white">Cadastro da foto de referência</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <p className="text-xs text-white/50">Uma vez só, com o funcionário presente neste aparelho. A foto fica guardada para conferência visual de cada batida e pode ser apagada pelo master a qualquer momento.</p>
+            <label className="flex items-start gap-2 text-sm text-white/70">
+              <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} className="mt-1" />
+              O funcionário consente guardar a foto de referência para o ponto.
+            </label>
+            <Button disabled={enroll.isPending || !consent} onClick={() => enroll.mutate()} className="w-full bg-cyan-400 text-black font-black">
+              {enroll.isPending ? "Capturando..." : emp.faceEnrolled ? "Recadastrar foto" : "Cadastrar foto"}
+            </Button>
+            {emp.faceEnrolled && <Button disabled={removeEnroll.isPending} variant="outline" onClick={() => removeEnroll.mutate()}
+              className="w-full border-red-400/40 text-red-300">Apagar foto de referência</Button>}
+          </CardContent>
+        </Card>
+        <Card className="bg-white/[.03] border-white/10">
+          <CardHeader><CardTitle className="text-sm text-white">PIN do funcionário</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <p className="text-xs text-white/50">{emp.pinSet ? "PIN já definido." : "Sem PIN: defina para liberar o ponto."} Só o funcionário deve saber o PIN dele.</p>
+            <Input value={newPin} inputMode="numeric" maxLength={6} onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
+              placeholder="Novo PIN (4 a 6 dígitos)" className="bg-white/5 border-white/10 text-white" />
+            <Button disabled={setPinMut.isPending || newPin.length < 4} onClick={() => setPinMut.mutate()} className="w-full bg-cyan-400 text-black font-black">Salvar PIN</Button>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  </div>;
+}
+
+function OwnHours() {
+  const q = useQuery<any>({
+    queryKey: ["timeclock-me"],
+    queryFn: async () => { const r = await fetch("/api/employees/me/timeclock"); if (!r.ok) throw new Error("Falha"); return r.json(); },
+  });
+  const t = q.data?.timeClock;
+  if (q.isLoading) return <p className="text-white/40">Carregando...</p>;
+  if (!t) return <p className="text-white/40">Conta não vinculada a um funcionário.</p>;
+  return <div className="space-y-4">
+    <Card className="bg-white/[.03] border-white/10"><CardContent className="p-5 space-y-1">
+      <div className="text-3xl font-black text-white">{t.totalHours}h <span className="text-base text-white/50">em {t.daysWorked} dia(s) — competência {t.competence}</span></div>
+      <p className="text-sm text-white/60">Salário apurado: <b className="text-white">{brl(t.accruedSalary)}</b> • tolerância de {t.toleranceMinutes} min
+        {t.openShift ? " • expediente aberto agora" : ""}</p>
+      <p className="text-xs text-white/40">O ponto é batido no aparelho principal da padaria, com câmera e seu PIN. Sem batida no dia, sem salário do dia e sem crédito.</p>
+    </CardContent></Card>
+    <Card className="bg-white/[.03] border-white/10">
+      <CardHeader><CardTitle className="text-sm text-white">Dias trabalhados</CardTitle></CardHeader>
+      <CardContent className="space-y-2">
+        {t.days.length === 0 && <p className="text-sm text-white/40">Nenhuma batida nesta competência.</p>}
+        {t.days.map((d: any) => <div key={d.date} className="p-3 rounded-lg border border-white/5 bg-black/20 flex flex-wrap gap-3 items-center">
+          <b className="text-white text-sm">{new Date(d.date + "T12:00:00").toLocaleDateString("pt-BR")}</b>
+          <span className="text-xs text-white/50">{d.punches.map((p: any) =>
+            `${p.type === "in" ? "Entrada" : "Saída"} ${new Date(p.at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`).join(" • ")}</span>
+          <b className="text-white ml-auto">{d.worked ? `${Math.floor(d.minutes / 60)}h${String(d.minutes % 60).padStart(2, "0")}` : "—"}</b>
+        </div>)}
+      </CardContent>
+    </Card>
+  </div>;
+}
 
 export default function TimeClock() {
   const { data: user } = useUser();
-  const [, setLocation] = useLocation();
-  const { toast } = useToast();
-
-  const { data: timeClockStatus, refetch: refetchStatus } = useQuery<any>({
-    queryKey: ["/api/time-clock/status"],
-    enabled: !!user
-  });
-
-  const { data: timeClockHistory, refetch: refetchHistory } = useQuery<any[]>({
-    queryKey: ["/api/time-clock/history"],
-    enabled: !!user
-  });
-
-  const registerFingerprintMutation = useMutation({
-    mutationFn: async () => {
-      try {
-        toast({ title: "Iniciando...", description: "Por favor, siga as instruções do seu navegador para ler sua digital." });
-        const challenge = window.crypto.getRandomValues(new Uint8Array(32));
-        const credential = await navigator.credentials.create({
-          publicKey: {
-            challenge,
-            rp: { name: "Aura" },
-            user: {
-              id: window.crypto.getRandomValues(new Uint8Array(16)),
-              name: user?.username || "user",
-              displayName: user?.username || "User"
-            },
-            pubKeyCredParams: [{ alg: -7, type: "public-key" }],
-            authenticatorSelection: {
-              authenticatorAttachment: "platform",
-              userVerification: "required"
-            },
-            timeout: 60000
-          }
-        });
-        if (!credential) throw new Error("Falha ao acessar sensor biométrico.");
-        const fpId = (credential as any).id;
-        const res = await apiRequest("POST", "/api/auth/register-fingerprint", { fingerprintId: fpId });
-        return res.json();
-      } catch (err: any) {
-        if (err.name === "NotAllowedError") {
-          throw new Error("Operação cancelada ou sensor não encontrado.");
-        }
-        throw new Error("Erro ao ler digital real.");
-      }
-    },
-    onSuccess: () => {
-      toast({ title: "Sucesso", description: "Sua digital foi cadastrada!" });
-      queryClient.invalidateQueries({ queryKey: ["/api/user"] });
-    },
-    onError: (error: any) => toast({ title: "Falha", description: error.message, variant: "destructive" })
-  });
-
-  const registerClockMutation = useMutation({
-    mutationFn: async (type: string) => {
-      if (!user?.fingerprintId) throw new Error("Cadastre sua digital primeiro!");
-      try {
-        const challenge = window.crypto.getRandomValues(new Uint8Array(32));
-        const savedId = Uint8Array.from(atob(user.fingerprintId.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-        const assertion = await navigator.credentials.get({
-          publicKey: {
-            challenge,
-            allowCredentials: [{ id: savedId, type: "public-key" }],
-            userVerification: "required",
-            timeout: 60000
-          }
-        });
-        if (!assertion) throw new Error("Verificação falhou.");
-        const res = await apiRequest("POST", "/api/time-clock/register", { type, fingerprintId: user.fingerprintId });
-        return res.json();
-      } catch (err: any) {
-        throw new Error("Digital não reconhecida.");
-      }
-    },
-    onSuccess: (data) => {
-      const labels: Record<string, string> = {
-        in: "Expediente Iniciado",
-        break_start: "Intervalo Iniciado",
-        break_end: "Expediente Retomado",
-        out: "Expediente Finalizado"
-      };
-      toast({ title: labels[data.type] || "Ponto Registrado" });
-      refetchStatus();
-      refetchHistory();
-    },
-    onError: (error: any) => toast({ title: "Erro", description: error.message, variant: "destructive" })
-  });
-
-  const getNextAction = () => {
-    if (!timeClockStatus?.latest) return { type: "in", label: "Iniciar Expediente" };
-    const lastType = timeClockStatus.latest.type;
-    if (lastType === "in") return { type: "break_start", label: "Intervalo" };
-    if (lastType === "break_start") return { type: "break_end", label: "Retomar Expediente" };
-    if (lastType === "break_end") return { type: "out", label: "Término de Expediente" };
-    return { type: "in", label: "Iniciar Expediente" };
-  };
-
-  const currentAction = getNextAction();
-
-  if (!user) return null;
-
-  return (
-    <div className="relative min-h-screen w-full overflow-hidden bg-black flex flex-col items-center">
-      {/* Background Image with matching effects */}
-      <div 
-        className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat opacity-20 scale-[1.05] blur-[4px]"
-        style={{ backgroundImage: `url(https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&q=80&w=2564)` }}
-      />
-      
-      {/* Dark Overlay Gradient */}
-      <div className="absolute inset-0 z-1 bg-gradient-to-b from-black/60 via-black/80 to-black pointer-events-none" />
-
-      <div className="relative z-10 w-full max-w-4xl p-6 flex flex-col gap-8">
-        {/* Header Section */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <Button 
-              variant="outline" 
-              size="icon" 
-              onClick={() => setLocation("/app")} 
-              className="bg-white/5 border-white/10 hover:bg-white/20 transition-all rounded-full h-12 w-12"
-            >
-              <ArrowLeft className="w-5 h-5 text-white" />
-            </Button>
-            <div>
-              <h1 className="text-3xl font-black italic uppercase text-white tracking-tighter leading-none">Ponto <span className="text-primary">Digital</span></h1>
-              <p className="text-[10px] text-zinc-500 font-bold uppercase tracking-[0.3em] mt-1 italic">Sistema de Biometria Aura</p>
-            </div>
-          </div>
-          <div className="hidden md:flex items-center gap-3 px-6 py-3 rounded-2xl bg-white/5 border border-white/10 backdrop-blur-md">
-            <Clock className="w-4 h-4 text-primary animate-pulse" />
-            <span className="text-white font-black italic uppercase text-xs tracking-widest">
-              {new Date().toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' })}
-            </span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          {/* Main Action Card */}
-          <div className="lg:col-span-7">
-            <Card className="bg-black/40 backdrop-blur-2xl border-white/10 overflow-hidden relative group">
-              <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent pointer-events-none" />
-              <CardContent className="p-10 flex flex-col items-center text-center relative z-10">
-                <div className="mb-10 relative">
-                  <div className="absolute -inset-16 bg-primary/20 rounded-full blur-[60px] opacity-50 group-hover:opacity-100 transition-opacity duration-700" />
-                  <div className="relative bg-white/5 p-8 rounded-full border border-white/10 backdrop-blur-md">
-                    <Fingerprint className="w-24 h-24 text-primary drop-shadow-[0_0_15px_rgba(0,229,255,0.6)]" />
-                  </div>
-                </div>
-
-                <div className="space-y-2 mb-10">
-                  <p className="text-[10px] uppercase font-black tracking-[0.4em] text-primary/70 italic">Próxima Ação</p>
-                  <h3 className="text-4xl font-black italic uppercase text-white tracking-tighter leading-tight">
-                    {currentAction.label}
-                  </h3>
-                </div>
-                
-                {!user.fingerprintId ? (
-                  <Button 
-                    size="lg" 
-                    className="w-full h-16 md:h-20 bg-primary hover:bg-primary/90 text-white transition-all duration-300 font-black italic text-xl md:text-2xl rounded-2xl md:rounded-3xl shadow-[0_0_40px_-5px_rgba(0,229,255,0.3)] hover:shadow-[0_0_60px_-5px_rgba(0,229,255,0.5)] group overflow-hidden relative"
-                    onClick={() => registerFingerprintMutation.mutate()}
-                  >
-                    <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-700" />
-                    CONFIGURAR BIOMETRIA
-                  </Button>
-                ) : (
-                  <Button 
-                    size="lg" 
-                    className="w-full h-16 md:h-20 bg-primary hover:bg-primary/90 text-white transition-all duration-300 font-black italic text-xl md:text-2xl rounded-2xl md:rounded-3xl shadow-[0_0_40px_-5px_rgba(0,229,255,0.3)] hover:shadow-[0_0_60px_-5px_rgba(0,229,255,0.5)] group overflow-hidden relative"
-                    onClick={() => registerClockMutation.mutate(currentAction.type)}
-                  >
-                    <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-700" />
-                    <Fingerprint className="w-6 h-6 mr-2" />
-                    REGISTRAR PONTO
-                  </Button>
-                )}
-
-                <div className="mt-10 pt-8 border-t border-white/10 w-full flex flex-col items-center gap-2">
-                  <div className="flex items-center gap-3">
-                    <div className="w-2 h-2 rounded-full bg-primary animate-ping" />
-                    <p className="text-[11px] text-zinc-300 uppercase font-black tracking-widest italic">
-                      Operador: <span className="text-white">{user.username}</span>
-                    </p>
-                  </div>
-                  <p className="text-[9px] text-zinc-500 uppercase font-bold tracking-widest">
-                    ID: {user.id} • {user.fingerprintId ? "Biometria Verificada" : "Aguardando Cadastro"}
-                  </p>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-
-          {/* Sidebar / History Section */}
-          <div className="lg:col-span-5 flex flex-col gap-6">
-            <div className="flex items-center justify-between px-2">
-              <div className="flex items-center gap-3">
-                <div className="p-2 rounded-lg bg-primary/10 border border-primary/20">
-                  <History className="w-4 h-4 text-primary" />
-                </div>
-                <span className="text-[12px] font-black uppercase tracking-[0.2em] italic text-white">Linha do Tempo</span>
-              </div>
-              <Calendar className="w-4 h-4 text-zinc-600" />
-            </div>
-
-            <div className="space-y-3 max-h-[500px] overflow-y-auto pr-2 custom-scrollbar">
-              {timeClockHistory?.length ? timeClockHistory.map((clock) => {
-                const labels: Record<string, string> = { 
-                  in: "Entrada", 
-                  break_start: "Intervalo", 
-                  break_end: "Retorno", 
-                  out: "Saída" 
-                };
-                const colors: Record<string, string> = {
-                  in: "text-primary",
-                  break_start: "text-yellow-500",
-                  break_end: "text-primary",
-                  out: "text-red-500"
-                };
-                return (
-                  <div 
-                    key={clock.id} 
-                    className="p-5 border border-white/5 rounded-2xl bg-white/[0.03] backdrop-blur-md hover:bg-white/[0.06] transition-all group"
-                  >
-                    <div className="flex justify-between items-center mb-2">
-                      <p className={`font-black italic uppercase text-[12px] tracking-wider ${colors[clock.type] || "text-zinc-300"}`}>
-                        {labels[clock.type] || "Ponto"}
-                      </p>
-                      <div className="h-[1px] flex-1 mx-4 bg-white/5 group-hover:bg-white/10 transition-all" />
-                      <p className="text-[10px] font-bold text-zinc-500 uppercase">
-                        {new Date(clock.timestamp).toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' })}
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <p className="text-[9px] font-bold text-zinc-600 uppercase tracking-widest">
-                        {new Date(clock.timestamp).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: 'long' })}
-                      </p>
-                      <div className="px-2 py-0.5 rounded-full bg-white/5 border border-white/5 text-[8px] font-black text-zinc-500 uppercase italic">Registro</div>
-                    </div>
-                  </div>
-                );
-              }) : (
-                <div className="p-10 border border-dashed border-white/10 rounded-2xl flex flex-col items-center justify-center text-center">
-                  <Clock className="w-8 h-8 text-zinc-800 mb-4" />
-                  <p className="text-[10px] font-bold text-zinc-600 uppercase tracking-widest italic">Nenhum registro hoje</p>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+  const isMaster = String((user as any)?.role || "").toLowerCase() === "owner" ||
+    String((user as any)?.username || "").toLowerCase() === "skelletu";
+  return <div className="min-h-screen px-4 md:px-8 pt-24 pb-24 text-white"><div className="max-w-[1400px] mx-auto">
+    <div className="mb-6">
+      <div className="text-[10px] font-black uppercase tracking-[.45em] text-cyan-400/60 flex items-center gap-2"><Clock className="w-3 h-3" />Funcionários</div>
+      <h1 className="text-4xl md:text-5xl font-black mt-2">Ponto</h1>
+      <p className="text-white/40 text-sm mt-2">{isMaster
+        ? "Aparelho principal da padaria: o funcionário olha para a câmera, pisca, digita o PIN dele e bate entrada/saída. Horas reais somam o salário e o crédito."
+        : "Suas horas, dias trabalhados e salário apurado da competência."}</p>
     </div>
-  );
+    {isMaster ? <MasterBoard /> : <OwnHours />}
+  </div></div>;
 }
-
