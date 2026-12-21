@@ -18,6 +18,13 @@ const master = (req: Request) => Boolean(req.isAuthenticated?.() && req.user &&
   (String((req.user as any).role || "").toLowerCase() === "owner" ||
    String((req.user as any).username || "").toLowerCase() === "skelletu" ||
    (req.user as any).__masterAccessAuthorized === true));
+// Master de verdade vs funcionário com elevação temporária pela senha
+// mestre (/api/auth/authorize-master, 5 min): elevação só edita o próprio
+// perfil/calendário, nunca o de outro funcionário.
+const realMaster = (req: Request) => Boolean(req.isAuthenticated?.() && req.user &&
+  (String((req.user as any).role || "").toLowerCase() === "owner" ||
+   String((req.user as any).username || "").toLowerCase() === "skelletu"));
+const masterElevated = (req: Request) => Boolean((req.user as any)?.__masterAccessAuthorized === true);
 const eid = (req: Request) => Number((req.user as any)?.enterpriseId || 0);
 const uid = (req: Request) => Number((req.user as any)?.id || 0);
 const cents = (v: any) => Math.max(0, Math.round((typeof v === "number" ? v : Number(String(v ?? 0).includes(",") ? String(v).replace(/\./g, "").replace(",", ".") : v)) * 100));
@@ -50,7 +57,12 @@ function ensure() {
     "CREATE TABLE IF NOT EXISTS employee_face_enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL UNIQUE,photo_data TEXT NOT NULL,consent_at INTEGER NOT NULL,consent_version TEXT NOT NULL DEFAULT 'v1',created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);" +
     // Digital (WebAuthn) do funcionário no aparelho mestre: só a chave
     // pública fica no servidor; nada biométrico sai do aparelho.
-    "CREATE TABLE IF NOT EXISTS employee_webauthn_credentials(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,credential_id TEXT NOT NULL UNIQUE,public_key TEXT NOT NULL,sign_count INTEGER NOT NULL DEFAULT 0,transports TEXT,created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS employee_webauthn_credentials(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,credential_id TEXT NOT NULL UNIQUE,public_key TEXT NOT NULL,sign_count INTEGER NOT NULL DEFAULT 0,transports TEXT,created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER);" +
+    // Calendário do funcionário (21/12/2026 19:32): master marca/desmarca
+    // folga por dia, por dia da semana no mês ou no ano inteiro. Salário
+    // freelancer com base em 30 dias: dia marcado conta, folga não conta;
+    // ponto continua valendo para as horas reais do dia.
+    "CREATE TABLE IF NOT EXISTS employee_day_schedule(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,date TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'off',scope TEXT NOT NULL DEFAULT 'day',actor_user_id INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,UNIQUE(employee_id,date))",
   );
   const cols = rows("PRAGMA table_info(employees)").map((c: any) => c.name);
   const add = (name: string, ddl: string) => { if (!cols.includes(name)) localSqlite.exec(`ALTER TABLE employees ADD COLUMN ${ddl}`); };
@@ -93,6 +105,8 @@ async function confirmDurable(employeeId: number, auditId = 0) {
   if (enr) queueDurableRow("employee_face_enrollments", Number(enr.id));
   for (const c of rows("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [employeeId]))
     queueDurableRow("employee_webauthn_credentials", Number(c.id));
+  for (const s of rows("SELECT id FROM employee_day_schedule WHERE employee_id=?", [employeeId]))
+    queueDurableRow("employee_day_schedule", Number(s.id));
   await flushDurableRows();
   requestDurableCheckpoint("employees");
   persistLocalSqlite();
@@ -184,7 +198,82 @@ function timeSummary(emp: any, comp?: string) {
     days: [...days.values()].sort((a: any, b: any) => a.date.localeCompare(b.date)),
   };
 }
-const effectiveSalaryCents = (emp: any) => timeSummary(emp).accruedCents;
+// ===== Calendário do funcionário: folgas negociadas, base 30 dias =====
+// Dia marcado trabalhado conta, folga desmarcada não conta. Valor do dia:
+// mensal = salário/30; diária = valor da diária; hora = valor-hora × horas
+// combinadas do dia (sem horário combinado, 8h). Ponto continua valendo:
+// dia com batida completa paga as horas reais (modo hora) mesmo se estava
+// marcado folga — trabalhou, conta. Clicar numa folga recalcula na hora
+// salário do mês, crédito (percentual) e salário após desconto.
+const BASE_DAYS = 30;
+const spToday = () => spParts(Date.now()).date;
+export function calendarDayValueCents(emp: any): number {
+  const mode = String(emp.pay_mode || "hourly");
+  if (mode === "monthly") return Math.round(Number(emp.salary_cents || 0) / BASE_DAYS);
+  if (mode === "daily") return Number(emp.daily_rate_cents || 0);
+  const es = hm(emp.expected_start), ee = hm(emp.expected_end);
+  const hours = es !== null && ee !== null && ee > es ? (ee - es) / 60 : 8;
+  return Math.round(Number(emp.hourly_rate_cents || 0) * hours);
+}
+function punchMinutesByDate(emp: any, year: number, month: number) {
+  const start = Date.UTC(year, month - 1, 1) + 3 * 3600e3;
+  const end = Date.UTC(year, month, 1) + 3 * 3600e3 - 1;
+  const punches = rows(
+    "SELECT id,type,punched_at FROM employee_time_punches WHERE employee_id=? AND status='confirmed' AND punched_at>=? AND punched_at<=? ORDER BY punched_at,id",
+    [emp.id, start - 86400e3, end]);
+  const byDate = new Map<string, number>();
+  let openIn: any = null;
+  for (const p of punches) {
+    if (p.type === "in") openIn = p;
+    else if (p.type === "out" && openIn) {
+      const d = spParts(Number(openIn.punched_at)).date;
+      byDate.set(d, (byDate.get(d) || 0) + payableMinutes(emp, Number(openIn.punched_at), Number(p.punched_at)));
+      openIn = null;
+    }
+  }
+  return byDate;
+}
+export function calendarSummary(emp: any, year: number, month: number) {
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const prefix = `${year}-${String(month).padStart(2, "0")}-`;
+  const schedule = new Map<string, any>(
+    rows("SELECT date,status,scope FROM employee_day_schedule WHERE employee_id=? AND date LIKE ?", [emp.id, `${prefix}%`])
+      .map((s: any) => [s.date, s]));
+  const punched = punchMinutesByDate(emp, year, month);
+  const dayValue = calendarDayValueCents(emp);
+  const mode = String(emp.pay_mode || "hourly");
+  const today = spToday();
+  let salaryCents = 0, workedDays = 0, offDays = 0;
+  const days = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    const date = `${prefix}${String(d).padStart(2, "0")}`;
+    const weekday = new Date(Date.UTC(year, month - 1, d)).getUTCDay();
+    const off = schedule.get(date)?.status === "off";
+    const minutes = punched.get(date) || 0;
+    const hasPunch = minutes > 0;
+    let valueCents = 0;
+    if (hasPunch) valueCents = mode === "hourly"
+      ? Math.round(minutes / 60 * Number(emp.hourly_rate_cents || 0)) : dayValue;
+    else if (!off) valueCents = dayValue;
+    salaryCents += valueCents;
+    if (off && !hasPunch) offDays++; else workedDays++;
+    days.push({ date, day: d, weekday, status: off ? "off" : "worked", scope: schedule.get(date)?.scope || null,
+      hasPunch, punchMinutes: minutes, value: money(valueCents), isToday: date === today });
+  }
+  const creditLimitCents = Math.round(salaryCents * Number(emp.credit_pct || 30) / 100);
+  return {
+    year, month, baseDays: BASE_DAYS, daysInMonth, workedDays, offDays,
+    dayValue: money(dayValue), salary: money(salaryCents), salaryCents,
+    creditPct: Number(emp.credit_pct || 30), creditLimit: money(creditLimitCents),
+    payMode: mode, days,
+  };
+}
+const currentCalendar = (emp: any) => {
+  const [y, m] = spToday().split("-").map(Number);
+  return calendarSummary(emp, y, m);
+};
+// Salário que sustenta o crédito = calendário do mês (base 30 dias).
+const effectiveSalaryCents = (emp: any) => currentCalendar(emp).salaryCents;
 
 const pinHash = (pin: string) => { const salt = randomBytes(16).toString("hex"); return `${salt}:${scryptSync(pin, salt, 32).toString("hex")}`; };
 function pinOk(emp: any, pin: any) {
@@ -379,7 +468,8 @@ function dashboard(emp: any) {
   emp = one("SELECT * FROM employees WHERE id=?", [emp.id]) || emp;
   syncDeductions(emp);
   const time = timeSummary(emp);
-  const limit = Math.round(time.accruedCents * Number(emp.credit_pct || 30) / 100);
+  const calendar = currentCalendar(emp);
+  const limit = Math.round(calendar.salaryCents * Number(emp.credit_pct || 30) / 100);
   const openDebt = emp.credit_customer_id ? Number(one(
     "SELECT COALESCE(SUM(amount_cents-paid_cents),0) s FROM credit_internal_purchases WHERE enterprise_id=? AND customer_id=? AND status NOT IN ('paid','cancelled')",
     [emp.enterprise_id, emp.credit_customer_id])?.s || 0) : 0;
@@ -396,7 +486,8 @@ function dashboard(emp: any) {
     fullName: emp.full_name, cpf: emp.cpf, address: emp.address, addressNumber: emp.address_number,
     complement: emp.complement, neighborhood: emp.neighborhood, city: emp.city, state: emp.state,
     zipCode: emp.zip_code, phone: emp.phone, email: emp.email,
-    salary: money(time.accruedCents), fixedSalary: money(emp.salary_cents),
+    salary: money(calendar.salaryCents), accruedSalary: money(time.accruedCents),
+    fixedSalary: money(emp.salary_cents), calendar,
     payMode: time.payMode, hourlyRate: time.hourlyRate, dailyRate: time.dailyRate,
     toleranceMinutes: time.toleranceMinutes, expectedStart: time.expectedStart, expectedEnd: time.expectedEnd,
     timeClock: { totalMinutes: time.totalMinutes, totalHours: time.totalHours, daysWorked: time.daysWorked,
@@ -409,7 +500,7 @@ function dashboard(emp: any) {
     creditLimit: money(limit), openDebt: money(openDebt),
     available: money(Math.max(0, limit - openDebt)),
     competence: comp, competenceTotal: money(competenceTotal),
-    salaryAfterDeductions: money(Math.max(0, time.accruedCents - competenceTotal)),
+    salaryAfterDeductions: money(Math.max(0, calendar.salaryCents - competenceTotal)),
     profileComplete: Boolean(emp.full_name && emp.cpf && emp.address),
     onboarding: onboarding(emp),
     deductions,
@@ -470,11 +561,115 @@ export function registerEmployeeRoutes(app: Express) {
   // Edição só pela Conta Mestre, no cadastro em cadeia ou na ficha.
   app.put("/api/employees/me", async (req, res) => {
     if (!auth(req, res)) return;
-    return res.status(403).json({ message: "Perfil somente leitura: peça à Conta Mestre para alterar seus dados.", code: "EMPLOYEE_READ_ONLY" });
+    // Sem a senha da Conta Mestre é impossível editar (21/12/2026 19:34):
+    // a elevação temporária vem de /api/auth/authorize-master, validada no
+    // servidor contra a conta mestre, e só alcança o próprio perfil.
+    if (!masterElevated(req) && !realMaster(req))
+      return res.status(403).json({ message: "Perfil somente leitura: informe a senha da Conta Mestre para editar.", code: "EMPLOYEE_READ_ONLY" });
+    const emp = ensureOwnEmployee(req);
+    if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
+    const { error } = applyPersonal(req, emp, req.body || {});
+    if (error) return res.status(error.status).json(error.body);
+    applyMasterFields(emp, req.body || {});
+    syncCreditCustomer(one("SELECT * FROM employees WHERE id=?", [emp.id]));
+    const auditId = audit(req, emp.id, "employee.profile_edited_with_master_password", {});
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
+  });
+  // Sessão de edição temporária na conta do funcionário: registra o início
+  // (auditoria) depois da senha mestre validada; encerrar limpa a elevação.
+  app.post("/api/employees/me/edit-session", async (req, res) => {
+    if (!auth(req, res)) return;
+    if (!masterElevated(req))
+      return res.status(403).json({ message: "Informe a senha da Conta Mestre para editar.", code: "MASTER_PASSWORD_REQUIRED" });
+    const emp = ensureOwnEmployee(req);
+    if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
+    const expiresAt = Number((req as any).session?.masterAccessUntil || 0) || null;
+    const auditId = audit(req, emp.id, "employee.edit_session_started", { expiresAt });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true, expiresAt, employee: dashboard(emp) });
+  });
+  app.post("/api/employees/me/edit-session/end", async (req, res) => {
+    if (!auth(req, res)) return;
+    const emp = ensureOwnEmployee(req);
+    if ((req as any).session) (req as any).session.masterAccessUntil = 0;
+    await new Promise<void>((resolve) => (req as any).session?.save?.(() => resolve()) ?? resolve());
+    if (emp) {
+      const auditId = audit(req, emp.id, "employee.edit_session_ended", {});
+      try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    }
+    res.json({ ok: true });
   });
   app.post("/api/employees/me/purchases", async (req, res) => {
     if (!auth(req, res)) return;
     return res.status(403).json({ message: "Perfil somente leitura: compras no crédito são lançadas no caixa pelo CPF.", code: "EMPLOYEE_READ_ONLY" });
+  });
+
+  // Calendário do funcionário: master edita qualquer um; funcionário vê o
+  // dele somente leitura e só edita com a senha da Conta Mestre (elevação).
+  const calendarTarget = (req: Request, res: any, write: boolean) => {
+    if (!auth(req, res)) return null;
+    const emp = one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(req.params.id), eid(req)]);
+    if (!emp) { res.status(404).json({ message: "Funcionário não encontrado." }); return null; }
+    if (realMaster(req)) return emp;
+    if (Number(emp.user_id || 0) !== uid(req)) {
+      res.status(403).json({ message: "Calendário restrito ao próprio funcionário e à Conta Mestre." }); return null;
+    }
+    if (write && !masterElevated(req)) {
+      res.status(403).json({ message: "Informe a senha da Conta Mestre para editar o calendário.", code: "MASTER_PASSWORD_REQUIRED" });
+      return null;
+    }
+    return emp;
+  };
+  app.get("/api/employees/:id/calendar", (req, res) => {
+    const emp = calendarTarget(req, res, false);
+    if (!emp) return;
+    const [ty, tm] = spToday().split("-").map(Number);
+    const year = Math.min(2100, Math.max(2000, Math.round(Number(req.query.year) || ty)));
+    const month = Math.min(12, Math.max(1, Math.round(Number(req.query.month) || tm)));
+    res.json({ calendar: calendarSummary(emp, year, month), editable: realMaster(req) || masterElevated(req) });
+  });
+  // Clicar num dia marca/desmarca folga: só o dia, o mesmo dia da semana
+  // no mês ou no ano inteiro, conforme a opção selecionada. Recalcula
+  // salário/crédito na mesma resposta.
+  app.post("/api/employees/:id/calendar/toggle", async (req, res) => {
+    const emp = calendarTarget(req, res, true);
+    if (!emp) return;
+    const date = String(req.body?.date || "");
+    const scope = ["day", "month", "year"].includes(req.body?.scope) ? req.body.scope : "day";
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+    if (!m) return res.status(400).json({ message: "Data inválida." });
+    const [y, mo, d] = m.slice(1).map(Number);
+    const base = new Date(Date.UTC(y, mo - 1, d));
+    if (base.getUTCMonth() !== mo - 1 || base.getUTCDate() !== d)
+      return res.status(400).json({ message: "Data inválida." });
+    const weekday = base.getUTCDay();
+    const current = one("SELECT status FROM employee_day_schedule WHERE employee_id=? AND date=?", [emp.id, date]);
+    const status = current?.status === "off" ? "worked" : "off";
+    const dates: string[] = [];
+    if (scope === "day") dates.push(date);
+    else {
+      const from = scope === "month" ? Date.UTC(y, mo - 1, 1) : Date.UTC(y, 0, 1);
+      const to = scope === "month" ? Date.UTC(y, mo, 1) : Date.UTC(y + 1, 0, 1);
+      for (let t = from; t < to; t += 86400e3) {
+        const dt = new Date(t);
+        if (dt.getUTCDay() === weekday) dates.push(dt.toISOString().slice(0, 10));
+      }
+    }
+    const now = Date.now();
+    for (const dt of dates) {
+      localSqlite.run(
+        "INSERT INTO employee_day_schedule(enterprise_id,employee_id,date,status,scope,actor_user_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) " +
+        "ON CONFLICT(employee_id,date) DO UPDATE SET status=excluded.status,scope=excluded.scope,actor_user_id=excluded.actor_user_id,updated_at=excluded.updated_at",
+        [emp.enterprise_id, emp.id, dt, status, scope, uid(req) || null, now, now]);
+    }
+    syncCreditCustomer(emp);
+    const auditId = audit(req, emp.id, "employee.calendar_changed",
+      { date, scope, status, weekday, count: dates.length, viaMasterPassword: !realMaster(req) && masterElevated(req) });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    const fresh = one("SELECT * FROM employees WHERE id=?", [emp.id]);
+    res.json({ calendar: calendarSummary(fresh, y, mo), employee: dashboard(fresh),
+      applied: { date, scope, status, count: dates.length } });
   });
 
   // Master: lista de todos os funcionários com crédito/compras/salário.

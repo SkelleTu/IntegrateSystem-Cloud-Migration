@@ -15,7 +15,7 @@ check("master vê todos, subordinada não lista", emp.includes('app.get("/api/em
   emp.includes("Acesso exclusivo da Conta Mestre"));
 check("subordinada vinculada nasce funcionária (Nataly)", emp.includes("ensureLinkedEmployees"));
 check("limite = salário × percentual no crédito interno", emp.includes("syncCreditCustomer") &&
-  emp.includes("salary_cents || 0) * Number(emp.credit_pct"));
+  emp.includes("effectiveSalaryCents(emp) * Number(emp.credit_pct"));
 check("compra caixa por CPF vira desconto de folha", emp.includes("syncDeductions") &&
   emp.includes("competenceFor"));
 check("fechamento de folha baixa compras", emp.includes("/settle") && emp.includes("paid_cents=amount_cents"));
@@ -47,9 +47,9 @@ const appTsx = read("client/src/App.tsx");
 check("rota /funcionarios", appTsx.includes('path="/funcionarios"'));
 const page = read("client/src/pages/Funcionarios.tsx");
 check("página funcionário + master", page.includes("Meu Crédito") && page.includes("Fechar folha") &&
-  page.includes("Lançar compra no meu crédito"));
+  page.includes("somente leitura"));
 const sw = read("client/public/sw.js");
-check("SW bump v12", sw.includes("aura-system-pwa-v12"));
+check("SW bump v17", sw.includes("aura-system-pwa-v17"));
 
 if (fails) { console.error(`${fails} falhas`); process.exit(1); }
 console.log("verify-funcionarios OK");
