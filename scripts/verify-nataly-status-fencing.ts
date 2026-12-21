@@ -6,9 +6,10 @@ const routes = readFileSync("server/routes.ts", "utf8");
 assert(routes.includes('(m === "GET" && (p === "/api/db/status" || p === "/api/google-drive/status"))'),
   "GET status mínimo self-service");
 assert(!routes.includes('(m === "POST" && (p === "/api/db/status"'), "status não libera escrita");
-assert(routes.includes('status: online ? "online" : "unstable"')
-  && routes.includes("const online = checkpointFresh || bootGrace;"),
-  "subordinada vê online/unstable real (fresco ou graça de boot), não offline falso");
+// Regra definitiva 21/12/2026: lógica pura compartilhada (dbStatusLogic).
+assert(routes.includes('status: computed.online ? "online" : "unstable"')
+  && routes.includes("computeDbStatus({"),
+  "subordinada vê online/unstable real (fresco, saudável ou graça), não offline falso");
 const subBlock = routes.slice(routes.indexOf("if (!fullStatus)"), routes.indexOf("if (!fullStatus)") + 700);
 for (const leak of ["replicas", "durableWriteGeneration", "lastError", "fileId"])
   assert(!subBlock.includes(leak), `status subordinada não vaza ${leak}`);

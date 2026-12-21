@@ -11,12 +11,21 @@ import { cn } from "@/lib/utils";
 import DatabaseControl from "@/components/DatabaseControl";
 
 interface DBStatus {
-  status: "online" | "offline" | "unstable";
+  status: "online" | "offline" | "unstable" | "degraded";
   message: string;
   latency?: number;
   lastAction?: string;
   timestamp?: number;
+  serverBuild?: string;
+  bootGrace?: boolean;
+  errorCurrent?: boolean;
 }
+
+// Build do cliente embutido no bundle (vite define): versão visível na
+// barra p/ saber na hora se o app instalado já pegou a versão nova.
+declare const __AURA_BUILD__: string;
+const CLIENT_BUILD = typeof __AURA_BUILD__ !== "undefined" ? __AURA_BUILD__ : "dev";
+const shortBuild = (build?: string) => (build && build !== "dev" ? build.slice(0, 7) : "dev");
 
 interface GoogleDriveStatus {
   available: boolean;
@@ -30,15 +39,45 @@ export function StatusBar() {
   const [time, setTime] = useState(new Date());
   const [displayAction, setDisplayAction] = useState<string>("Sistema ocioso");
 
-  const { data: dbStatus, isError: dbStatusError } = useQuery<DBStatus>({
+  // Bolinha definitiva (21/12/2026): poll também ao voltar visível/foco
+  // (staleTime 0 + refetchOnWindowFocus) e retry curto em erro — nunca
+  // congelar um "INSTÁVEL" velho porque a aba ficou oculta ou o refetch
+  // falhou (React Query mantém o dado anterior em erro).
+  const statusQueryOptions = {
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    retry: 2,
+    retryDelay: 3000,
+    refetchInterval: (query: { state: { status: string } }) =>
+      document.hidden ? false : query.state.status === "error" ? 15000 : 60000,
+    refetchIntervalInBackground: false,
+  } as const;
+  const { data: dbStatus, isError: dbStatusError, dataUpdatedAt: dbStatusUpdatedAt, refetch: refetchDbStatus } = useQuery<DBStatus>({
     queryKey: ["/api/db/status"],
-    refetchInterval: () => document.hidden ? false : 60000, refetchIntervalInBackground: false,
+    ...statusQueryOptions,
   });
 
-  const { data: googleDriveStatus, isError: googleDriveError } = useQuery<GoogleDriveStatus>({
+  const { data: googleDriveStatus, isError: googleDriveError, refetch: refetchDriveStatus } = useQuery<GoogleDriveStatus>({
     queryKey: ["/api/google-drive/status"],
-    refetchInterval: () => document.hidden ? false : 60000, refetchIntervalInBackground: false,
+    ...statusQueryOptions,
   });
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.hidden) return;
+      void refetchDbStatus();
+      void refetchDriveStatus();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("online", onVisible);
+    };
+  }, [refetchDbStatus, refetchDriveStatus]);
 
   useEffect(() => {
     if (dbStatus?.lastAction) setDisplayAction(dbStatus.lastAction);
@@ -55,6 +94,10 @@ export function StatusBar() {
     }
   };
 
+  const dbStatusStale = Boolean(dbStatus) && time.getTime() - dbStatusUpdatedAt > 180_000;
+  const effectiveDbStatus = dbStatusError || dbStatusStale
+    ? "offline"
+    : dbStatus?.status === "degraded" ? "unstable" : dbStatus?.status;
   const driveChecking = !googleDriveStatus && !googleDriveError;
   const driveUnavailable = !googleDriveStatus || googleDriveStatus.available === false;
   const driveError = googleDriveStatus?.lastErrorMessage
@@ -74,13 +117,16 @@ export function StatusBar() {
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="flex items-center gap-1.5 cursor-help shrink-0">
-                <div className={cn("w-2 h-2 rounded-full", dbStatus ? "animate-pulse" : "", getStatusColor(dbStatus?.status || "unknown"))} />
-                <span className={cn("hidden xs:inline", dbStatus?.status === "online" ? "text-green-500" : dbStatus?.status === "unstable" ? "text-yellow-500" : dbStatus ? "text-red-500" : "text-zinc-500")}>
-                  {dbStatus?.status === "online" ? "AURA" : dbStatus?.status === "unstable" ? "INSTÁVEL" : dbStatus ? "OFFLINE" : dbStatusError ? "SEM CONEXÃO" : "VERIFICANDO"}
+                <div className={cn("w-2 h-2 rounded-full", effectiveDbStatus ? "animate-pulse" : "", getStatusColor(effectiveDbStatus || "unknown"))} />
+                <span className={cn("hidden xs:inline", effectiveDbStatus === "online" ? "text-green-500" : effectiveDbStatus === "unstable" ? "text-yellow-500" : effectiveDbStatus ? "text-red-500" : "text-zinc-500")}>
+                  {effectiveDbStatus === "online" ? "AURA" : effectiveDbStatus === "unstable" ? "INSTÁVEL" : effectiveDbStatus ? "SEM CONEXÃO" : "VERIFICANDO"}
+                </span>
+                <span className="hidden sm:inline text-[8px] text-zinc-600 normal-case tracking-normal" title={`Cliente ${CLIENT_BUILD} · Servidor ${dbStatus?.serverBuild || "?"}`}>
+                  v{CLIENT_BUILD !== "dev" ? shortBuild(CLIENT_BUILD) : shortBuild(dbStatus?.serverBuild)}{CLIENT_BUILD !== "dev" && dbStatus?.serverBuild ? `/${shortBuild(dbStatus.serverBuild)}` : ""}
                 </span>
               </div>
             </TooltipTrigger>
-            <TooltipContent className="bg-zinc-900 border-white/10 text-white text-[10px] p-2"><p>{dbStatus?.message || (dbStatusError ? "Não foi possível consultar o banco de dados." : "Verificando conexão...")}</p></TooltipContent>
+            <TooltipContent className="bg-zinc-900 border-white/10 text-white text-[10px] p-2"><p>{dbStatusError || dbStatusStale ? "Sem conexão com o servidor no momento; tentando de novo automaticamente." : dbStatus?.message || "Verificando conexão..."}</p></TooltipContent>
           </Tooltip>
         </TooltipProvider>
 

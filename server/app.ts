@@ -88,7 +88,8 @@ const healthPayload = () => ({
   // DSN): o valor real é false — nunca inventar Sentry configurado.
   sentry: false,
   revision: process.env.K_REVISION || null,
-  buildMarker: "restore-total-20261214",
+  buildMarker: "bolinha-definitiva-20261221",
+  build: process.env.AURA_BUILD_SHA || process.env.K_REVISION || null,
 });
 // /health = liveness (sempre 200 com status starting|ok no corpo);
 // /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
@@ -119,7 +120,7 @@ app.get("/api/diag/telas", async (_req: Request, res: Response) => {
   try {
     const { localSqlite } = await import("./db");
     const tables = ["transactions","financial_transactions","sales","products","inventory","batches","inventory_batches","cash_registers","cash_register"];
-    const out: any = { revision: process.env.K_REVISION || null, buildMarker: "restore-total-20261214", uptimeSeconds: Math.floor(process.uptime()), tables: {} };
+    const out: any = { revision: process.env.K_REVISION || null, buildMarker: "bolinha-definitiva-20261221", uptimeSeconds: Math.floor(process.uptime()), tables: {} };
     for (const t of tables) {
       try {
         const cols = (localSqlite.exec(`PRAGMA table_info("${t}")`)[0]?.values ?? []).map((r: any[]) => String(r[1]));
@@ -561,6 +562,8 @@ export async function initApp(httpServerOverride?: import("http").Server) {
           lastSuccessfulBackupAt: status.lastSuccessfulBackupAt,
           durableCheckpointPending: status.durableCheckpointPending,
           lastErrorMessage: status.available ? null : "Google Drive indisponível no momento.",
+          errorCurrent: status.errorCurrent,
+          serverBuild: process.env.AURA_BUILD_SHA || process.env.K_REVISION || "dev",
           message: status.available
             ? "Google Drive conectado."
             : "Google Drive indisponível no momento.",

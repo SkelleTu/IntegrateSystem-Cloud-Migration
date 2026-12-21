@@ -4,10 +4,14 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
+ARG BUILD_SHA=dev
+ENV VITE_BUILD_SHA=$BUILD_SHA
 RUN npm run build
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
+ARG BUILD_SHA=dev
+ENV AURA_BUILD_SHA=$BUILD_SHA
 ENV PORT=8080
 WORKDIR /app
 COPY package*.json ./

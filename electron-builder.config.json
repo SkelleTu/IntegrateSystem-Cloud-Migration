@@ -13,7 +13,8 @@
     "ico.ico"
   ],
   "extraMetadata": {
-    "main": "electron/main.cjs"
+    "main": "electron/main.cjs",
+    "version": "1.0.1"
   },
   "npmRebuild": false,
   "asar": false,

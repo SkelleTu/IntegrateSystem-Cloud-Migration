@@ -1,6 +1,13 @@
 import type { Express, NextFunction, Request, Response } from "express";
 import { localSqlite } from "./db";
-import { backupSqliteToGoogleDrive } from "./googleDriveBackup";
+import {
+  backupSqliteToGoogleDrive,
+  startGoogleDriveBackupScheduler,
+  stopGoogleDriveBackupScheduler,
+  isBackupExportInFlight,
+  waitForBackupExportIdle,
+  setBackupSchedulerGate,
+} from "./googleDriveBackup";
 
 // Estado persistente no SQLite canônico (checkpoint Drive): sobrevive a
 // logout, deploy e scale-to-zero. Nunca em memória/localStorage.
@@ -26,6 +33,14 @@ export function isHibernating(): boolean {
   return cached;
 }
 export async function setHibernating(value: boolean, by: string) {
+  // Não hibernar com export ativo (21/12/2026): export sob CPU-throttling
+  // ficava preso e o checkpoint nunca fechava. Espera o export concluir
+  // (teto 3min) antes de aplicar o estado e checkpointar com a flag nova.
+  const exportWasInFlight = isBackupExportInFlight();
+  if (value && exportWasInFlight) {
+    console.log("[hibernation] aguardando export em andamento antes de hibernar...");
+    await waitForBackupExportIdle(180_000);
+  }
   ensureTable();
   const epoch = new Date().toISOString();
   localSqlite.run(
@@ -37,10 +52,26 @@ export async function setHibernating(value: boolean, by: string) {
   );
   cached = value;
   cachedEpoch = epoch;
-  if(!value){ void import("./replicaSync.js").then(m=>m.startReplicaSyncScheduler()).catch(()=>{}); }
+  if (!value) {
+    // Wake reinicia o scheduler de backup (21/12/2026: scheduler não
+    // reiniciava no wake e o checkpoint ficava velho/amarelo). O relógio
+    // da graça de boot recomeça aqui; pendência durável retoma no start.
+    startGoogleDriveBackupScheduler();
+    void import("./replicaSync.js").then(m=>m.startReplicaSyncScheduler()).catch(()=>{});
+  }
   // Checkpoint imediato: estado + dados sobrevivem a deploy/scale-to-zero.
-  const checkpoint = backupSqliteToGoogleDrive().catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
+  // Wake com export pré-wake em voo: o snapshot dele ainda diz
+  // "hibernando"; ao concluir, checkpoint de novo com o estado acordado.
+  const checkpoint = backupSqliteToGoogleDrive()
+    .then((id) => (!value && exportWasInFlight ? backupSqliteToGoogleDrive() : id))
+    .catch((e: any) => console.error("[hibernation] checkpoint Drive falhou (estado ja aplicado):", e?.message || e)); await Promise.race([checkpoint, new Promise((r) => setTimeout(r, value ? 10_000 : 1_500))]); // ACORDAR nao trava no Drive: checkpoint segue async
+  // Hibernando: scheduler parado (tick também pula via gate). Export já
+  // disparado acima segue rastreado; se não concluir, o wake retoma a
+  // pendência pelo scheduler reiniciado — nunca fica preso sem dono.
+  if (value) stopGoogleDriveBackupScheduler();
 }
+// Gate p/ o scheduler/flush pularem ciclos hibernando (sem import circular).
+setBackupSchedulerGate(isHibernating);
 // App instalado não depende da web acordada (Victor 19/12/2026):
 // bancos/login funcionam com a web hibernando, sem prompt de wake.
 // Hibernação é economia de custo da web, não trava do app; a sessão e

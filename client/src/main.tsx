@@ -21,25 +21,23 @@ void installAuraWebMCP().then((cleanup) => {
 // Service worker (limpeza de caches antigos). Google Cloud Run é a única
 // origem de produção; não há failover para outro endereço.
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
-  window.addEventListener("load", () => {
-    // updateViaCache none + update() na abertura: PWA/Electron instalado
-    // recebe a versão nova ao reabrir (21/12/2026: bolinha amarela persistiu
-    // no app após deploy). controllerchange recarrega uma vez p/ trocar o
-    // shell antigo pelo novo sem loop.
-    let swReloaded = false;
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (swReloaded || sessionStorage.getItem("aura-sw-reloaded")) return;
-      swReloaded = true;
-      sessionStorage.setItem("aura-sw-reloaded", "1");
-      window.location.reload();
-    });
-    void navigator.serviceWorker
-      .register("/sw.js", { scope: "/", updateViaCache: "none" })
-      .then((registration) => registration.update())
-      .catch((error) => {
-        console.error("Falha ao registrar o Service Worker do Aurora Agent:", error);
-      });
+  // Registro imediato, sem esperar o load (21/12/2026): updateViaCache
+  // none + update() na abertura fazem PWA/Electron instalado receber a
+  // versão nova ao reabrir. controllerchange recarrega uma vez p/ trocar
+  // o shell antigo pelo novo; guard em memória (sessionStorage prendia
+  // a troca pelo resto da sessão do app instalado).
+  let swReloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (swReloaded) return;
+    swReloaded = true;
+    window.location.reload();
   });
+  void navigator.serviceWorker
+    .register("/sw.js", { scope: "/", updateViaCache: "none" })
+    .then((registration) => registration.update())
+    .catch((error) => {
+      console.error("Falha ao registrar o Service Worker do Aurora Agent:", error);
+    });
 }
 
 const rootElement = document.getElementById("root");

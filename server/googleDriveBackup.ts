@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import path from "path";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
 import { assertDurableCheckpointWriter } from "./durability.js";
+import { isCurrentBackupError, type BackupErrorInfo } from "./dbStatusLogic.js";
 
 const DEFAULT_BACKUP_DIR = "G:\\Meu Drive\\Aura System - Backups\\Banco de Dados\\sqlite";
 const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform === "win32" ? DEFAULT_BACKUP_DIR : "");
@@ -22,11 +23,53 @@ const driveConfig = {
 };
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let firstExportTimer: ReturnType<typeof setTimeout> | null = null;
 let nextBackupNotBefore = 0;
 let running = false;
 let lastSuccessfulBackupAt: number | null = null;
 let lastAttemptAt: number | null = null;
-let lastErrorMessage: string | null = null;
+// Erro COM timestamp/estágio (21/12/2026): erro sem relógio envenenava a
+// bolinha para sempre — só limpava em export completo na mesma instância.
+// Canônico, diário e listagem têm erros separados: listagem/diário nunca
+// envenenam o canônico, e sucesso posterior aposenta qualquer um deles.
+let lastError: BackupErrorInfo | null = null;
+let dailyError: BackupErrorInfo | null = null;
+let listingError: BackupErrorInfo | null = null;
+// Adiamento (RSS/lock) NÃO é erro: é deferred, com retry curto.
+let lastDeferred: { reason: string; at: number } | null = null;
+// Checkpoint confirmado aprendido do metadado do Drive (outra instância
+// escreveu o canônico): sem isto a servidora em split-brain mostrava
+// idade local velha e amarelo falso.
+let driveConfirmedAt: number | null = null;
+let driveMetadataCacheAt = 0;
+let driveMetadataInFlight: Promise<number | null> | null = null;
+const DRIVE_METADATA_CACHE_MS = 45_000;
+// Relógio da graça de boot: quando o scheduler (re)iniciou (ready/wake),
+// não o nascimento do processo.
+let schedulerStartedAt: number | null = null;
+let schedulerEverStarted = false;
+let exportInFlight: Promise<string | null> | null = null;
+// Gate de hibernação registrado por hibernation.ts (sem import circular).
+let hibernatingProbe: (() => boolean) | null = null;
+export function setBackupSchedulerGate(probe: () => boolean) { hibernatingProbe = probe; }
+function isHibernatingNow(): boolean { try { return Boolean(hibernatingProbe?.()); } catch { return false; } }
+export function isBackupExportInFlight(): boolean { return exportInFlight !== null; }
+export async function waitForBackupExportIdle(timeoutMs = 180_000): Promise<boolean> {
+  if (!exportInFlight) return true;
+  const done = await Promise.race([
+    exportInFlight.then(() => true, () => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), timeoutMs)),
+  ]);
+  return done && exportInFlight === null;
+}
+function recordError(stage: string, error: any) {
+  lastError = { message: error?.message || String(error), at: Date.now(), stage };
+}
+function confirmedAtLocal(): number | null {
+  const c = [lastSuccessfulBackupAt, driveConfirmedAt].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v));
+  return c.length ? Math.max(...c) : null;
+}
 let lastDriveFileId: string | null = null;
 let lastDriveFileModifiedTime: string | null = null;
 let lastDriveFileSize: string | null = null;
@@ -50,6 +93,9 @@ export function requestDurableCheckpoint(reason = "write"): void {
 }
 export async function flushDurableCheckpoint(): Promise<string | null> {
   if (durableCheckpointTimer) { clearTimeout(durableCheckpointTimer); durableCheckpointTimer = null; }
+  // Hibernando: não exportar sem CPU (export preso sob throttling); a
+  // pendência fica registrada e o wake retoma via scheduler.
+  if (isHibernatingNow()) return null;
   if (durableCheckpointInFlight) {
     await durableCheckpointInFlight.catch(() => null);
     if (checkpointedGeneration >= durableWriteGeneration) return null;
@@ -75,7 +121,19 @@ export type GoogleDriveBackupStatus = {
   configured: boolean;
   folderConfigured: boolean;
   lastSuccessfulBackupAt: number | null;
+  /** Só o erro canônico VIGENTE (posterior ao último sucesso). */
   lastErrorMessage: string | null;
+  lastError: BackupErrorInfo | null;
+  lastErrorAt: number | null;
+  lastErrorStage: string | null;
+  errorCurrent: boolean;
+  dailyError: BackupErrorInfo | null;
+  listingError: BackupErrorInfo | null;
+  deferred: { reason: string; at: number } | null;
+  driveConfirmedAt: number | null;
+  schedulerStartedAt: number | null;
+  exportInFlight: boolean;
+  lastAttemptAt: number | null;
   lastDriveFileId: string | null;
   lastDriveFileModifiedTime: string | null;
   lastDriveFileSize: string | null;
@@ -296,12 +354,25 @@ async function uploadSqliteBackup(buffer: Buffer, token: string) {
 }
 
 export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
+  const confirmed = confirmedAtLocal();
+  const errorCurrent = isCurrentBackupError(lastError, confirmed);
   return {
     available: configured(),
     configured: Boolean(driveConfig.clientId && driveConfig.refreshToken),
     folderConfigured: Boolean(driveConfig.folderId),
-    lastSuccessfulBackupAt,
-    lastErrorMessage,
+    lastSuccessfulBackupAt: confirmed,
+    lastErrorMessage: errorCurrent ? lastError!.message : null,
+    lastError,
+    lastErrorAt: lastError?.at ?? null,
+    lastErrorStage: lastError?.stage ?? null,
+    errorCurrent,
+    dailyError,
+    listingError,
+    deferred: lastDeferred,
+    driveConfirmedAt,
+    schedulerStartedAt,
+    exportInFlight: exportInFlight !== null,
+    lastAttemptAt,
     lastDriveFileId,
     lastDriveFileModifiedTime,
     lastDriveFileSize,
@@ -319,37 +390,97 @@ export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
 }
 
 export async function getGoogleDriveBackupStatusDetailed(): Promise<GoogleDriveBackupStatus> {
-  const status = getGoogleDriveBackupStatus();
-  if (!configured()) return status;
+  if (!configured()) return getGoogleDriveBackupStatus();
   try {
     const archives = await listDailyArchives(await accessToken());
     dailyArchiveCount = archives.length;
+    listingError = null; // sucesso da listagem limpa o erro DELA
+    const status = getGoogleDriveBackupStatus();
     status.dailyArchiveCount = archives.length;
     status.dailyArchives = archives.slice(0, DAILY_ARCHIVE_LIMIT);
-  } catch (error: any) { lastErrorMessage = error?.message || String(error); }
-  return status;
+    return status;
+  } catch (error: any) {
+    // Erro de listagem NÃO envenena o canônico (21/12/2026).
+    listingError = { message: error?.message || String(error), at: Date.now(), stage: "list-daily" };
+    return getGoogleDriveBackupStatus();
+  }
 }
 
-export async function backupSqliteToGoogleDrive(): Promise<string | null> {
-  if (!tryAcquireMaintenanceLock("google-drive-backup")) return null;
+// Metadado do canônico no Drive (cache 45s, single-flight): a servidora
+// aprende checkpoint escrito por outra instância em vez de mostrar a
+// idade local velha. Falha vira listingError, nunca erro canônico.
+export async function refreshDriveCheckpointMetadata(): Promise<number | null> {
+  if (!configured()) return driveConfirmedAt;
+  if (Date.now() - driveMetadataCacheAt < DRIVE_METADATA_CACHE_MS) return driveConfirmedAt;
+  if (driveMetadataInFlight) return driveMetadataInFlight;
+  driveMetadataInFlight = (async () => {
+    try {
+      const token = await accessToken();
+      const query = `'${driveConfig.folderId.replace(/'/g, "\\'")}' in parents and name = '${BACKUP_FILENAME}' and trashed = false`;
+      const r = await driveRequest(
+        `/files?q=${encodeURIComponent(query)}&pageSize=10&fields=files(id,name,size,modifiedTime)`,
+        {}, token);
+      const files = ((await r.json()) as any).files || [];
+      const newest = files
+        .map((f: any) => ({ f, at: Date.parse(String(f.modifiedTime || "")) }))
+        .filter((x: any) => Number.isFinite(x.at))
+        .sort((a: any, b: any) => b.at - a.at)[0];
+      driveMetadataCacheAt = Date.now();
+      listingError = null;
+      if (newest) {
+        driveConfirmedAt = newest.at;
+        lastDriveFileId = String(newest.f.id || lastDriveFileId || "") || null;
+        lastDriveFileModifiedTime = String(newest.f.modifiedTime);
+        if (newest.f.size) lastDriveFileSize = String(newest.f.size);
+      }
+      return driveConfirmedAt;
+    } catch (error: any) {
+      driveMetadataCacheAt = Date.now();
+      listingError = { message: error?.message || String(error), at: Date.now(), stage: "drive-metadata" };
+      return driveConfirmedAt;
+    } finally {
+      driveMetadataInFlight = null;
+    }
+  })();
+  return driveMetadataInFlight;
+}
+
+export function backupSqliteToGoogleDrive(): Promise<string | null> {
+  // Single-flight rastreável: quem hiberna/acorda sabe se há export ativo
+  // e pode esperar/retomar em vez de deixar export preso sem CPU.
+  if (exportInFlight) return exportInFlight;
+  exportInFlight = runBackupSqliteToGoogleDrive().finally(() => { exportInFlight = null; });
+  return exportInFlight;
+}
+
+async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
+  if (!tryAcquireMaintenanceLock("google-drive-backup")) {
+    lastDeferred = { reason: "maintenance-lock", at: Date.now() };
+    return null;
+  }
   lastAttemptAt = Date.now();
+  let stage = "config";
 
   try {
     if (!configured()) {
-      lastErrorMessage = "Google Drive OAuth ou pasta de backup não configurados em produção.";
+      recordError(stage, new Error("Google Drive OAuth ou pasta de backup não configurados em produção."));
       return null;
     }
 
+    stage = "fencing";
     await assertDurableCheckpointWriter();
     const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
     if (rssMiB > 1400) {
-      lastErrorMessage = `Export adiado: rss=${rssMiB}MiB acima do teto seguro de 1400MiB (limite 2Gi).`;
-      console.warn("[GOOGLE DRIVE BACKUP] " + lastErrorMessage);
+      // Adiamento por RSS = deferred, não erro (não amarela a bolinha).
+      lastDeferred = { reason: `rss=${rssMiB}MiB acima do teto seguro de 1400MiB (limite 2Gi)`, at: Date.now() };
+      console.warn("[GOOGLE DRIVE BACKUP] Export adiado: " + lastDeferred.reason);
       return null;
     }
     try { localSqlite.exec("PRAGMA shrink_memory"); } catch {}
+    stage = "token";
     const token = await accessToken();
     console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${rssMiB}MiB uptime=${Math.floor(process.uptime())}s`);
+    stage = "export";
     const exportedBytes = localSqlite.export();
     const exported = Buffer.from(exportedBytes.buffer as ArrayBuffer, exportedBytes.byteOffset, exportedBytes.byteLength);
     if (exported.byteLength < 100) throw new Error("SQLite exportado está vazio ou inválido.");
@@ -361,50 +492,83 @@ export async function backupSqliteToGoogleDrive(): Promise<string | null> {
     }
     if (bizRows === 0) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
 
+    stage = "fencing";
     await assertDurableCheckpointWriter(); // fencing de novo: export demorou
+    stage = "upload";
     const uploaded = await uploadSqliteBackup(exported, token);
     if (!uploaded?.id || Number(uploaded.size || exported.byteLength) <= 0) {
       throw new Error("Google Drive não confirmou o arquivo SQLite.");
     }
+    stage = "verify-md5";
     await verifyUploadedSqlite(uploaded.id, exported, token, BACKUP_FILENAME);
+
+    // Sucesso canônico registrado LOGO após o MD5, antes do diário
+    // (21/12/2026): diário lento/falhando não pode segurar nem apagar a
+    // confirmação do checkpoint principal.
+    lastSuccessfulBackupAt = Date.now();
+    driveConfirmedAt = lastSuccessfulBackupAt;
+    driveMetadataCacheAt = Date.now();
+    lastDriveFileId = uploaded.id;
+    lastDriveFileSize = String(exported.byteLength);
+    lastDeferred = null;
+    driveWasUnavailable = false;
+    console.log(`[GOOGLE DRIVE BACKUP] SQLite sincronizado em ${BACKUP_FILENAME} (${exported.byteLength} bytes).`);
 
     const today = dateKeySP();
     if (lastDailyArchiveDate !== today) {
-      const daily = await saveDailyArchive(uploaded.id, exported.byteLength, createHash("md5").update(exported).digest("hex"), token, today);
-      if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
-      await enforceDailyRetention(token);
-      lastDailyArchiveDate = today;
-      lastDailyArchiveAt = Date.now();
-      console.log("[GOOGLE DRIVE ARCHIVE] Arquivo diário " + daily.name + " atualizado.");
+      try {
+        const daily = await saveDailyArchive(uploaded.id, exported.byteLength, createHash("md5").update(exported).digest("hex"), token, today);
+        if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
+        await enforceDailyRetention(token);
+        lastDailyArchiveDate = today;
+        lastDailyArchiveAt = Date.now();
+        dailyError = null;
+        console.log("[GOOGLE DRIVE ARCHIVE] Arquivo diário " + daily.name + " atualizado.");
+      } catch (error: any) {
+        // Erro do diário é do diário: canônico já confirmado segue verde.
+        dailyError = { message: error?.message || String(error), at: Date.now(), stage: "daily-archive" };
+        console.warn("[GOOGLE DRIVE ARCHIVE] Falha no diário (canônico ok):", dailyError.message);
+      }
     }
 
-    const metadata = await driveRequest(
-      `/files/${encodeURIComponent(uploaded.id)}?fields=id,name,size,modifiedTime,parents`,
-      {},
-      token,
-    );
-    const meta: any = await metadata.json();
-    lastDriveFileId = String(meta.id || uploaded.id);
-    lastDriveFileModifiedTime = meta.modifiedTime ? String(meta.modifiedTime) : null;
-    lastDriveFileSize = meta.size ? String(meta.size) : String(exported.byteLength);
-
-    lastSuccessfulBackupAt = Date.now();
-    lastErrorMessage = null;
-    driveWasUnavailable = false;
-    console.log(`[GOOGLE DRIVE BACKUP] SQLite sincronizado em ${BACKUP_FILENAME} (${exported.byteLength} bytes).`);
+    try {
+      const metadata = await driveRequest(
+        `/files/${encodeURIComponent(uploaded.id)}?fields=id,name,size,modifiedTime,parents`,
+        {},
+        token,
+      );
+      const meta: any = await metadata.json();
+      lastDriveFileId = String(meta.id || uploaded.id);
+      lastDriveFileModifiedTime = meta.modifiedTime ? String(meta.modifiedTime) : null;
+      lastDriveFileSize = meta.size ? String(meta.size) : String(exported.byteLength);
+      const modifiedAt = Date.parse(String(meta.modifiedTime || ""));
+      if (Number.isFinite(modifiedAt)) driveConfirmedAt = Math.max(driveConfirmedAt ?? 0, modifiedAt);
+      listingError = null;
+    } catch (error: any) {
+      listingError = { message: error?.message || String(error), at: Date.now(), stage: "metadata" };
+    }
     return uploaded.id;
   } catch (error: any) {
     driveWasUnavailable = true;
-    lastErrorMessage = error?.message || String(error);
-    console.warn("[GOOGLE DRIVE BACKUP] Falha na sincronização:", lastErrorMessage);
+    recordError(stage, error);
+    console.warn("[GOOGLE DRIVE BACKUP] Falha na sincronização (" + stage + "):", lastError!.message);
     return null;
   } finally {
     releaseMaintenanceLock("google-drive-backup");
   }
 }
 
+export function stopGoogleDriveBackupScheduler() {
+  if (timer) { clearInterval(timer); timer = null; }
+  if (firstExportTimer) { clearTimeout(firstExportTimer); firstExportTimer = null; }
+}
+
 export function startGoogleDriveBackupScheduler() {
   if (timer || process.env.VERCEL) return;
+  // Relógio da graça = este (re)início do scheduler (ready ou wake).
+  schedulerStartedAt = Date.now();
+  const firstStart = !schedulerEverStarted;
+  schedulerEverStarted = true;
 
   // A restart restores the canonical Drive checkpoint before this scheduler starts.
   // Re-exporting the same 50+ MiB database immediately on every boot caused avoidable
@@ -415,40 +579,46 @@ export function startGoogleDriveBackupScheduler() {
   const restoredCheckpointAge = restoredCheckpointAt == null
     ? Number.POSITIVE_INFINITY
     : Math.max(0, Date.now() - restoredCheckpointAt);
-  if (restoredCheckpointAt != null) {
+  if (restoredCheckpointAt != null && (lastSuccessfulBackupAt === null || lastSuccessfulBackupAt < restoredCheckpointAt)) {
     lastSuccessfulBackupAt = restoredCheckpointAt;
   }
-  if (restoredCheckpointAge >= BACKUP_INTERVAL_MS) {
+  if (firstStart && restoredCheckpointAge >= BACKUP_INTERVAL_MS) {
     // Correção 12/12/2026: nunca exportar o SQLite (50+ MiB) logo após o
     // ready. Medido em produção: a instância ficava pronta aos ~10s de
     // uptime e morria segundos depois, em ciclo de ~13s — o export+upload
     // imediato no boot (checkpoint velho porque o Drive estava
     // indisponível) é o pico de memória que derrubava o processo.
-    // Primeira tentativa só após 120s de processo estável (21/12/2026:
-    // 300s deixava a bolinha amarela pós-hibernação; 120s + graça de boot
-    // de ~7min no /api/db/status cobre sem exportar no pico do boot).
+    // Primeira tentativa só após 120s de processo estável; a graça de
+    // boot (15min do scheduler, erro cancela) cobre o intervalo honesto.
     nextBackupNotBefore = Date.now() + 120_000;
     console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 120s (nunca no boot).");
-    const firstTimer = setTimeout(() => {
-      if (running || isMaintenanceLocked()) return;
+    firstExportTimer = setTimeout(() => {
+      firstExportTimer = null;
+      if (running || isMaintenanceLocked() || isHibernatingNow()) return;
       running = true;
       void backupSqliteToGoogleDrive().finally(() => { running = false; });
     }, 120_000);
-    firstTimer.unref?.();
-  } else {
+    firstExportTimer.unref?.();
+  } else if (firstStart) {
     console.log(
       `[GOOGLE DRIVE BACKUP] Checkpoint restaurado há ${Math.round(restoredCheckpointAge / 1000)}s; exportação imediata dispensada.`
     );
   }
+  // Wake/restart: escrita durável pendente de antes da hibernação retoma já.
+  if (!firstStart && checkpointedGeneration < durableWriteGeneration && !durableCheckpointInFlight) {
+    void flushDurableCheckpoint();
+  }
 
   timer = setInterval(() => {
+    if (isHibernatingNow()) return; // tick pula hibernando
     if (running || isMaintenanceLocked()) return;
     if (checkpointedGeneration < durableWriteGeneration) { if (!durableCheckpointInFlight) void flushDurableCheckpoint(); return; } // retry no tick de 5s
     if (Date.now() < nextBackupNotBefore) return;
 
     const now = Date.now();
-    const retryDelay = driveWasUnavailable ? RETRY_UNAVAILABLE_MS : BACKUP_INTERVAL_MS;
-    const referenceTime = driveWasUnavailable ? lastAttemptAt : lastSuccessfulBackupAt;
+    // Deferred (RSS/lock) e erro têm retry curto de 60s; sucesso, 5min.
+    const retryDelay = driveWasUnavailable || lastDeferred ? RETRY_UNAVAILABLE_MS : BACKUP_INTERVAL_MS;
+    const referenceTime = driveWasUnavailable || lastDeferred ? lastAttemptAt : confirmedAtLocal();
 
     if (!referenceTime || now - referenceTime >= retryDelay) {
       running = true;
@@ -484,7 +654,7 @@ export function persistLocalBackupCopy() {
     fs.writeFileSync(target, Buffer.from(localSqlite.export()));
     return target;
   } catch (error: any) {
-    lastErrorMessage = error?.message || String(error);
+    listingError = { message: error?.message || String(error), at: Date.now(), stage: "local-copy" };
     return null;
   }
 }
