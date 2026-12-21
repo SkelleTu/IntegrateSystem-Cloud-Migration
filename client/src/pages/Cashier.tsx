@@ -877,14 +877,13 @@ export default function Cashier() {
   }
 
   if (!register) {
-    // Abertura rola por dentro: /caixa é página imersiva (ancestrais com
-    // overflow-hidden no App), então sem este contêiner o card maior que
-    // a tela cortava em cima/embaixo e o botão ficava inalcançável
-    // (Victor 19/12/2026). m-auto centraliza quando cabe e libera a
-    // rolagem inteira, do topo ao fim, quando não cabe.
+    // Abertura enquadrada na tela (Victor 21/12/2026): 100dvh sem rolagem
+    // da página; só a contagem de notas/moedas rola por dentro e o botão
+    // Iniciar Turno fica sempre visível. pt libera a Navbar fixa (72px) e
+    // pb libera a StatusBar fixa (32px).
     return (
-      <div className="h-[100dvh] max-h-full min-h-0 overflow-y-auto custom-scrollbar bg-transparent flex px-4 pb-4 pt-20 sm:px-6 sm:pb-6 sm:pt-24">
-        <div className="w-full max-w-2xl space-y-4 m-auto">
+      <div className="cashier-opening h-[100dvh] max-h-full min-h-0 overflow-hidden bg-transparent flex px-3 pb-10 pt-[76px] sm:px-6">
+        <div className="w-full max-w-2xl mx-auto flex-1 min-h-0 flex flex-col gap-3">
           {pendingReviewsError && (
             <Card className="bg-red-500/10 border-red-400/40 rounded-2xl">
               <CardContent className="p-4 text-red-300 text-xs font-black uppercase">
@@ -893,8 +892,8 @@ export default function Cashier() {
             </Card>
           )}
           {isAdmin && pendingReviews.length > 0 && (
-            <Card className="bg-amber-500/10 backdrop-blur-xl border-amber-400/40 shadow-2xl rounded-2xl overflow-hidden">
-              <CardContent className="p-5 space-y-4">
+            <Card className="bg-amber-500/10 backdrop-blur-xl border-amber-400/40 shadow-2xl rounded-2xl overflow-y-auto custom-scrollbar shrink min-h-0 max-h-[32dvh]">
+              <CardContent className="p-3 sm:p-5 space-y-3">
                 <div className="flex items-start gap-3">
                   <div className="w-9 h-9 rounded-full bg-amber-400/20 border border-amber-300/40 flex items-center justify-center shrink-0">
                     <span className="text-amber-300 text-lg">!</span>
@@ -933,10 +932,10 @@ export default function Cashier() {
             </Card>
           )}
 
-          <Card className="w-full bg-zinc-900/80 backdrop-blur-xl border-white/10 shadow-2xl rounded-2xl overflow-hidden border-t-4 border-t-primary">
-          <CardHeader className="flex flex-row items-center gap-4 sm:gap-6 p-5 sm:p-8 bg-white/5">
-            <Button variant="ghost" size="icon" className="text-white hover:text-primary hover:bg-white/5 w-12 h-12 rounded-full" onClick={() => setLocation("/")}><ArrowLeft className="w-7 h-7" /></Button>
-            <div className="flex flex-col"><CardTitle className="text-white uppercase italic tracking-tighter text-3xl font-black leading-none">Abertura de Caixa</CardTitle></div>
+          <Card className="w-full flex-1 min-h-0 flex flex-col bg-zinc-900/80 backdrop-blur-xl border-white/10 shadow-2xl rounded-2xl overflow-hidden border-t-4 border-t-primary">
+          <CardHeader className="flex flex-row items-center gap-3 sm:gap-6 p-3 sm:p-5 bg-white/5 shrink-0">
+            <Button variant="ghost" size="icon" className="text-white hover:text-primary hover:bg-white/5 w-10 h-10 rounded-full shrink-0" onClick={() => setLocation("/")}><ArrowLeft className="w-7 h-7" /></Button>
+            <div className="flex flex-col"><CardTitle className="text-white uppercase italic tracking-tighter text-2xl sm:text-3xl font-black leading-none">Abertura de Caixa</CardTitle></div>
             <div className="ml-auto">
               {/* Opções do Caixa acessível também com turno fechado (itens de
                   gaveta/turno desabilitados no menu): dá pra verificar e usar
@@ -946,8 +945,8 @@ export default function Cashier() {
                 onAction={(a) => setClosedOption(a)} />
             </div>
           </CardHeader>
-          <CardContent className="p-5 sm:p-8 space-y-5 sm:space-y-8">
-            <div className="space-y-3">
+          <CardContent className="p-3 sm:p-5 flex-1 min-h-0 flex flex-col gap-3">
+            <div className="space-y-1.5 shrink-0">
               <label className="text-white/40 text-xs uppercase font-black tracking-widest pl-1">Saldo Inicial (R$)</label>
               <Input
                 type="text"
@@ -957,13 +956,13 @@ export default function Cashier() {
                   setOpeningAmount(e.target.value);
                   setOpeningCounts(emptyDenominationCounts()); // manual ≠ contagem
                 }}
-                className="bg-black border-white/10 text-white h-14 text-2xl font-black italic rounded-xl focus:border-primary/50"
+                className="bg-black border-white/10 text-white h-11 text-xl font-black italic rounded-xl focus:border-primary/50"
               />
               <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
                 Conte notas e moedas: o total da contagem vira o saldo inicial.
               </p>
             </div>
-            <div className="max-h-[42dvh] sm:max-h-[46vh] overflow-y-auto custom-scrollbar pr-1">
+            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar pr-1">
               <DenominationCounter title="Contagem de abertura" value={openingCounts}
                 disabled={openMutation.isPending}
                 onChange={(counts, totalCents) => {
@@ -973,7 +972,7 @@ export default function Cashier() {
             </div>
             <Button 
               type="button"
-              className="sticky bottom-0 z-10 w-full bg-[#00e5ff] text-white font-black uppercase italic h-14 text-lg rounded-xl shadow-[0_-8px_24px_rgba(0,0,0,0.55)] active:scale-95 transition-transform"
+              className="shrink-0 w-full bg-[#00e5ff] text-white font-black uppercase italic h-12 text-lg rounded-xl shadow-[0_0_20px_rgba(0,229,255,0.25)] active:scale-95 transition-transform"
               disabled={openMutation.isPending} 
               onPointerDown={(e) => {
                 e.preventDefault();
@@ -1279,16 +1278,16 @@ function CashierContent({
   };
 
   return (
-    <div className="cashier-shell fixed inset-0 bg-black flex flex-col overflow-hidden">
-      <div className="cashier-layout flex flex-col lg:flex-row flex-1 min-h-0 overflow-hidden relative" style={{ paddingTop: "64px" }}>
+    <div className="cashier-shell fixed inset-0 h-[100dvh] bg-black flex flex-col overflow-hidden">
+      <div className="cashier-layout flex flex-col lg:flex-row flex-1 min-h-0 overflow-hidden relative" style={{ paddingTop: "72px", paddingBottom: "32px" }}>
         {/* Area Principal de Produtos */}
-        <div className="cashier-products flex-1 flex flex-col min-h-0 overflow-hidden p-4">
-          <div className="w-full flex items-center justify-between mb-4 shrink-0 gap-3">
+        <div className="cashier-products flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden p-2 sm:p-3 lg:p-4">
+          <div className="cashier-toolbar w-full flex items-center justify-between mb-2 shrink-0 gap-2">
             <Button 
               variant="outline" 
               size="sm"
               onClick={() => finalizeSale(true)}
-              className="bg-blue-500/10 border-blue-500/20 text-blue-400 font-black uppercase italic tracking-widest text-[10px] h-10 px-6 hover:bg-blue-500 hover:text-white transition-all shadow-[0_0_15px_rgba(59,130,246,0.1)]"
+              className="bg-blue-500/10 border-blue-500/20 text-blue-400 font-black uppercase italic tracking-widest text-[10px] h-9 px-3 sm:px-6 hover:bg-blue-500 hover:text-white transition-all shadow-[0_0_15px_rgba(59,130,246,0.1)]"
             >
               <Play className="w-4 h-4 mr-2" /> Venda Simulação (Teste)
             </Button>
@@ -1306,10 +1305,10 @@ function CashierContent({
             </button>
           </div>
           
-          <div className="flex-1 overflow-y-auto pr-2 custom-scrollbar">
+          <div className="cashier-products-scroll flex-1 min-h-0 overflow-y-auto pr-1 custom-scrollbar">
             {viewMode === "cards" ? (
               /* ── MODO CARDS ── */
-              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-3 pb-32 lg:pb-8">
+              <div className="grid grid-cols-3 md:grid-cols-4 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-2 lg:gap-3 pb-2">
                 {filteredMenuItems?.map((item: any) => (
                   <motion.div 
                     key={item.id} 
@@ -1332,7 +1331,7 @@ function CashierContent({
                         <RotateCw className="h-4 w-4" />
                       </Button>
 
-                      <div className="aspect-square w-full flex items-center justify-center p-0 bg-transparent relative overflow-hidden shrink-0">
+                      <div className="aspect-[4/3] lg:aspect-square w-full flex items-center justify-center p-0 bg-transparent relative overflow-hidden shrink-0">
                         {item.imageUrl ? (
                           <img 
                             src={item.imageUrl} 
@@ -1347,7 +1346,7 @@ function CashierContent({
                         )}
                       </div>
                       
-                      <div className="p-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent flex flex-col justify-end flex-1 min-h-[70px]">
+                      <div className="p-2 lg:p-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent flex flex-col justify-end flex-1 min-h-[54px] lg:min-h-[70px]">
                         <h3 className="text-white font-black text-[10px] md:text-xs uppercase italic line-clamp-2 leading-tight mb-1 group-hover:text-primary transition-colors">
                           {item.name}
                         </h3>
@@ -1371,7 +1370,7 @@ function CashierContent({
               </div>
             ) : (
               /* ── MODO LISTA ── */
-              <div className="flex flex-col gap-1 pb-32 lg:pb-8">
+              <div className="flex flex-col gap-1 pb-2">
                 {filteredMenuItems?.map((item: any) => (
                   <motion.div
                     key={item.id}
@@ -1423,17 +1422,17 @@ function CashierContent({
         </div>
 
         {/* Sidebar Direita / Carrinho */}
-        <div className="cashier-sidebar w-full lg:w-[400px] shrink-0 border-l border-white/10 bg-zinc-950/30 backdrop-blur-xl flex flex-col h-full min-h-0 relative z-40">
+        <div className="cashier-sidebar w-full lg:w-[400px] lg:shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-zinc-950/30 backdrop-blur-xl flex flex-col min-h-0 relative z-40">
           <div className="flex-1 flex flex-col min-h-0">
-            <div className="p-4 border-b border-white/5 space-y-3 bg-white/5">
-              <div className="flex flex-col gap-3">
+            <div className="cashier-search p-2.5 lg:p-4 border-b border-white/5 bg-white/5 shrink-0">
+              <div className="grid grid-cols-[1fr_118px] gap-2 lg:flex lg:flex-col lg:gap-3">
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/20" />
                   <Input 
                     placeholder="BIPAR CÓDIGO OU BUSCAR..." 
                     value={searchTerm}
                     onChange={(e) => handleSearchChange(e.target.value)}
-                    className="pl-10 h-12 bg-black border-white/10 text-xs font-black italic rounded-xl focus:border-primary/50 text-white" 
+                    className="pl-10 h-10 lg:h-12 bg-black border-white/10 text-xs font-black italic rounded-xl focus:border-primary/50 text-white" 
                     autoFocus
                   />
                 </div>
@@ -1443,7 +1442,7 @@ function CashierContent({
                     value={searchTicket}
                     onChange={(e) => setSearchTicket(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && loadTicketMutation.mutate(searchTicket)}
-                    className="h-12 bg-black border-white/10 text-xs font-black italic rounded-xl focus:border-primary/50 pr-12 text-white" 
+                    className="h-10 lg:h-12 bg-black border-white/10 text-xs font-black italic rounded-xl focus:border-primary/50 pr-10 text-white" 
                   />
                   <Button 
                     variant="ghost" 
@@ -1458,8 +1457,8 @@ function CashierContent({
               </div>
             </div>
 
-                    <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
-                      <div className="flex items-center gap-2 mb-4 flex-wrap">
+                    <div className="cashier-cart-list flex-1 min-h-0 overflow-y-auto p-2.5 lg:p-4 space-y-2 lg:space-y-3 custom-scrollbar">
+                      <div className="flex items-center gap-2 mb-2 flex-wrap">
                         <ShoppingCart className="w-4 h-4 text-primary" />
                         <h3 className="text-white font-black uppercase italic text-xs tracking-tighter">Itens no <span className="text-primary">Carrinho</span></h3>
                         <SaveStatusBadge status={platform.status} />
@@ -1471,7 +1470,7 @@ function CashierContent({
                       </div>
 
                       {cart.length === 0 ? (
-                        <div className="h-40 flex flex-col items-center justify-center text-white/10 gap-2">
+                        <div className="h-16 lg:h-40 flex flex-col items-center justify-center text-white/10 gap-1">
                           <ShoppingCart className="w-12 h-12 opacity-5" />
                           <p className="font-black uppercase text-[10px] tracking-widest">Carrinho Vazio</p>
                         </div>
@@ -1548,7 +1547,7 @@ function CashierContent({
                       )}
                     </div>
 
-            <div className="p-3 bg-zinc-900/95 backdrop-blur-xl border-t border-white/10 space-y-2 shrink-0 pb-[50px] lg:pb-[45px]">
+            <div className="cashier-footer p-2.5 lg:p-3 bg-zinc-900/95 backdrop-blur-xl border-t border-white/10 space-y-1.5 shrink-0">
               <PaymentComposer totalCents={total} payments={draft.payments} settings={settings}
                 onChange={(next) => patchDraft({ payments: next })}
                 onRequestCreditInternal={(amountCents) => {
@@ -1596,22 +1595,24 @@ function CashierContent({
                 </span>
               </div>
 
+              <div className="grid grid-cols-2 lg:grid-cols-1 gap-2">
               <Button
                 variant="outline"
-                className={`w-full flex items-center justify-center h-10 border-white/10 transition-all gap-2 rounded-xl ${showFiscalFields ? 'bg-primary/20 text-primary border-primary/50' : 'bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5'}`}
+                className={`w-full flex items-center justify-center h-11 lg:h-10 border-white/10 transition-all gap-2 rounded-xl ${showFiscalFields ? 'bg-primary/20 text-primary border-primary/50' : 'bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5'}`}
                 onClick={handleFiscalToggle}
               >
                 <Landmark className="w-4 h-4" />
-                <span className="text-[9px] font-black uppercase tracking-wider">Identificação NFC-e (CPF/CNPJ)</span>
+                <span className="text-[9px] font-black uppercase tracking-wider truncate">NFC-e (CPF/CNPJ)</span>
               </Button>
 
               <Button 
-                className="w-full h-12 bg-primary text-black font-black uppercase italic text-sm rounded-lg shadow-[0_0_20px_rgba(0,229,255,0.2)] hover:scale-[1.01] active:scale-95 transition-all" 
+                className="w-full h-11 lg:h-12 bg-primary text-black font-black uppercase italic text-sm rounded-lg shadow-[0_0_20px_rgba(0,229,255,0.2)] hover:scale-[1.01] active:scale-95 transition-all" 
                 onClick={() => finalizeSale(false)} 
                 disabled={saleMutation.isPending || cart.length === 0}
               >
                 {saleMutation.isPending ? <Loader2 className="animate-spin w-5 h-5" /> : "FINALIZAR VENDA"}
               </Button>
+              </div>
             </div>
           </div>
         </div>
