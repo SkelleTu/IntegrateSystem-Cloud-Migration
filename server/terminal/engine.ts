@@ -309,7 +309,11 @@ async function log(
 
 interface DerivCredential {
   pat: string;
-  appId: string | number;
+  /** null = login OAuth (sem header Deriv-App-ID). */
+  appId: string | null;
+  authType: "pat" | "oauth";
+  /** Login OAuth vencido: execução barra com erro claro, nunca em silêncio. */
+  needsReconnect: boolean;
   accountId: string | null;
   wantsDemo: boolean | null;
   /** Contas da credencial (id/tipo) — a Estratégia de Teste escolhe a DEMO daqui. */
@@ -328,13 +332,29 @@ async function loadDerivCredential(userId: UserId): Promise<DerivCredential | nu
     if (!raw) return null;
     // getCredential devolve { payload, selectedAccountId, meta, updatedAt }.
     const cred = asRecord(asRecord(raw).payload ?? raw);
-    const pat = pickString(cred, ["pat", "apiToken", "api_token", "token", "apiKey", "api_key"]);
+    // Login OAuth ("Entrar com a Deriv"): accessToken é o Bearer e o
+    // header Deriv-App-ID é omitido (appId null). PAT segue como antes.
+    const isOAuth =
+      pickString(cred, ["authType"]) === "oauth" ||
+      (!pickString(cred, ["pat"]) && Boolean(pickString(cred, ["accessToken"])));
+    const pat = isOAuth
+      ? pickString(cred, ["accessToken"])
+      : pickString(cred, ["pat", "apiToken", "api_token", "token", "apiKey", "api_key"]);
     if (!pat) return null;
-    const appId =
-      pickString(cred, ["appId", "app_id"]) ??
-      pickNumber(cred, ["appId", "app_id"]) ??
-      process.env.DERIV_APP_ID ??
-      1089;
+    const expiresAt = pickString(cred, ["expiresAt"]);
+    const needsReconnect =
+      isOAuth &&
+      expiresAt !== null &&
+      Number.isFinite(Date.parse(expiresAt)) &&
+      Date.parse(expiresAt) <= Date.now();
+    const appId = isOAuth
+      ? null
+      : pickString(cred, ["appId", "app_id"]) ??
+        (pickNumber(cred, ["appId", "app_id"]) !== null
+          ? String(pickNumber(cred, ["appId", "app_id"]))
+          : null) ??
+        process.env.DERIV_APP_ID ??
+        "1089";
     const accountId = pickString(cred, ["accountId", "account_id", "loginid", "loginId"]) ?? pickString(asRecord(raw), ["selectedAccountId"]);
     const demoFlag = pickBool(cred, ["demo", "isDemo", "is_demo", "testnet"]);
     const accountType = pickString(cred, ["accountType", "account_type", "environment"]);
@@ -350,7 +370,15 @@ async function loadDerivCredential(userId: UserId): Promise<DerivCredential | nu
           }))
           .filter((a) => a.id.length > 0)
       : [];
-    return { pat, appId, accountId, wantsDemo, accounts };
+    return {
+      pat,
+      appId,
+      authType: isOAuth ? "oauth" : "pat",
+      needsReconnect,
+      accountId,
+      wantsDemo,
+      accounts,
+    };
   } catch {
     return null;
   }
@@ -419,7 +447,7 @@ const channelWarmAttempts = new Map<string, number>();
 async function warmDerivChannelForUser(userId: UserId): Promise<void> {
   try {
     const cred = await loadDerivCredential(userId);
-    if (!cred) return;
+    if (!cred || cred.needsReconnect) return;
     const accountIds = new Set<string>();
     const selected = await resolveDerivAccount(cred);
     if (selected) accountIds.add(selected);
@@ -437,7 +465,7 @@ async function warmDerivChannelForUser(userId: UserId): Promise<void> {
       )
         continue;
       channelWarmAttempts.set(accountId, Date.now());
-      const state = await prepareDerivChannel(cred.pat, String(cred.appId), accountId);
+      const state = await prepareDerivChannel(cred.pat, cred.appId, accountId);
       if (!state.ready && state.lastError) {
         console.error(
           `[terminal] canal Deriv ${accountId} não pré-aqueceu: ${state.lastError}`,
@@ -1375,8 +1403,24 @@ async function executeSignal(
     : copyTest
       ? COPY_TEST_NAME
       : TEST_STRATEGY_NAME;
-  const derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
+  let derivCred = asset === "SOL" ? null : await loadDerivCredential(userId);
   const binanceCred = demoOnly ? null : await loadBinanceCredential(userId);
+
+  if (derivCred?.needsReconnect) {
+    // Login OAuth vencido (sem refresh token): nunca falhar em silêncio
+    // nem tentar operar com token morto. Demo-only/sem Binance barra
+    // aqui com o motivo exato; com Binance no modo normal, segue só pela
+    // Binance e o log deixa a troca explícita.
+    const reason =
+      "login Deriv expirou, reconecte em Renda Variável tocando em \u201cEntrar com a Deriv\u201d.";
+    if (demoOnly || !binanceCred) {
+      await log(userId, asset, "error", `${reason} Nenhuma ordem enviada.`);
+      return notExecuted(reason);
+    }
+    await log(userId, asset, "error",
+      `${reason} Sinal seguirá somente pela Binance nesta rodada.`);
+    derivCred = null;
+  }
 
   if (copyTest && asset === "SOL") {
     const reason = `${COPY_TEST_NAME} não executa SOL: ${copyAssetTradability("SOL").reason} Nenhuma ordem enviada.`;

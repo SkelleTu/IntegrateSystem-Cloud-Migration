@@ -16,7 +16,16 @@
  */
 import fs from "node:fs";
 
-const TERMINAL_VARS = ["TERMINAL_MASTER_KEY", "DERIV_APP_ID", "PG_POOL_MAX"] as const;
+const TERMINAL_VARS = [
+  "TERMINAL_MASTER_KEY",
+  "DERIV_APP_ID",
+  "PG_POOL_MAX",
+  // Login Deriv OAuth (21/12/2026): client_id = App ID do app tipo OAuth
+  // registrado em developers.deriv.com; redirect/scope têm padrão no código.
+  "DERIV_OAUTH_CLIENT_ID",
+  "DERIV_OAUTH_REDIRECT_URI",
+  "DERIV_OAUTH_SCOPE",
+] as const;
 
 let loaded = false;
 

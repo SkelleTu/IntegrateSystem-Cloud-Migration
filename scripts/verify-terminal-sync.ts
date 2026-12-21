@@ -48,6 +48,13 @@ assert.equal(containsSecretKey({ settings: { derivToken: "x" } }), true);
 assert.equal(containsSecretKey([{ nested: { api_key: "x" } }]), true);
 assert.equal(containsSecretKey({ authorization: "Bearer x" }), true);
 assert.equal(containsSecretKey({ riskPct: 1, account: "DOT93175186" }), false);
+assert.equal(
+  containsSecretKey({
+    deriv: { connected: true, authType: "oauth", expiresAt: "2027-01-20" },
+  }),
+  false,
+);
+assert.equal(containsSecretKey({ deriv: { accessToken: "x" } }), true);
 assert.equal(containsSecretKey(null), false);
 assert.equal(containsSecretKey("texto"), false);
 
@@ -67,6 +74,8 @@ assert.deepEqual([...SYNC_FIELDS], [
   "logs",
   "verdict",
   "positions",
+  // Estado das conexões Deriv/Binance (só metadado, sem segredo).
+  "connections",
 ]);
 
 console.log("verify-terminal-sync: OK");

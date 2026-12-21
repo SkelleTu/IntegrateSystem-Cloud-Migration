@@ -12,11 +12,39 @@ export interface BinanceBalance { asset: string; free: number; locked: number }
 export interface TerminalStatus {
   user: TerminalUser;
   masterKeyConfigured: boolean;
+  /** Login "Entrar com a Deriv" ativado no servidor (só o booleano). */
+  derivOAuthConfigured?: boolean;
   brokers: {
-    deriv: { connected: boolean; accounts: DerivAccount[]; selectedAccountId: string | null };
-    binance: { connected: boolean; balances: BinanceBalance[]; geoBlocked: boolean };
+    deriv: {
+      connected: boolean;
+      accounts: DerivAccount[];
+      selectedAccountId: string | null;
+      /** "oauth" = login na Deriv; "pat" = token manual. */
+      authType?: "pat" | "oauth" | null;
+      /** Vencimento do login OAuth (ISO), quando houver. */
+      expiresAt?: string | null;
+      /** Login OAuth vencido/revogado: precisa reconectar. */
+      needsReconnect?: boolean;
+      stale?: boolean;
+      refreshError?: string | null;
+    };
+    binance: {
+      connected: boolean;
+      balances: BinanceBalance[];
+      geoBlocked: boolean;
+      testnet?: boolean;
+      canTrade?: boolean | null;
+      /** true = saque ligado na chave conectada (alerta de segurança). */
+      canWithdraw?: boolean | null;
+    };
   };
 }
+
+/** Início do login Deriv OAuth (navegação de página inteira). */
+export const DERIV_OAUTH_START_URL = "/api/terminal/brokers/deriv/oauth/start";
+/** Página oficial de chaves de API da Binance (conexão guiada). */
+export const BINANCE_API_MANAGEMENT_URL =
+  "https://www.binance.com/en/my/settings/api-management";
 
 export interface SymbolInfo { symbol: string; display: string; marketOpen: boolean }
 export interface SymbolGroup { name: string; symbols: SymbolInfo[] }
@@ -145,7 +173,7 @@ export const desconectarDeriv = () => post<{ ok: boolean }>("/api/terminal/broke
 export const selecionarContaDeriv = (accountId: string) =>
   post<{ ok: boolean }>("/api/terminal/brokers/deriv/select-account", { accountId });
 export const conectarBinance = (apiKey: string, apiSecret: string, testnet: boolean) =>
-  post<{ ok: boolean }>("/api/terminal/brokers/binance/connect", { apiKey, apiSecret, testnet });
+  post<{ ok: boolean; warnings?: string[] }>("/api/terminal/brokers/binance/connect", { apiKey, apiSecret, testnet });
 export const desconectarBinance = () => post<{ ok: boolean }>("/api/terminal/brokers/binance/disconnect");
 
 // --- Mercado ---

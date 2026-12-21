@@ -32,6 +32,11 @@ export const SYNC_FIELDS = [
   "logs",
   "verdict",
   "positions",
+  // Estado das conexões (21/12/2026): só metadado — conectado, método
+  // (oauth/pat), conta demo/real, vencimento. Token/key/secret NUNCA
+  // viaja no espelho: containsSecretKey rejeita o campo inteiro se
+  // qualquer chave com cara de segredo aparecer.
+  "connections",
 ] as const;
 export type SyncField = (typeof SYNC_FIELDS)[number];
 

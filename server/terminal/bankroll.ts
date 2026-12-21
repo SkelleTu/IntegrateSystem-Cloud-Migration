@@ -12,7 +12,7 @@
  * nada inventado).
  */
 import { getCredential, saveCredential } from "./db.js";
-import { derivListAccounts } from "./deriv.js";
+import { derivAuthOf, derivListAccounts } from "./deriv.js";
 import { binanceAccount } from "./binance.js";
 import { selectDerivBankroll, type BankrollInfo } from "./autoConfig.js";
 import type {
@@ -27,8 +27,14 @@ async function derivBankroll(
 ): Promise<{ connected: boolean; info: BankrollInfo | null }> {
   const deriv = await getCredential<DerivCredentialPayload>(userId, "deriv");
   if (!deriv) return { connected: false, info: null };
+  const auth = derivAuthOf(deriv.payload);
+  if (auth.needsReconnect) {
+    // Login OAuth vencido: banca desconhecida (aguardando banca) e o
+    // /status mostra needsReconnect — nunca dimensionar por saldo velho.
+    return { connected: true, info: null };
+  }
   try {
-    const accounts = await derivListAccounts(deriv.payload.pat, deriv.payload.appId);
+    const accounts = await derivListAccounts(auth.token, auth.appId);
     const info = selectDerivBankroll(accounts, deriv.selectedAccountId);
     const selected =
       accounts.find((a) => a.id === deriv.selectedAccountId) ?? accounts[0];

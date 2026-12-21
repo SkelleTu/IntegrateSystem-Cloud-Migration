@@ -3,13 +3,14 @@
 // Tablet 768–1439px: grade de tiles. Mobile: coluna única empilhada. Sem dado = "—", nunca preço inventado.
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  AlertTriangle, BarChart3, Briefcase, CheckCircle2, ChevronDown, Eye, LayoutGrid, LineChart, Link2, Link2Off, Loader2,
-  Maximize2, Minimize2, PiggyBank, Search, Star, Timer, TrendingDown, TrendingUp, Wallet, X, Bot, Copy, RefreshCw,
+  AlertTriangle, BarChart3, Briefcase, CheckCircle2, ChevronDown, ExternalLink, Eye, LayoutGrid, LineChart, Link2, Link2Off, Loader2,
+  Maximize2, Minimize2, PiggyBank, Search, ShieldAlert, Star, Timer, TrendingDown, TrendingUp, Wallet, X, Bot, Copy, RefreshCw,
 } from "lucide-react";
 import Chart from "@/components/terminal/Chart";
 import ProfitPanel from "@/components/terminal/ProfitPanel";
 import StrategyPanel from "@/components/terminal/StrategyPanel";
 import {
+  BINANCE_API_MANAGEMENT_URL, DERIV_OAUTH_START_URL,
   buscarCandles, buscarCanal, buscarPosicoes, buscarSimbolos, buscarStatus, buscarTicker, conectarBinance,
   conectarDeriv, cotar, desconectarBinance, desconectarDeriv, executarManual, fecharPosicao, provarDemo,
   aprovarPareamento, buscarEspelho, criarTokenSync, definirModoEspelho, listarTokensSync, revogarTokenSync,
@@ -213,6 +214,16 @@ function WindowFrame(props: {
   );
 }
 
+/** Contagem do vencimento do login Deriv: "conexão vence em X dias". */
+function rotuloVencimentoDeriv(expiresAt: string): string {
+  const ms = Date.parse(expiresAt) - Date.now();
+  if (!Number.isFinite(ms)) return "";
+  if (ms <= 0) return "conexão vencida — reconectar";
+  const dias = Math.ceil(ms / 86_400_000);
+  if (dias <= 1) return "conexão vence hoje — reconectar em breve";
+  return `conexão vence em ${dias} dias`;
+}
+
 export default function TerminalDeriv() {
   const [status, setStatus] = useState<TerminalStatus | null>(null);
   const [broker, setBroker] = useState<Broker>("deriv");
@@ -263,8 +274,12 @@ export default function TerminalDeriv() {
   const [pat, setPat] = useState(""); const [appId, setAppId] = useState("");
   const [apiKey, setApiKey] = useState(""); const [apiSecret, setApiSecret] = useState("");
   const [testnet, setTestnet] = useState(false);
+  const [rotuloCopiado, setRotuloCopiado] = useState(false);
 
   const conectado = broker === "deriv" ? Boolean(status?.brokers?.deriv.connected) : Boolean(status?.brokers?.binance.connected);
+  const derivNeedsReconnect = Boolean(
+    status?.brokers?.deriv.connected && status?.brokers?.deriv.needsReconnect,
+  );
   const contaSelecionadaId = status?.brokers?.deriv.selectedAccountId ?? null;
   const contaDeriv = status?.brokers?.deriv?.accounts?.find((a) => a.id === contaSelecionadaId)
     ?? status?.brokers?.deriv?.accounts?.[0] ?? null;
@@ -299,6 +314,46 @@ export default function TerminalDeriv() {
     if (layoutCarregado.current) localStorage.setItem(CHAVE_LAYOUT, JSON.stringify(layout));
   }, [layout]);
   useEffect(() => { localStorage.setItem(CHAVE_FAVORITOS, JSON.stringify(favoritos)); }, [favoritos]);
+
+  // Retorno do login Deriv OAuth: aviso/erro em PT e URL limpa (sem
+  // deixar motivo grudado no refresh). Token nunca vem na URL.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const deriv = params.get("deriv");
+    if (!deriv) return;
+    if (deriv === "conectado") {
+      setBroker("deriv");
+      setAviso("Deriv conectada pelo login. Conta demo selecionada por padrão.");
+    } else if (deriv === "erro") {
+      const motivos: Record<string, string> = {
+        cancelado: "Login na Deriv cancelado. Nada foi conectado.",
+        nao_configurado:
+          "login Deriv aguardando ativação no servidor. Por enquanto, conecte com token no Avançado.",
+        estado_invalido:
+          "O retorno do login expirou ou já foi usado. Toque em \u201cEntrar com a Deriv\u201d de novo.",
+        sessao:
+          "A sessão da Aura mudou durante o login. Entre na Aura e tente de novo.",
+        sem_codigo: "A Deriv não concluiu a autorização. Tente de novo.",
+        troca_falhou: "A Deriv recusou a conclusão do login. Tente de novo.",
+        autorizacao_falhou: "A autorização na Deriv falhou. Tente de novo.",
+        sem_contas:
+          "Login concluído, mas a Deriv não retornou contas. Confira sua conta Deriv e tente de novo.",
+        salvar_falhou:
+          "Login concluído, mas não deu para salvar a conexão. Tente de novo.",
+        banco: "Banco indisponível no momento. Tente de novo em instantes.",
+        rede: "Falha de rede ao concluir o login na Deriv. Tente de novo.",
+      };
+      setErro(motivos[params.get("motivo") ?? ""] ?? "Não deu para conectar a Deriv pelo login. Tente de novo.");
+    }
+    params.delete("deriv");
+    params.delete("motivo");
+    const qs = params.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`,
+    );
+  }, []);
 
   const atualizarStatus = useCallback(async (): Promise<boolean> => {
     try { setStatus(await buscarStatus()); setErro(null); return true; }
@@ -451,9 +506,9 @@ export default function TerminalDeriv() {
     }
   }, []);
   useEffect(() => {
-    if (derivConectada && contaSelecionadaId) void prepararCanal(contaSelecionadaId);
+    if (derivConectada && !derivNeedsReconnect && contaSelecionadaId) void prepararCanal(contaSelecionadaId);
     else { canalReq.current += 1; setCanal(null); }
-  }, [derivConectada, contaSelecionadaId, prepararCanal]);
+  }, [derivConectada, derivNeedsReconnect, contaSelecionadaId, prepararCanal]);
   // Sincroniza o estado do canal (só leitura) 1x/min — custo baixo, sem preparar de novo.
   useEffect(() => {
     if (!derivConectada || !contaSelecionadaId) return;
@@ -479,11 +534,25 @@ export default function TerminalDeriv() {
       setPat(""); setAviso("Deriv conectada.");
     } else {
       if (!apiKey.trim() || !apiSecret.trim()) throw new Error("Informe a API Key e o Secret da Binance.");
-      await conectarBinance(apiKey.trim(), apiSecret.trim(), testnet);
-      setApiKey(""); setApiSecret(""); setAviso(`Binance conectada${testnet ? " (testnet)" : ""}.`);
+      const resultado = await conectarBinance(apiKey.trim(), apiSecret.trim(), testnet);
+      setApiKey(""); setApiSecret("");
+      setAviso(
+        `Binance conectada${testnet ? " (testnet)" : ""}.` +
+          (resultado.warnings?.length ? ` ${resultado.warnings.join(" ")}` : ""),
+      );
     }
     await atualizarStatus();
   });
+
+  const copiarRotuloBinance = async () => {
+    try {
+      await navigator.clipboard.writeText("Aura Renda Variável");
+      setRotuloCopiado(true);
+      window.setTimeout(() => setRotuloCopiado(false), 2500);
+    } catch {
+      setErro("Não deu para copiar automaticamente. Digite o rótulo: Aura Renda Variável");
+    }
+  };
 
   const desconectar = () => void acao("desconectar", async () => {
     if (broker === "deriv") await desconectarDeriv(); else await desconectarBinance();
@@ -1027,55 +1096,116 @@ export default function TerminalDeriv() {
     profit: { icone: <PiggyBank className="h-4 w-4" />, alturaTile: "h-[720px] min-[768px]:col-span-2", corpo: <ProfitPanel defaultBroker={broker} /> },
   };
 
-  const formularioConexao = !conectado && (
+  const formularioConexao = (!conectado || (broker === "deriv" && derivNeedsReconnect)) && (
     <section aria-label={`Conectar ${broker === "deriv" ? "Deriv" : "Binance"}`}
-      className="shrink-0 border-b border-cyan-400/20 bg-[#0a0e14]/95 p-3">
-      <div className="mx-auto grid max-w-3xl gap-3 min-[640px]:grid-cols-[1fr_auto] min-[640px]:items-end">
-        <div>
-          <h2 className="mb-1 flex items-center gap-1.5 text-sm font-black uppercase italic tracking-wide text-white">
-            <Link2 className="h-4 w-4 text-cyan-300" /> Conectar {broker === "deriv" ? "Deriv" : "Binance"}
-          </h2>
-          {status && !status.masterKeyConfigured && (
-            <p className="mb-2 rounded-md border border-amber-400/25 bg-amber-400/10 p-2 text-xs text-amber-100">
-              Chave mestra de criptografia não configurada no servidor — as credenciais podem não ser salvas com segurança. Avise o administrador.
-            </p>
-          )}
-          {broker === "binance" && status?.brokers?.binance.geoBlocked && (
-            <p className="mb-2 rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">
-              A Binance bloqueou o acesso a partir da região do servidor (geo-block). A conexão pode falhar mesmo com chaves válidas.
-            </p>
-          )}
-          {broker === "deriv" ? (
-            <div className="grid gap-2 min-[640px]:grid-cols-[1fr_180px]">
-              <div><label htmlFor="deriv-pat" className={rotuloCls}>PAT (token da Deriv)</label>
-                <input id="deriv-pat" type="password" autoComplete="off" placeholder="Cole o token…" value={pat} onChange={(e) => setPat(e.target.value)} className={inputCls} /></div>
-              <div><label htmlFor="deriv-appid" className={rotuloCls}>App ID (opcional)</label>
-                <input id="deriv-appid" autoComplete="off" placeholder="Padrão da Aura" value={appId} onChange={(e) => setAppId(e.target.value)} className={inputCls} /></div>
-            </div>
-          ) : (
-            <div className="grid gap-2 min-[640px]:grid-cols-2">
-              <div><label htmlFor="binance-key" className={rotuloCls}>API Key</label>
-                <input id="binance-key" type="password" autoComplete="off" placeholder="API Key…" value={apiKey} onChange={(e) => setApiKey(e.target.value)} className={inputCls} /></div>
-              <div><label htmlFor="binance-secret" className={rotuloCls}>API Secret</label>
-                <input id="binance-secret" type="password" autoComplete="off" placeholder="API Secret…" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} className={inputCls} /></div>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                <input type="checkbox" checked={testnet} onChange={(e) => setTestnet(e.target.checked)} className="h-4 w-4 accent-cyan-400" />
-                Usar testnet (ambiente de testes)
-              </label>
-              <p className="text-[11px] leading-relaxed text-amber-200 min-[640px]:col-span-2">
-                Segurança: crie a chave com <strong>saques DESLIGADOS (OFF)</strong> e, se possível, restrita ao IP do servidor. Nunca compartilhe o Secret.
+      className="max-h-[60dvh] shrink-0 overflow-y-auto border-b border-cyan-400/20 bg-[#0a0e14]/95 p-3">
+      <div className="mx-auto max-w-3xl">
+        <h2 className="mb-2 flex items-center gap-1.5 text-sm font-black uppercase italic tracking-wide text-white">
+          <Link2 className="h-4 w-4 text-cyan-300" />
+          {broker === "deriv"
+            ? derivNeedsReconnect ? "Reconectar Deriv" : "Conectar Deriv"
+            : "Conectar Binance em 1 minuto"}
+        </h2>
+        {status && !status.masterKeyConfigured && (
+          <p className="mb-2 rounded-md border border-amber-400/25 bg-amber-400/10 p-2 text-xs text-amber-100">
+            Chave mestra de criptografia não configurada no servidor — as credenciais podem não ser salvas com segurança. Avise o administrador.
+          </p>
+        )}
+        {broker === "binance" && status?.brokers?.binance.geoBlocked && (
+          <p className="mb-2 rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">
+            A Binance bloqueou o acesso a partir da região do servidor (geo-block). A conexão pode falhar mesmo com chaves válidas.
+          </p>
+        )}
+        {broker === "deriv" ? (
+          <div className="grid gap-3">
+            {derivNeedsReconnect && (
+              <p role="alert" className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-2.5 text-xs font-semibold text-red-100">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                login Deriv expirou, reconecte tocando em “Entrar com a Deriv”. A automação não opera com login vencido.
+              </p>
+            )}
+            <div>
+              <button type="button"
+                disabled={!status?.derivOAuthConfigured}
+                onClick={() => window.location.assign(DERIV_OAUTH_START_URL)}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#00e5ff] px-5 py-3.5 text-sm font-black uppercase italic tracking-wide text-black shadow-[0_0_20px_rgba(0,229,255,.45)] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none">
+                <Link2 className="h-5 w-5" /> Entrar com a Deriv
+              </button>
+              <p className="mt-1.5 text-center text-[11px] text-zinc-400">
+                {status?.derivOAuthConfigured
+                  ? "login na Deriv, sem token — você autoriza na página da Deriv e volta conectado (demo por padrão)."
+                  : "login Deriv aguardando ativação — por enquanto, conecte com token no Avançado abaixo."}
               </p>
             </div>
-          )}
-        </div>
-        <button type="button" disabled={ocupado !== null} onClick={conectar}
-          className="flex items-center justify-center gap-1.5 rounded-lg bg-[#00e5ff] px-5 py-3 text-xs font-black uppercase italic tracking-wide text-black shadow-[0_0_20px_rgba(0,229,255,.45)] transition hover:brightness-110 disabled:opacity-50">
-          {ocupado === "conectar" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />} Conectar
-        </button>
+            <details className="rounded-lg border border-white/10 bg-white/[0.03] p-3">
+              <summary className="cursor-pointer text-xs font-bold uppercase tracking-wide text-zinc-300">
+                Avançado: conectar com token
+              </summary>
+              <div className="mt-3 grid gap-2 min-[640px]:grid-cols-[1fr_180px_auto] min-[640px]:items-end">
+                <div><label htmlFor="deriv-pat" className={rotuloCls}>PAT (token da Deriv)</label>
+                  <input id="deriv-pat" type="password" autoComplete="off" placeholder="Cole o token…" value={pat} onChange={(e) => setPat(e.target.value)} className={inputCls} /></div>
+                <div><label htmlFor="deriv-appid" className={rotuloCls}>App ID (opcional)</label>
+                  <input id="deriv-appid" autoComplete="off" placeholder="Padrão da Aura" value={appId} onChange={(e) => setAppId(e.target.value)} className={inputCls} /></div>
+                <button type="button" disabled={ocupado !== null} onClick={conectar}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-4 py-2.5 text-xs font-black uppercase italic tracking-wide text-cyan-100 transition hover:bg-cyan-400/20 disabled:opacity-50">
+                  {ocupado === "conectar" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />} Conectar com token
+                </button>
+              </div>
+            </details>
+          </div>
+        ) : (
+          <div className="grid gap-3">
+            <p className="text-[11px] leading-relaxed text-zinc-400">
+              A Binance não libera login direto para apps de terceiros: a chave é criada na página oficial dela e colada aqui uma única vez. A Aura recusa chave com saque ligado.
+            </p>
+            <ol className="grid gap-3 text-xs leading-relaxed text-zinc-300">
+              <li>
+                <strong className="text-white">1. Abra a página de chaves da Binance</strong> e toque em <em>Create API</em>.
+                <a href={BINANCE_API_MANAGEMENT_URL} target="_blank" rel="noopener noreferrer"
+                  className="mt-1.5 flex w-full items-center justify-center gap-2 rounded-lg bg-[#00e5ff] px-5 py-3 text-xs font-black uppercase italic tracking-wide text-black shadow-[0_0_20px_rgba(0,229,255,.45)] transition hover:brightness-110">
+                  <ExternalLink className="h-4 w-4" /> Abrir página de API da Binance
+                </a>
+              </li>
+              <li>
+                <strong className="text-white">2. Configure a chave assim:</strong>
+                <ul className="mt-1.5 grid gap-1.5">
+                  <li className="flex flex-wrap items-center gap-2">
+                    Rótulo (label):
+                    <code className="rounded bg-white/10 px-2 py-0.5 font-semibold text-white">Aura Renda Variável</code>
+                    <button type="button" onClick={() => void copiarRotuloBinance()}
+                      className="flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[11px] font-bold text-zinc-200 hover:bg-white/10">
+                      {rotuloCopiado ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
+                      {rotuloCopiado ? "Copiado" : "Copiar"}
+                    </button>
+                  </li>
+                  <li><strong className="text-emerald-300">Reading: LIGADO (ON)</strong> · <strong className="text-emerald-300">Spot: LIGADO (ON)</strong></li>
+                  <li><strong className="text-red-300">Withdrawals (saques): DESLIGADO (OFF)</strong> — obrigatório; com saque ligado a Aura recusa a chave.</li>
+                  <li>Sem restrição de IP: o IP da nuvem muda, então não trave a chave por IP — a trava de segurança é o saque desligado.</li>
+                </ul>
+              </li>
+              <li>
+                <strong className="text-white">3. Cole a chave e o secret aqui</strong> (uma única vez; ficam criptografados no servidor):
+                <div className="mt-1.5 grid gap-2 min-[640px]:grid-cols-2">
+                  <div><label htmlFor="binance-key" className={rotuloCls}>API Key</label>
+                    <input id="binance-key" type="password" autoComplete="off" placeholder="API Key…" value={apiKey} onChange={(e) => setApiKey(e.target.value)} className={inputCls} /></div>
+                  <div><label htmlFor="binance-secret" className={rotuloCls}>API Secret</label>
+                    <input id="binance-secret" type="password" autoComplete="off" placeholder="API Secret…" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} className={inputCls} /></div>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                    <input type="checkbox" checked={testnet} onChange={(e) => setTestnet(e.target.checked)} className="h-4 w-4 accent-cyan-400" />
+                    Usar testnet (ambiente de testes)
+                  </label>
+                </div>
+                <button type="button" disabled={ocupado !== null} onClick={conectar}
+                  className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#00e5ff] px-5 py-3 text-xs font-black uppercase italic tracking-wide text-black shadow-[0_0_20px_rgba(0,229,255,.45)] transition hover:brightness-110 disabled:opacity-50">
+                  {ocupado === "conectar" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />} Validar e conectar
+                </button>
+              </li>
+            </ol>
+          </div>
+        )}
       </div>
     </section>
   );
-
   return (
     <div className="relative flex flex-col overflow-hidden bg-transparent text-zinc-200"
       style={{ height: "calc(100dvh - 5rem)" }}>
@@ -1163,9 +1293,27 @@ export default function TerminalDeriv() {
             ))}
           </div>
           <span className="flex items-center gap-1.5 text-[11px] text-zinc-400">
-            <span className={`h-2 w-2 rounded-full ${conectado ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,.9)]" : "bg-red-400"}`} />
-            {status ? (conectado ? "Conectado" : "Desconectado") : "Carregando…"}
+            <span className={`h-2 w-2 rounded-full ${conectado && !(broker === "deriv" && derivNeedsReconnect) ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,.9)]" : conectado ? "bg-amber-400" : "bg-red-400"}`} />
+            {status
+              ? conectado
+                ? broker === "deriv" && derivNeedsReconnect
+                  ? "Login expirado — reconecte"
+                  : "Conectado"
+                : "Desconectado"
+              : "Carregando…"}
           </span>
+          {broker === "deriv" && status?.brokers?.deriv.connected && (
+            <span className="text-[11px] text-zinc-500">
+              {status.brokers.deriv.authType === "oauth"
+                ? `via login Deriv${status.brokers.deriv.expiresAt ? ` · ${rotuloVencimentoDeriv(status.brokers.deriv.expiresAt)}` : ""}`
+                : "via token"}
+            </span>
+          )}
+          {broker === "binance" && status?.brokers?.binance.connected && status?.brokers?.binance.canWithdraw && (
+            <span className="flex items-center gap-1 text-[11px] font-bold text-red-300">
+              <ShieldAlert className="h-3.5 w-3.5" /> saque LIGADO nesta chave — desligue Withdrawals na Binance
+            </span>
+          )}
           {broker === "deriv" && contaDeriv && (
             <span className="flex items-center gap-1.5 text-[11px] text-zinc-400">
               <span className={`rounded px-1.5 py-0.5 text-[10px] font-black uppercase ${ehDemo ? "bg-cyan-400/20 text-cyan-200" : "bg-red-500/20 text-red-200"}`}>{ehDemo ? "Demo" : "Real"}</span>

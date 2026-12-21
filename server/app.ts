@@ -148,7 +148,14 @@ app.get("/api/diag/telas", async (_req: Request, res: Response) => {
 app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   // Hibernação: gate antes das rotas (503 curto, sem segurar conexão);
   // liberadas: status/login/logout/user/health p/ mestre acordar.
-  if (appReady && isHibernating() && !isInstalledAppRequest(req) && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
+  // Exceção (21/12/2026): callback do login Deriv OAuth — quem demorou
+  // logando na Deriv (>5min) não pode perder o fluxo p/ o 503; o state
+  // de uso único (10min) autentica a chamada e ela só salva a credencial
+  // do próprio usuário antes de redirecionar p/ /renda-variavel.
+  const isDerivOAuthCallback =
+    req.method === "GET" &&
+    req.path === "/terminal/brokers/deriv/oauth/callback";
+  if (appReady && isHibernating() && !isInstalledAppRequest(req) && !isDerivOAuthCallback && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
     res.setHeader("Retry-After", "3600");
     return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
   }

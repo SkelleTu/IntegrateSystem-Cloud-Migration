@@ -2,9 +2,10 @@
  * Cliente da NOVA API da Deriv (api.derivws.com).
  *
  * Superfície usada:
- * - REST: GET  /trading/v1/options/accounts            (lista contas via PAT)
+ * - REST: GET  /trading/v1/options/accounts            (lista contas)
  *         POST /trading/v1/options/accounts/{id}/otp   (OTP p/ WS autenticado)
- *   Headers: Authorization: Bearer <PAT>, Deriv-App-ID: <appId>.
+ *   Headers: Authorization: Bearer <PAT|access_token OAuth> e, só no PAT,
+ *   Deriv-App-ID: <appId> (token OAuth dispensa esse header: appId null).
  * - WS público:  wss://api.derivws.com/trading/v1/options/ws/public
  *   (ticks_history/candles, active_symbols — sem autenticação).
  * - WS autenticado: URL pronta devolvida pelo OTP, ex.
@@ -34,6 +35,13 @@ import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import type { Candle, DerivAccount, SymbolInfo } from "./types.js";
 import { retryTransientWs } from "./wsRetry.js";
+
+// Accessor único da credencial (PAT ou OAuth) — ver derivOAuth.ts.
+export {
+  DERIV_OAUTH_EXPIRED_MESSAGE,
+  derivAuthOf,
+  type DerivAuth,
+} from "./derivOAuth.js";
 
 const REST_BASE = "https://api.derivws.com";
 const WS_PUBLIC = "wss://api.derivws.com/trading/v1/options/ws/public";
@@ -85,7 +93,9 @@ async function derivRest(
       signal: controller.signal,
       headers: {
         Authorization: `Bearer ${pat}`,
-        "Deriv-App-ID": resolveAppId(appId),
+        // appId null = token OAuth: a Deriv não pede Deriv-App-ID nesse
+        // caso. undefined/string = PAT (resolve do env ou do payload).
+        ...(appId === null ? {} : { "Deriv-App-ID": resolveAppId(appId) }),
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
@@ -112,7 +122,9 @@ async function derivRest(
     const detail = extractErrorMessage(json);
     if (res.status === 401 || res.status === 403) {
       throw new DerivError(
-        "Deriv recusou o token (PAT inválido, expirado ou sem permissão). Gere um novo PAT e tente de novo.",
+        appId === null
+          ? "login Deriv expirou, reconecte em Renda Variável tocando em \u201cEntrar com a Deriv\u201d."
+          : "Deriv recusou o token (PAT inválido, expirado ou sem permissão). Gere um novo PAT e tente de novo.",
         "DERIV_UNAUTHORIZED",
         res.status,
       );
@@ -204,7 +216,7 @@ export async function derivListAccounts(
     .filter((a): a is DerivAccount => a !== null);
   if (accounts.length === 0) {
     throw new DerivError(
-      "A Deriv não retornou nenhuma conta para este token. Confira o PAT e o App ID.",
+      "A Deriv não retornou nenhuma conta para este acesso. Confira o login/token e tente de novo.",
       "DERIV_NO_ACCOUNTS",
     );
   }
@@ -230,7 +242,7 @@ export async function derivGetOtp(
   const url = extractWsUrl(json);
   if (!url) {
     throw new DerivError(
-      "A Deriv não retornou o OTP da conta. Tente de novo; se persistir, gere um novo PAT.",
+      "A Deriv não retornou o OTP da conta. Tente de novo; se persistir, reconecte a Deriv.",
       "DERIV_NO_OTP",
     );
   }

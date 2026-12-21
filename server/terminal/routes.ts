@@ -16,6 +16,8 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import {
+  consumeOAuthState,
+  createOAuthState,
   deleteCredential,
   ensureTerminalTables,
   getCredential,
@@ -45,12 +47,25 @@ import {
 } from "./deriv.js";
 import {
   BinanceError,
+  assertBinanceKeySafe,
   binanceAccount,
+  binanceApiRestrictions,
   binanceExchangeInfoSymbols,
   binanceKlines,
   binanceOrder,
   binanceTicker,
 } from "./binance.js";
+import {
+  DERIV_OAUTH_EXPIRED_MESSAGE,
+  DERIV_OAUTH_STATE_TTL_MS,
+  buildDerivAuthorizeUrl,
+  derivAuthOf,
+  derivOAuthConfig,
+  exchangeDerivOAuthCode,
+  generateOAuthState,
+  generatePkce,
+  processDerivOAuthCallback,
+} from "./derivOAuth.js";
 import {
   activateOriginalSessionOverride,
   analyzeAsset,
@@ -193,18 +208,32 @@ function brokerParam(value: unknown, fallback: Broker = "deriv"): Broker {
 
 async function requireDerivCredential(
   userId: number,
-): Promise<{ payload: DerivCredentialPayload; selectedAccountId: string }> {
+): Promise<{
+  payload: DerivCredentialPayload;
+  selectedAccountId: string;
+  auth: ReturnType<typeof derivAuthOf>;
+}> {
   requireDb();
   const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
   if (!cred) {
-    throw new HttpError(409, "Deriv não conectada. Conecte seu PAT primeiro.");
+    throw new HttpError(
+      409,
+      "Deriv não conectada. Toque em \u201cEntrar com a Deriv\u201d ou conecte com token.",
+    );
+  }
+  const auth = derivAuthOf(cred.payload);
+  if (auth.needsReconnect) {
+    throw new HttpError(409, DERIV_OAUTH_EXPIRED_MESSAGE, {
+      code: "DERIV_OAUTH_EXPIRED",
+      needsReconnect: true,
+    });
   }
   const selected =
     cred.selectedAccountId ?? cred.payload.accounts?.[0]?.id ?? null;
   if (!selected) {
     throw new HttpError(409, "Nenhuma conta Deriv selecionada.");
   }
-  return { payload: cred.payload, selectedAccountId: selected };
+  return { payload: cred.payload, selectedAccountId: selected, auth };
 }
 
 async function requireBinanceCredential(
@@ -548,7 +577,11 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
   router.use((req, res, next) => {
     if (
       (req.path === "/sync/state" && (req.method === "PUT" || req.method === "GET")) ||
-      (req.path === "/sync/pair/claim" && req.method === "POST")
+      (req.path === "/sync/pair/claim" && req.method === "POST") ||
+      // Callback do login Deriv: quem autentica é o state de uso único
+      // vinculado ao user_id no /start (sessão pode ter caído no caminho;
+      // sessão presente de outro usuário é recusada no handler).
+      (req.path === "/brokers/deriv/oauth/callback" && req.method === "GET")
     ) {
       next();
       return;
@@ -571,6 +604,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         },
         dbAvailable,
         masterKeyConfigured: isMasterKeyConfigured(),
+        // Só o booleano: o client_id nunca sai do servidor.
+        derivOAuthConfigured: derivOAuthConfig().configured,
         brokers: {
           deriv: {
             connected: false,
@@ -580,12 +615,17 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
             stale: false,
             refreshError: null as string | null,
             channel: null as DerivChannelState | null,
+            authType: null as "pat" | "oauth" | null,
+            expiresAt: null as string | null,
+            needsReconnect: false,
           },
           binance: {
             connected: false,
             balances: [] as { asset: string; free: number; locked: number }[],
             geoBlocked: false,
             testnet: false,
+            canTrade: null as boolean | null,
+            canWithdraw: null as boolean | null,
           },
         },
       };
@@ -608,6 +648,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         const storedAgeMs = storedUpdatedAt
           ? Date.now() - new Date(storedUpdatedAt).getTime()
           : NaN;
+        const auth = derivAuthOf(deriv.payload);
         base.brokers.deriv = {
           connected: true,
           accounts: deriv.payload.accounts ?? [],
@@ -615,15 +656,22 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           accountsUpdatedAt: storedUpdatedAt,
           // Sem refresh nesta chamada, stale = guardado velho (>60s).
           stale: !(Number.isFinite(storedAgeMs) && storedAgeMs < 60_000),
-          refreshError: null,
+          refreshError: auth.needsReconnect ? DERIV_OAUTH_EXPIRED_MESSAGE : null,
           channel: deriv.selectedAccountId
             ? getDerivChannelState(deriv.selectedAccountId)
             : null,
+          authType: auth.authType,
+          expiresAt: auth.expiresAt,
+          needsReconnect: auth.needsReconnect,
         };
-        if (req.query.refresh !== "0" && req.query.refresh !== "false") {
+        if (
+          !auth.needsReconnect &&
+          req.query.refresh !== "0" &&
+          req.query.refresh !== "false"
+        ) {
           try {
             const fresh = await withShortTimeout(
-              derivListAccounts(deriv.payload.pat, deriv.payload.appId),
+              derivListAccounts(auth.token, auth.appId),
               3_000,
             );
             base.brokers.deriv.accounts = fresh;
@@ -635,6 +683,16 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
               err instanceof Error
                 ? err.message
                 : "Falha ao atualizar contas/saldos da Deriv.";
+            // 401 num login OAuth = token morto antes do expiresAt
+            // (revogado/expirado): a UI pede reconexão, sem silêncio.
+            if (
+              auth.authType === "oauth" &&
+              err instanceof DerivError &&
+              err.code === "DERIV_UNAUTHORIZED"
+            ) {
+              base.brokers.deriv.needsReconnect = true;
+              base.brokers.deriv.refreshError = DERIV_OAUTH_EXPIRED_MESSAGE;
+            }
           }
         }
       }
@@ -651,6 +709,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
           base.brokers.binance.balances = account.balances.filter(
             (b) => b.free > 0 || b.locked > 0,
           );
+          base.brokers.binance.canTrade = account.canTrade;
+          base.brokers.binance.canWithdraw = account.canWithdraw;
         } catch (err) {
           base.brokers.binance.geoBlocked =
             err instanceof BinanceError && err.code === "BINANCE_GEO_BLOCKED";
@@ -684,7 +744,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const accounts = await derivListAccounts(body.pat, appId);
       const selected =
         accounts.find((a) => a.type === "demo") ?? accounts[0];
-      const payload: DerivCredentialPayload = { pat: body.pat, appId, accounts };
+      const payload: DerivCredentialPayload = { authType: "pat", pat: body.pat, appId, accounts };
       await saveCredential(userId, "deriv", payload, selected.id);
       invalidateBankroll(userId);
       // Canal persistente pré-aquecido p/ a 1ª abertura não pagar
@@ -723,10 +783,17 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       );
       const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
       if (!cred) throw new HttpError(409, "Deriv não conectada.");
+      const auth = derivAuthOf(cred.payload);
+      if (auth.needsReconnect) {
+        throw new HttpError(409, DERIV_OAUTH_EXPIRED_MESSAGE, {
+          code: "DERIV_OAUTH_EXPIRED",
+          needsReconnect: true,
+        });
+      }
       // Revalida contra a Deriv e atualiza saldos guardados no payload.
-      const accounts = await derivListAccounts(cred.payload.pat, cred.payload.appId);
+      const accounts = await derivListAccounts(auth.token, auth.appId);
       if (!accounts.some((a) => a.id === body.accountId)) {
-        throw new HttpError(400, "Conta não pertence a este token da Deriv.");
+        throw new HttpError(400, "Conta não pertence a este acesso da Deriv.");
       }
       await saveCredential(
         userId,
@@ -735,12 +802,116 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         body.accountId,
       );
       invalidateBankroll(userId);
-      void prepareDerivChannel(
-        cred.payload.pat,
-        cred.payload.appId,
-        body.accountId,
-      ).catch(() => undefined);
+      void prepareDerivChannel(auth.token, auth.appId, body.accountId).catch(
+        () => undefined,
+      );
       res.json({ connected: true, accounts, selectedAccountId: body.accountId });
+    }),
+  );
+
+
+  // --- Deriv: login OAuth ("Entrar com a Deriv") ---------------------------
+  // Start exige sessão; callback é isento de sessão no router.use porque
+  // quem autentica é o state de uso único vinculado ao user_id (sessão de
+  // outro usuário é recusada). A hibernação também isenta o callback
+  // (server/app.ts): demorar no login da Deriv não pode matar o fluxo.
+  router.get(
+    "/brokers/deriv/oauth/start",
+    wrap(async (req, res) => {
+      const userId = userIdOf(req);
+      res.setHeader("Cache-Control", "no-store");
+      const config = derivOAuthConfig();
+      if (!config.configured || !config.clientId) {
+        res.redirect("/renda-variavel?deriv=erro&motivo=nao_configurado");
+        return;
+      }
+      if (!terminalDbAvailable()) {
+        res.redirect("/renda-variavel?deriv=erro&motivo=banco");
+        return;
+      }
+      const state = generateOAuthState();
+      const pkce = generatePkce();
+      try {
+        await createOAuthState({
+          state,
+          userId,
+          codeVerifier: pkce.verifier,
+          ttlMs: DERIV_OAUTH_STATE_TTL_MS,
+        });
+      } catch {
+        res.redirect("/renda-variavel?deriv=erro&motivo=banco");
+        return;
+      }
+      res.redirect(
+        buildDerivAuthorizeUrl({
+          clientId: config.clientId,
+          redirectUri: config.redirectUri,
+          scope: config.scope,
+          state,
+          codeChallenge: pkce.challenge,
+        }),
+      );
+    }),
+  );
+
+  router.get(
+    "/brokers/deriv/oauth/callback",
+    wrap(async (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      const config = derivOAuthConfig();
+      const sessionUserId = (req as AuthedRequest).user?.id;
+      const { redirect } = await processDerivOAuthCallback(
+        {
+          code: typeof req.query.code === "string" ? req.query.code : null,
+          state: typeof req.query.state === "string" ? req.query.state : null,
+          error: typeof req.query.error === "string" ? req.query.error : null,
+        },
+        {
+          consumeState: (state) =>
+            terminalDbAvailable()
+              ? consumeOAuthState(state)
+              : Promise.resolve(null),
+          exchange: ({ code, codeVerifier }) => {
+            if (!config.configured || !config.clientId) {
+              return Promise.reject(new Error("OAuth não configurado."));
+            }
+            return exchangeDerivOAuthCode({
+              code,
+              codeVerifier,
+              clientId: config.clientId,
+              redirectUri: config.redirectUri,
+            });
+          },
+          // Token OAuth: sem header Deriv-App-ID (appId null).
+          listAccounts: (accessToken) => derivListAccounts(accessToken, null),
+          save: async (userId, payload, selectedAccountId) => {
+            const existing = await getCredential<DerivCredentialPayload>(
+              userId,
+              "deriv",
+            ).catch(() => null);
+            await saveCredential(userId, "deriv", payload, selectedAccountId, {
+              accountsUpdatedAt: new Date().toISOString(),
+            });
+            // Fecha canais da credencial anterior (token trocado).
+            for (const account of existing?.payload.accounts ?? []) {
+              closeDerivChannel(account.id);
+            }
+            invalidateBankroll(userId);
+            const auth = derivAuthOf(payload);
+            void prepareDerivChannel(
+              auth.token,
+              auth.appId,
+              selectedAccountId,
+            ).catch(() => undefined);
+          },
+          sessionUserId:
+            typeof sessionUserId === "number" && Number.isFinite(sessionUserId)
+              ? sessionUserId
+              : null,
+        },
+      );
+      res.redirect(redirect);
     }),
   );
 
@@ -775,6 +946,42 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         }
         throw err;
       }
+      // Restrições reais da chave (Reading/Spot/Withdrawals) além da
+      // conta: a recusa nomeia a caixinha errada. Testnet não expõe
+      // /sapi — lá vale só a checagem da conta (dinheiro fictício).
+      let restrictions: Awaited<
+        ReturnType<typeof binanceApiRestrictions>
+      > | null = null;
+      if (!body.testnet) {
+        try {
+          restrictions = await binanceApiRestrictions(
+            body.apiKey,
+            body.apiSecret,
+            body.testnet,
+          );
+        } catch (err) {
+          if (err instanceof BinanceError && err.code === "BINANCE_GEO_BLOCKED") {
+            throw new HttpError(502, err.message, {
+              code: err.code,
+              geoBlocked: true,
+            });
+          }
+          throw new HttpError(
+            502,
+            "Não deu para conferir as permissões da chave na Binance (apiRestrictions). Nada foi salvo; tente de novo.",
+            { code: "BINANCE_RESTRICTIONS_FAILED" },
+          );
+        }
+      }
+      // Saque LIGADO ou Reading/Spot desligados: recusa sem salvar.
+      try {
+        assertBinanceKeySafe(account, restrictions);
+      } catch (err) {
+        if (err instanceof BinanceError) {
+          throw new HttpError(400, err.message, { code: err.code });
+        }
+        throw err;
+      }
       const payload: BinanceCredentialPayload = {
         apiKey: body.apiKey,
         apiSecret: body.apiSecret,
@@ -786,6 +993,13 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         connected: true,
         testnet: body.testnet,
         canTrade: account.canTrade,
+        canWithdraw: account.canWithdraw,
+        warnings:
+          restrictions?.ipRestrict === true
+            ? [
+                "A chave está com restrição de IP ligada: o IP da nuvem muda e a conexão pode cair. Recomendado desligar a restrição de IP e manter Withdrawals OFF.",
+              ]
+            : [],
         balances: account.balances.filter((b) => b.free > 0 || b.locked > 0),
       });
     }),
@@ -916,12 +1130,12 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       const amount = body.stake ?? body.amount;
       if (body.broker === "deriv") {
         if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
-        const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        const { payload, selectedAccountId, auth } = await requireDerivCredential(userId);
         const contractType = derivContractType(body.direction, body.contractType);
         const isMultiplier = contractType.startsWith("MULT");
         const proposal = await derivProposal(
-          payload.pat,
-          payload.appId,
+          auth.token,
+          auth.appId,
           selectedAccountId,
           {
             symbol: body.symbol,
@@ -977,13 +1191,13 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         if (amount == null) throw new HttpError(400, "Informe o valor (stake).");
         const contractType = derivContractType(body.direction, body.contractType);
         const isMultiplier = contractType.startsWith("MULT");
-        const { payload, selectedAccountId } = await requireDerivCredential(userId);
+        const { payload, selectedAccountId, auth } = await requireDerivCredential(userId);
         // Um clique: proposal+buy no canal persistente (prepara se
         // preciso, com preparationMs separado; falha de preparação é
         // erro visível, sem fallback silencioso).
         const { proposal, buy, timings, channel } = await derivProposalAndBuy(
-          payload.pat,
-          payload.appId,
+          auth.token,
+          auth.appId,
           selectedAccountId,
           {
             symbol: body.symbol,
@@ -1080,12 +1294,12 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     "/channel",
     wrap(async (req, res) => {
       const userId = userIdOf(req);
-      const { payload, selectedAccountId } = await requireDerivCredential(userId);
+      const { payload, selectedAccountId, auth } = await requireDerivCredential(userId);
       // Padrão prepara (ou reutiliza) o canal; ?prepare=0 só lê o estado.
       const onlyRead = req.query.prepare === "0" || req.query.prepare === "false";
       const channel = onlyRead
         ? getDerivChannelState(selectedAccountId)
-        : await prepareDerivChannel(payload.pat, payload.appId, selectedAccountId);
+        : await prepareDerivChannel(auth.token, auth.appId, selectedAccountId);
       res.json({
         ok: channel.ready,
         accountId: selectedAccountId,
@@ -1099,7 +1313,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
     "/trade/demo-proof",
     wrap(async (req, res) => {
       const userId = userIdOf(req);
-      const { payload, selectedAccountId } = await requireDerivCredential(userId);
+      const { payload, selectedAccountId, auth } = await requireDerivCredential(userId);
       const selected = (payload.accounts ?? []).find(
         (a) => a.id === selectedAccountId,
       );
@@ -1141,7 +1355,7 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
       }
       let proof: Awaited<ReturnType<typeof derivDemoProof>>;
       try {
-        proof = await derivDemoProof(payload.pat, payload.appId, selectedAccountId);
+        proof = await derivDemoProof(auth.token, auth.appId, selectedAccountId);
       } catch (err) {
         // Fecha o pré-registro com o desfecho (contrato aberto sem
         // fechamento fica visível na mesma linha) e relança o erro real.
@@ -1317,11 +1531,20 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
 
       if (!broker || broker === "deriv") {
         const cred = await getCredential<DerivCredentialPayload>(userId, "deriv");
-        if (cred?.selectedAccountId) {
+        if (cred?.selectedAccountId && derivAuthOf(cred.payload).needsReconnect) {
+          result.deriv = {
+            connected: true,
+            accountId: cred.selectedAccountId,
+            contracts: [],
+            needsReconnect: true,
+            error: DERIV_OAUTH_EXPIRED_MESSAGE,
+          };
+        } else if (cred?.selectedAccountId) {
           try {
+            const auth = derivAuthOf(cred.payload);
             const portfolio = await derivPortfolio(
-              cred.payload.pat,
-              cred.payload.appId,
+              auth.token,
+              auth.appId,
               cred.selectedAccountId,
             );
             const contracts: unknown[] | null = Array.isArray(portfolio?.contracts)
@@ -1496,8 +1719,8 @@ export function createTerminalRouter(isAuthenticated: unknown): Router {
         if (contractId == null) {
           throw new HttpError(400, "Informe o contractId a fechar.");
         }
-        const { payload, selectedAccountId } = await requireDerivCredential(userId);
-        detail = await derivSell(payload.pat, payload.appId, selectedAccountId, {
+        const { payload, selectedAccountId, auth } = await requireDerivCredential(userId);
+        detail = await derivSell(auth.token, auth.appId, selectedAccountId, {
           contractId: contractId as string | number,
           price: body.price,
         });
