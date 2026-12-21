@@ -51,6 +51,7 @@ let schedulerEverStarted = false;
 let exportInFlight: Promise<string | null> | null = null;
 // Gate de hibernação registrado por hibernation.ts (sem import circular).
 let hibernatingProbe: (() => boolean) | null = null;
+let schedulerWasPaused = false;
 export function setBackupSchedulerGate(probe: () => boolean) { hibernatingProbe = probe; }
 function isHibernatingNow(): boolean { try { return Boolean(hibernatingProbe?.()); } catch { return false; } }
 export function isBackupExportInFlight(): boolean { return exportInFlight !== null; }
@@ -610,7 +611,14 @@ export function startGoogleDriveBackupScheduler() {
   }
 
   timer = setInterval(() => {
-    if (isHibernatingNow()) return; // tick pula hibernando
+    if (isHibernatingNow()) { schedulerWasPaused = true; return; } // tick pula hibernando
+    if (schedulerWasPaused) {
+      // Voltou a ter uso (wake ou app instalado): relógio da graça
+      // recomeça e o checkpoint velho exporta já, sem esperar o ciclo.
+      schedulerWasPaused = false;
+      schedulerStartedAt = Date.now();
+      nextBackupNotBefore = 0;
+    }
     if (running || isMaintenanceLocked()) return;
     if (checkpointedGeneration < durableWriteGeneration) { if (!durableCheckpointInFlight) void flushDurableCheckpoint(); return; } // retry no tick de 5s
     if (Date.now() < nextBackupNotBefore) return;

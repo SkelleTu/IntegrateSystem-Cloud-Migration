@@ -124,7 +124,10 @@ assert(backup.includes("refreshDriveCheckpointMetadata"), "metadado Drive");
 assert(backup.includes("DRIVE_METADATA_CACHE_MS = 45_000"), "cache metadado 45s");
 assert(backup.includes("driveMetadataInFlight"), "single-flight metadado");
 // Scheduler: tick pula hibernando; wake reinicia.
-assert(backup.includes("if (isHibernatingNow()) return; // tick pula hibernando"), "tick pula hibernando");
+assert(backup.includes("schedulerWasPaused = true; return; } // tick pula hibernando"), "tick pula hibernando");
+assert(backup.includes("schedulerWasPaused = false;"), "volta do uso reseta relógio da graça");
+assert(hibernation.includes("backupShouldPause"), "app instalado em uso libera checkpoint sem acordar web");
+assert(hibernation.includes("noteInstalledAppActivity();"), "uso do app registrado");
 assert(hibernation.includes("startGoogleDriveBackupScheduler();"), "wake reinicia scheduler");
 assert(hibernation.includes("stopGoogleDriveBackupScheduler();"), "hibernar para scheduler");
 assert(hibernation.includes("waitForBackupExportIdle(180_000)"), "não hiberna com export ativo");

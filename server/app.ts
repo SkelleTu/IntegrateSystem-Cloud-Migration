@@ -89,7 +89,7 @@ const healthPayload = () => ({
   sentry: false,
   revision: process.env.K_REVISION || null,
   buildMarker: "bolinha-definitiva-20261221",
-  build: process.env.AURA_BUILD_SHA || process.env.K_REVISION || null,
+  build: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || null,
 });
 // /health = liveness (sempre 200 com status starting|ok no corpo);
 // /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
@@ -563,7 +563,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
           durableCheckpointPending: status.durableCheckpointPending,
           lastErrorMessage: status.available ? null : "Google Drive indisponível no momento.",
           errorCurrent: status.errorCurrent,
-          serverBuild: process.env.AURA_BUILD_SHA || process.env.K_REVISION || "dev",
+          serverBuild: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev",
           message: status.available
             ? "Google Drive conectado."
             : "Google Drive indisponível no momento.",
@@ -714,7 +714,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         });
       }
       // The first durable SQLite checkpoint has priority over replica publication.
-      if (!isHibernating()) startGoogleDriveBackupScheduler(); // hibernando: sem background
+      startGoogleDriveBackupScheduler(); // tick pula hibernando; app instalado em uso libera checkpoint
       runtimeEvent("backup-scheduler-ready", "Backup prioritário do SQLite/Google Drive iniciado", {
         phase: "initialization",
         progress: 30,
