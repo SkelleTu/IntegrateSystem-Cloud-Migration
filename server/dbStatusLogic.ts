@@ -96,12 +96,20 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     driveAvailable && checkpointAgeMs !== null && checkpointAgeMs <= CHECKPOINT_FRESH_MS;
   const checkpointHealthy =
     driveAvailable && checkpointAgeMs !== null && checkpointAgeMs <= CHECKPOINT_HEALTHY_MS;
+  // Erro ANTERIOR ao (re)início do scheduler (pré-hibernação/outra vida
+  // da instância) não cancela a graça do wake: ele já está sendo
+  // retentado pelo scheduler novo. Só erro DEPOIS do wake cancela
+  // (21/12 17:15, Android amarelo com checkpoint confirmando).
+  const errorAfterScheduler =
+    input.error !== null &&
+    input.schedulerStartedAt !== null &&
+    input.error.at > input.schedulerStartedAt;
   const bootGrace =
     driveAvailable &&
     input.restoredAt !== null &&
     input.schedulerStartedAt !== null &&
     now - input.schedulerStartedAt < BOOT_GRACE_MS &&
-    !errorCurrent &&
+    !errorAfterScheduler &&
     (confirmedAt === null || confirmedAt <= input.restoredAt + 1000);
   // Wake pós-hibernação: scheduler reiniciou há pouco e nenhum erro
   // vigente — operando, mesmo com checkpoint velho e sucesso anterior
@@ -110,12 +118,18 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     driveAvailable &&
     input.schedulerStartedAt !== null &&
     now - input.schedulerStartedAt < BOOT_GRACE_MS &&
-    !errorCurrent;
+    !errorAfterScheduler;
   // Export em andamento (tentativa recente): operando/exportando nunca
   // amarela por idade do checkpoint. Tentativa >30min = travado, cai.
+  // Retry em andamento DEPOIS do erro também é operando: o erro vigente
+  // só amarela se ninguém está tentando de novo agora.
+  const retryingAfterError =
+    !errorCurrent ||
+    (input.lastAttemptAt != null && input.error !== null && input.lastAttemptAt > input.error.at) ||
+    (input.deferredAt != null && input.error !== null && input.deferredAt > input.error.at);
   const exporting =
     driveAvailable &&
-    !errorCurrent &&
+    retryingAfterError &&
     ((Boolean(input.exportInFlight) &&
       (input.lastAttemptAt == null || now - input.lastAttemptAt < CHECKPOINT_HEALTHY_MS)) ||
       (input.deferredAt != null && now - input.deferredAt < BOOT_GRACE_MS));
