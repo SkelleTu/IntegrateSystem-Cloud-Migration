@@ -169,8 +169,19 @@ export interface ProfitGoals {
 
 /** Payload guardado (criptografado) para a Deriv. Nunca sai do servidor. */
 export interface DerivCredentialPayload {
-  pat: string;
-  appId: string;
+  /**
+   * Método de conexão: "pat" (token manual, formato antigo sem o campo)
+   * ou "oauth" (login "Entrar com a Deriv", Authorization Code + PKCE).
+   */
+  authType?: "pat" | "oauth";
+  /** PAT manual (só authType "pat"). */
+  pat?: string;
+  /** App ID do PAT (só authType "pat"; OAuth não usa Deriv-App-ID). */
+  appId?: string;
+  /** Access token OAuth (só authType "oauth"). Sem refresh token. */
+  accessToken?: string;
+  /** Vencimento do login OAuth (ISO) ou null se a Deriv não informou. */
+  expiresAt?: string | null;
   accounts: DerivAccount[];
 }
 

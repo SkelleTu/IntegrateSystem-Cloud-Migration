@@ -15,6 +15,7 @@
  */
 import { neonPool } from "../neon-db.js";
 import { decryptSecret, encryptSecret } from "./crypto.js";
+import { hashOAuthState } from "./derivOAuth.js";
 import type { Broker } from "./types.js";
 
 export function terminalDbAvailable(): boolean {
@@ -266,6 +267,20 @@ const DDL: string[] = [
      mirror_mode boolean NOT NULL DEFAULT false,
      updated_at timestamptz NOT NULL DEFAULT now()
    )`,
+  // Login Deriv OAuth (21/12/2026): state de uso único (só o SHA-256 dele
+  // fica no banco) + code_verifier do PKCE criptografado com a chave
+  // mestra, vinculados ao user_id que iniciou o fluxo. Expira em 10 min;
+  // o consumo é DELETE ... RETURNING (atômico, impossível reusar).
+  `CREATE TABLE IF NOT EXISTS terminal_oauth_states (
+     state_hash text PRIMARY KEY,
+     user_id int NOT NULL,
+     broker text NOT NULL DEFAULT 'deriv',
+     code_verifier_encrypted text NOT NULL,
+     expires_at timestamptz NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_terminal_oauth_states_expires
+     ON terminal_oauth_states (expires_at)`,
 ];
 
 let ensurePromise: Promise<void> | null = null;
@@ -388,6 +403,75 @@ export async function deleteCredential(
     `DELETE FROM terminal_broker_credentials WHERE user_id = $1 AND broker = $2`,
     [userId, broker],
   );
+}
+
+// ---------------------------------------------------------------------------
+// States do login OAuth (uso único, 10 min)
+// ---------------------------------------------------------------------------
+
+/** Assinatura de query injetável p/ teste sem Neon (scripts/verify-*). */
+export type TerminalQueryFn = <T = Record<string, unknown>>(
+  sql: string,
+  params?: unknown[],
+) => Promise<T[]>;
+
+export interface ConsumedOAuthStateRow {
+  userId: number;
+  codeVerifier: string;
+}
+
+/**
+ * Guarda um state OAuth recém-gerado: só o hash do state e o verifier
+ * criptografado. Limpa expirados na mesma passada (tabela fica minúscula).
+ */
+export async function createOAuthState(
+  input: { state: string; userId: number; codeVerifier: string; ttlMs: number },
+  queryFn: TerminalQueryFn = query,
+): Promise<void> {
+  if (queryFn === query) await ensureTerminalTables();
+  await queryFn(`DELETE FROM terminal_oauth_states WHERE expires_at <= now()`);
+  await queryFn(
+    `INSERT INTO terminal_oauth_states
+       (state_hash, user_id, broker, code_verifier_encrypted, expires_at)
+     VALUES ($1, $2, 'deriv', $3, $4)`,
+    [
+      hashOAuthState(input.state),
+      input.userId,
+      encryptSecret(input.codeVerifier),
+      new Date(Date.now() + input.ttlMs),
+    ],
+  );
+}
+
+/**
+ * Consome o state: DELETE ... RETURNING garante uso único mesmo com dois
+ * callbacks simultâneos. State inexistente, já usado ou expirado = null
+ * (o expirado também é apagado pelo consumo). Verifier volta
+ * descriptografado só em memória, no servidor.
+ */
+export async function consumeOAuthState(
+  state: string,
+  queryFn: TerminalQueryFn = query,
+  now: () => number = Date.now,
+): Promise<ConsumedOAuthStateRow | null> {
+  if (queryFn === query) await ensureTerminalTables();
+  const rows = await queryFn<{
+    user_id: number;
+    code_verifier_encrypted: string;
+    expires_at: string;
+  }>(
+    `DELETE FROM terminal_oauth_states
+      WHERE state_hash = $1
+      RETURNING user_id, code_verifier_encrypted, expires_at`,
+    [hashOAuthState(state)],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  if (Date.parse(row.expires_at) <= now()) return null;
+  return {
+    userId: row.user_id,
+    codeVerifier: decryptSecret(row.code_verifier_encrypted),
+  };
 }
 
 // ---------------------------------------------------------------------------

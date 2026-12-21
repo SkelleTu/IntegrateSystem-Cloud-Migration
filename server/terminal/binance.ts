@@ -159,11 +159,18 @@ function num(value: unknown): number {
 }
 
 /** Conta spot: saldos (só retorna a lista; filtro de não-zero é da rota). */
+export interface BinanceAccountInfo {
+  balances: BinanceBalance[];
+  canTrade: boolean;
+  canWithdraw: boolean;
+  canDeposit: boolean;
+}
+
 export async function binanceAccount(
   apiKey: string,
   apiSecret: string,
   testnet = false,
-): Promise<{ balances: BinanceBalance[]; canTrade: boolean }> {
+): Promise<BinanceAccountInfo> {
   const data = await binanceSigned(
     apiKey,
     apiSecret,
@@ -181,7 +188,12 @@ export async function binanceAccount(
       locked: num(b.locked),
     }))
     .filter((b: BinanceBalance) => b.asset);
-  return { balances, canTrade: data?.canTrade === true };
+  return {
+    balances,
+    canTrade: data?.canTrade === true,
+    canWithdraw: data?.canWithdraw === true,
+    canDeposit: data?.canDeposit === true,
+  };
 }
 
 /** Símbolos spot agrupados por quoteAsset (USDT, BTC, ...). */
@@ -323,4 +335,74 @@ export async function binancePing(
     }
     return { ok: false, geoBlocked: false };
   }
+}
+
+/**
+ * Restrições reais da chave (GET /sapi/v1/account/apiRestrictions,
+ * assinado): é a fonte que diz exatamente qual caixinha está marcada na
+ * Binance — Reading, Spot e Withdrawals — em vez de inferir só da conta.
+ */
+export interface BinanceApiRestrictions {
+  enableReading: boolean;
+  enableSpotAndMarginTrading: boolean;
+  enableWithdrawals: boolean;
+  ipRestrict: boolean;
+}
+
+export async function binanceApiRestrictions(
+  apiKey: string,
+  apiSecret: string,
+  testnet = false,
+): Promise<BinanceApiRestrictions> {
+  const data = await binanceSigned(
+    apiKey,
+    apiSecret,
+    "GET",
+    "/sapi/v1/account/apiRestrictions",
+    {},
+    testnet,
+  );
+  return {
+    enableReading: data?.enableReading === true,
+    enableSpotAndMarginTrading: data?.enableSpotAndMarginTrading === true,
+    enableWithdrawals: data?.enableWithdrawals === true,
+    ipRestrict: data?.ipRestrict === true,
+  };
+}
+
+/**
+ * Trava de segurança da conexão guiada (21/12/2026): chave com saque
+ * LIGADO é recusada antes de salvar — a Aura nunca precisa sacar, e uma
+ * chave vazada com Withdrawals ON drena a conta. Reading/Spot desligados
+ * também recusam: conectar uma chave que não lê/opera só cria estado
+ * falso. A mensagem nomeia exatamente qual caixinha corrigir.
+ */
+export function assertBinanceKeySafe(
+  account: { canTrade: boolean; canWithdraw: boolean },
+  restrictions?: BinanceApiRestrictions | null,
+): void {
+  const erradas: string[] = [];
+  if (restrictions?.enableWithdrawals || account.canWithdraw) {
+    erradas.push(
+      "a caixinha Withdrawals (saques) está LIGADA — desligue (a Aura nunca precisa sacar)",
+    );
+  }
+  if (restrictions && !restrictions.enableReading) {
+    erradas.push("a caixinha Reading (leitura) está DESLIGADA — ligue");
+  }
+  if (
+    (restrictions && !restrictions.enableSpotAndMarginTrading) ||
+    !account.canTrade
+  ) {
+    erradas.push(
+      "a caixinha Spot (Enable Spot & Margin Trading) está DESLIGADA — ligue só o Spot",
+    );
+  }
+  if (erradas.length === 0) return;
+  const saque = erradas.some((e) => e.includes("Withdrawals"));
+  throw new BinanceError(
+    `Chave recusada${saque ? " por segurança" : ""}: ${erradas.join("; ")}. ` +
+      "Corrija nas permissões da chave na Binance e conecte de novo. Nada foi salvo.",
+    saque ? "BINANCE_WITHDRAW_ENABLED" : "BINANCE_PERMISSIONS",
+  );
 }

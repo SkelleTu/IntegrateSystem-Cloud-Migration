@@ -12,6 +12,9 @@ logs e metas). O sócio tem conta própria e não vê as contas do Victor.
 | `TERMINAL_MASTER_KEY` | Chave mestra AES-256-GCM (32 bytes, base64 ou hex de 64 chars) que criptografa as credenciais Deriv/Binance no Neon. **Se for perdida, as credenciais guardadas viram lixo.** Gerar fora do repo e guardar no Secret Manager / env do Cloud Run. |
 | `DERIV_APP_ID` | App ID padrão da Deriv enviado no header `Deriv-App-ID` (o usuário pode informar o dele ao conectar; PAT sozinho também funciona). |
 | `PG_POOL_MAX` | (já existia) tamanho do pool do Neon; para muitos usuários no terminal, avaliar subir de 5. |
+| `DERIV_OAUTH_CLIENT_ID` | App ID do app tipo **OAuth** registrado em developers.deriv.com (login "Entrar com a Deriv"). Sem ele, o botão fica desabilitado com o aviso "login Deriv aguardando ativação" e só o PAT funciona. Guardar no secret `aura-env`. |
+| `DERIV_OAUTH_REDIRECT_URI` | (opcional) redirect URI exata do callback. Padrão: URL do Cloud Run + `/api/terminal/brokers/deriv/oauth/callback`. Só sobrescrever com domínio próprio, registrando o mesmo valor na Deriv. |
+| `DERIV_OAUTH_SCOPE` | Ignorado de propósito: o escopo é travado em `trade` no código (nunca `payment`/`account_manage`). |
 
 ## Banco (Neon PostgreSQL)
 
@@ -22,10 +25,57 @@ Tabelas criadas de forma idempotente no boot (`ensureTerminalTables`):
 `terminal_profit_goals`, `terminal_strategy_settings`.
 Operações/logs ficam no Neon, **não** no SQLite do Drive.
 
+## Login Deriv OAuth + conexão guiada Binance (21/12/2026)
+
+### Deriv: "Entrar com a Deriv" (OAuth2 + PKCE)
+
+Botão principal na Renda Variável; o PAT manual continua em
+"Avançado: conectar com token". Fluxo Authorization Code + PKCE S256
+(`server/terminal/derivOAuth.ts`): `/api/terminal/brokers/deriv/oauth/start`
+(exige sessão, state de uso único hasheado + verifier criptografado em
+`terminal_oauth_states`, 10 min) → `auth.deriv.com/oauth2/auth` (scope
+`trade`) → callback troca o code em `auth.deriv.com/oauth2/token`, lista
+as contas, salva `{authType:"oauth", accessToken, expiresAt, accounts}`
+criptografado por `user_id` e seleciona a **demo** por padrão. Token
+OAuth não leva header `Deriv-App-ID`. **Não há refresh token**: vencido
+ou 401, `/status` mostra `needsReconnect`, a tela pede reconexão
+("login Deriv expirou, reconecte") e o motor não opera com token morto.
+O callback é isento do gate de hibernação (`server/app.ts`) para quem
+demorar logando na Deriv não perder o fluxo; quem autentica é o state.
+
+**Ativação (Victor, uma vez):**
+
+1. Em <https://developers.deriv.com> → Dashboard, criar app tipo
+   **OAuth**, scope **trade**, redirect URI **exatamente**:
+   `https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app/api/terminal/brokers/deriv/oauth/callback`
+2. Copiar o **App ID** do app e gravar no secret `aura-env` como
+   `DERIV_OAUTH_CLIENT_ID=<App ID>` (sem aspas; nova revisão do Cloud Run
+   pega o valor).
+3. Conferir na Renda Variável: o botão "Entrar com a Deriv" habilita
+   (antes disso mostra "login Deriv aguardando ativação"). Cada usuário
+   (Victor, Lucas) loga com a própria conta Deriv; isolamento por
+   `user_id` igual ao PAT.
+
+### Binance: conexão guiada em 1 minuto (sem OAuth falso)
+
+A Binance só libera OAuth/Fast API para parceiros de ecossistema
+aprovados (KYB empresarial + auditoria) — não é self-service, então
+**não existe botão de login Binance**. O assistente na tela: (1) abre
+`binance.com/en/my/settings/api-management`, (2) checklist com rótulo
+copiável `Aura Renda Variável`, **Reading ON, Spot ON, Withdrawals OFF**
+(obrigatório) e **sem restrição de IP** (o IP da nuvem muda; a trava é
+o saque desligado), (3) cola Key+Secret uma única vez. O servidor valida
+em `GET /api/v3/account` e **recusa sem salvar** chave com
+`canWithdraw=true` ou `canTrade=false` (`assertBinanceKeySafe`).
+Geo-block 451 continua recusando sem salvar, como antes.
+
+Verificação: `npm run test:terminal-deriv-oauth`.
+
 ## Corretoras
 
-- **Deriv**: PAT do usuário; REST `https://api.derivws.com`
-  (`Authorization: Bearer` + `Deriv-App-ID`), OTP por conta
+- **Deriv**: login OAuth (acima) ou PAT do usuário; REST
+  `https://api.derivws.com` (`Authorization: Bearer`; `Deriv-App-ID` só
+  no PAT), OTP por conta
   (`POST /trading/v1/options/accounts/{id}/otp`, 120 s, uso único), WS público
   `wss://api.derivws.com/trading/v1/options/ws/public`. O WS clássico
   (`ws.derivws.com`) retorna 520 e não é usado. Limite de 50 assinaturas por
