@@ -186,7 +186,7 @@ export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = 
   return <div className="space-y-4">
     {!fixedEmployeeId && <div className="flex flex-wrap gap-2">
       {employees.map((e) => <Button key={e.id} size="sm" variant="outline" onClick={() => setSelected(e.id)}
-        className={emp.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
+        className={emp.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"}>
         {e.fullName || e.username} • {e.openShift ? "trabalhando" : "fora"} • {e.totalHours}h
       </Button>)}
     </div>}
@@ -213,7 +213,7 @@ export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = 
               className="bg-white/5 border-white/10 text-white text-center text-2xl tracking-[.5em]" placeholder="••••" />
           </div>
           <div className="flex gap-2">
-            {!cam.on && <Button variant="outline" className="border-white/15 text-white" onClick={() => cam.start().catch(fail)}><Camera className="w-4 h-4 mr-2" />Ligar câmera</Button>}
+            {!cam.on && <Button variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm" onClick={() => cam.start().catch(fail)}><Camera className="w-4 h-4 mr-2" />Ligar câmera</Button>}
             <Button disabled={!!busy || pin.length < 4} onClick={() => punch(false)} className="flex-1 bg-cyan-400 text-black font-black h-12">
               {busy === "punch" ? "Verificando..." : emp.openShift ? "Registrar SAÍDA" : "Registrar ENTRADA"}
             </Button>
@@ -223,7 +223,7 @@ export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = 
             <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Motivo (ex.: câmera quebrada, dedo machucado)"
               className="bg-white/5 border-white/10 text-white" />
             <Button disabled={!!busy || pin.length < 4 || !reason.trim()} variant="outline" onClick={() => punch(true)}
-              className="w-full border-amber-400/40 text-amber-300">Bater com exceção do master (auditado)</Button>
+              className="w-full bg-amber-400/15 hover:bg-amber-400/25 active:bg-amber-400/35 border-amber-300/50 text-amber-200 font-semibold shadow-sm">Bater com exceção do master (auditado)</Button>
           </div>
         </CardContent>
       </Card>
@@ -240,7 +240,7 @@ export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = 
               {enroll.isPending ? "Capturando..." : emp.faceEnrolled ? "Recadastrar foto" : "Cadastrar foto"}
             </Button>
             {emp.faceEnrolled && <Button disabled={removeEnroll.isPending} variant="outline" onClick={() => removeEnroll.mutate()}
-              className="w-full border-red-400/40 text-red-300">Apagar foto de referência</Button>}
+              className="w-full bg-red-400/15 hover:bg-red-400/25 active:bg-red-400/35 border-red-300/50 text-red-200 font-semibold shadow-sm">Apagar foto de referência</Button>}
           </CardContent>
         </Card>
         <Card className="bg-white/[.03] border-white/10">
@@ -255,7 +255,7 @@ export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = 
               {enrollFinger.isPending ? "Aguardando o dedo..." : emp.fingerprintEnrolled ? "Cadastrar outra digital" : "Cadastrar digital"}
             </Button>
             {emp.fingerprintEnrolled && <Button disabled={removeFinger.isPending} variant="outline" onClick={() => removeFinger.mutate()}
-              className="w-full border-red-400/40 text-red-300">Apagar digital cadastrada</Button>}
+              className="w-full bg-red-400/15 hover:bg-red-400/25 active:bg-red-400/35 border-red-300/50 text-red-200 font-semibold shadow-sm">Apagar digital cadastrada</Button>}
           </CardContent>
         </Card>
         <Card className="bg-white/[.03] border-white/10">
