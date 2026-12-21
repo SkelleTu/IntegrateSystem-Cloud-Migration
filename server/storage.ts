@@ -956,7 +956,7 @@ export class DatabaseStorage implements IStorage {
           payment_cycle_days: Number(customerRow[2] || 30),
         };
         const openDebt = Number(localSqlite.exec(
-          "SELECT COALESCE(SUM(amount_cents-paid_cents),0) FROM credit_internal_purchases WHERE enterprise_id=? AND customer_id=? AND status <> 'paid'",
+          "SELECT COALESCE(SUM(amount_cents-paid_cents),0) FROM credit_internal_purchases WHERE enterprise_id=? AND customer_id=? AND status NOT IN ('paid','cancelled')",
           [enterpriseId, creditContext.customerId],
         )[0]?.values?.[0]?.[0] || 0);
         const extraLimit = Number(localSqlite.exec(

@@ -149,7 +149,7 @@ export function Navbar() {
       "/duzzy-mobility":"mobility", "/duzzy-mobility/eletrico":"mobility",
     };
     const grant = user.permissions?.[moduleByUrl[url]] || {};
-    const allowed = isMasterAccount || user.masterAccessAuthorized === true || url === "/cart" || grant.view === true || grant.view === "view" || grant.administer === true || grant.access === "full" || grant.access === "view";
+    const allowed = isMasterAccount || user.masterAccessAuthorized === true || url === "/cart" || url === "/funcionarios" || grant.view === true || grant.view === "view" || grant.administer === true || grant.access === "full" || grant.access === "view";
     if (allowed) {
       setLocation(url);
       return;
@@ -183,6 +183,7 @@ export function Navbar() {
 
   const funcionariosItems = [
     { title: "Ponto", url: "/ponto", icon: Fingerprint },
+    { title: isMasterAccount ? "Funcionários" : "Meu Crédito", url: "/funcionarios", icon: CreditCard },
   ];
 
   const isFuncionariosActive = funcionariosItems.some(i => location === i.url);
