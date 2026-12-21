@@ -115,8 +115,16 @@ assert.equal(st.bootGrace, false, "graça de boot não valia neste caso");
 assert.equal(st.wakeGrace, true);
 assert.equal(st.online, true, "wake operando sem erro = verde");
 assert.equal(st.checkpointFresh, false, "durable não finge checkpoint fresco");
-st = computeDbStatus({ ...wake, error: { message: "upload falhou", at: NOW - MIN, stage: "upload" } });
-assert.equal(st.online, false, "erro vigente no wake = amarelo honesto");
+st = computeDbStatus({ ...wake, error: { message: "upload falhou", at: NOW - 30_000, stage: "upload" } });
+assert.equal(st.online, false, "erro DEPOIS do wake = amarelo honesto");
+//    Erro ANTES do wake (pré-hibernação) não cancela a graça: scheduler
+//    novo já está retentando (21/12 17:15 Android).
+st = computeDbStatus({ ...wake, error: { message: "fencing antigo", at: NOW - 40 * MIN, stage: "fencing" } });
+assert.equal(st.errorCurrent, true);
+assert.equal(st.online, true, "erro pré-wake + scheduler novo operando = verde");
+//    Retry em andamento depois do erro = operando, mesmo fora da graça.
+st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 2 * MIN, error: { message: "upload falhou", at: NOW - 10 * MIN, stage: "upload" } });
+assert.equal(st.online, true, "retry exportando após erro = verde");
 //    Export em andamento há 20min (179MB) com checkpoint de 90min: verde.
 st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 20 * MIN });
 assert.equal(st.exporting, true);
@@ -182,8 +190,10 @@ assert(statusBar.includes("refetchOnWindowFocus: true"), "poll no foco");
 assert(statusBar.includes("visibilitychange"), "poll ao voltar visível");
 assert(statusBar.includes("SEM CONEXÃO"), "erro de refetch mostra SEM CONEXÃO");
 assert(statusBar.includes("__AURA_BUILD__"), "build visível na StatusBar");
+assert(!statusBar.includes('hidden sm:inline text-[8px] text-zinc-600'), "versão visível também no celular");
+assert(statusBar.includes('!== "online" ? 10000'), "repoll 10s até verde");
 // SW v9 + registro imediato guard em memória.
-assert(/aura-system-pwa-v(9|10)/.test(sw), "SW v9+");
+assert(/aura-system-pwa-v(9|10|11)/.test(sw), "SW v9+");
 assert(sw.includes("response.ok"), "SW só cacheia ok");
 assert(sw.includes('cache: "no-store"'), "navegação no-store");
 assert(sw.includes("HASHED_ASSET"), "sem-hash fora do cache-first");

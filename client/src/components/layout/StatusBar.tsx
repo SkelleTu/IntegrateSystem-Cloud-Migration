@@ -51,8 +51,14 @@ export function StatusBar() {
     refetchOnReconnect: true,
     retry: 2,
     retryDelay: 3000,
-    refetchInterval: (query: { state: { status: string } }) =>
-      document.hidden ? false : query.state.status === "error" ? 15000 : 60000,
+    // Instável/erro: repoll em 10s até verde — 60s fazia o amarelo
+    // parecer congelado no Android mesmo após o checkpoint confirmar
+    // (21/12 17:15). Online: 60s basta.
+    refetchInterval: (query: { state: { status: string; data?: { status?: string } } }) =>
+      document.hidden ? false
+        : query.state.status === "error" ? 10000
+        : query.state.data?.status && query.state.data.status !== "online" ? 10000
+        : 60000,
     refetchIntervalInBackground: false,
   } as const;
   const { data: dbStatus, isError: dbStatusError, dataUpdatedAt: dbStatusUpdatedAt, refetch: refetchDbStatus } = useQuery<DBStatus>({
@@ -120,10 +126,10 @@ export function StatusBar() {
             <TooltipTrigger asChild>
               <div className="flex items-center gap-1.5 cursor-help shrink-0">
                 <div className={cn("w-2 h-2 rounded-full", effectiveDbStatus ? "animate-pulse" : "", getStatusColor(effectiveDbStatus || "unknown"))} />
-                <span className={cn("hidden xs:inline", effectiveDbStatus === "online" ? "text-green-500" : effectiveDbStatus === "unstable" ? "text-yellow-500" : effectiveDbStatus ? "text-red-500" : "text-zinc-500")}>
+                <span className={cn("inline", effectiveDbStatus === "online" ? "text-green-500" : effectiveDbStatus === "unstable" ? "text-yellow-500" : effectiveDbStatus ? "text-red-500" : "text-zinc-500")}>
                   {effectiveDbStatus === "online" ? "CONEXÃO ÍNTEGRA" : effectiveDbStatus === "unstable" ? "INSTÁVEL" : effectiveDbStatus ? "SEM CONEXÃO" : "VERIFICANDO"}
                 </span>
-                <span className="hidden sm:inline text-[8px] text-zinc-600 normal-case tracking-normal" title={`Cliente ${CLIENT_BUILD} · Servidor ${dbStatus?.serverBuild || "?"}`}>
+                <span className="inline text-[8px] text-zinc-600 normal-case tracking-normal" title={`Cliente ${CLIENT_BUILD} · Servidor ${dbStatus?.serverBuild || "?"}`}>
                   · versão {CLIENT_BUILD !== "dev" ? shortBuild(CLIENT_BUILD) : shortBuild(dbStatus?.serverBuild)}{CLIENT_BUILD !== "dev" && dbStatus?.serverBuild ? `/${shortBuild(dbStatus.serverBuild)}` : ""}
                 </span>
               </div>
