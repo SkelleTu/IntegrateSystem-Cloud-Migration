@@ -1,0 +1,100 @@
+// Lógica pura do status da bolinha (21/12/2026, correção definitiva).
+// Sem imports: testável isolada (scripts/verify-bolinha-definitiva.ts) e
+// usada por /api/db/status para subordinada E master com a mesma regra.
+//
+// Regras:
+// - Erro só é "vigente" se ocorreu DEPOIS do último checkpoint confirmado.
+//   Erro antigo (de outra instância, de listagem, pré-restore) nunca pinta
+//   amarelo para sempre: sucesso posterior aposenta o erro.
+// - Verde = checkpoint confirmado há <=30min (export de ~180MB leva
+//   minutos e o intervalo é 5min; exigir <=10min fazia piscar). Erro
+//   vigente dentro da janela é exposto nos campos, mas a cor segue a
+//   idade do checkpoint confirmado — retry transitório não pisca.
+// - Graça de boot honesta: relógio a partir do ready/scheduler (não do
+//   nascimento do processo), só com checkpoint restaurado, Drive
+//   disponível, nenhum sucesso novo ainda e NENHUM erro vigente (erro na
+//   1ª tentativa cancela a graça na hora). `durable` continua exigindo
+//   checkpoint fresco: graça nunca finge confirmação.
+// - Checkpoint confirmado pode vir do metadado do Drive (outra instância
+//   escreveu): confirmedSource="drive" — a servidora aprende o alheio.
+
+export type BackupErrorInfo = {
+  message: string;
+  at: number;
+  stage: string;
+};
+
+export const CHECKPOINT_FRESH_MS = 10 * 60_000;
+export const CHECKPOINT_HEALTHY_MS = 30 * 60_000;
+// 1ª exportação sai 120s após o scheduler e o export+upload de ~180MB
+// leva minutos (21/12: graça de 7min do uptime expirou antes do 1º
+// checkpoint fechar). 15min do ready cobre com folga; erro cancela antes.
+export const BOOT_GRACE_MS = 15 * 60_000;
+
+export function isCurrentBackupError(
+  error: BackupErrorInfo | null | undefined,
+  confirmedAt: number | null,
+): boolean {
+  if (!error || !Number.isFinite(error.at)) return false;
+  return confirmedAt === null || error.at > confirmedAt;
+}
+
+export type DbStatusInput = {
+  now: number;
+  driveAvailable: boolean;
+  /** Último sucesso confirmado nesta instância (ou checkpoint restaurado). */
+  localConfirmedAt: number | null;
+  /** modifiedTime do canônico no Drive (checkpoint de outra instância). */
+  driveConfirmedAt: number | null;
+  /** modifiedTime do checkpoint restaurado no boot, se houve restore. */
+  restoredAt: number | null;
+  /** Quando o scheduler de backup (re)iniciou: relógio da graça. */
+  schedulerStartedAt: number | null;
+  /** Erro canônico com timestamp/estágio (listagem/diário têm os seus). */
+  error: BackupErrorInfo | null;
+};
+
+export type DbStatusComputed = {
+  confirmedAt: number | null;
+  confirmedSource: "local" | "drive" | null;
+  checkpointAgeMs: number | null;
+  checkpointFresh: boolean;
+  checkpointHealthy: boolean;
+  bootGrace: boolean;
+  errorCurrent: boolean;
+  online: boolean;
+};
+
+export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
+  const { now, driveAvailable } = input;
+  const local = input.localConfirmedAt;
+  const drive = input.driveConfirmedAt;
+  const confirmedAt =
+    local === null && drive === null ? null : Math.max(local ?? 0, drive ?? 0);
+  const confirmedSource: DbStatusComputed["confirmedSource"] =
+    confirmedAt === null ? null : drive !== null && drive >= (local ?? 0) ? "drive" : "local";
+  const checkpointAgeMs =
+    confirmedAt === null ? null : Math.max(0, now - confirmedAt);
+  const errorCurrent = isCurrentBackupError(input.error, confirmedAt);
+  const checkpointFresh =
+    driveAvailable && checkpointAgeMs !== null && checkpointAgeMs <= CHECKPOINT_FRESH_MS;
+  const checkpointHealthy =
+    driveAvailable && checkpointAgeMs !== null && checkpointAgeMs <= CHECKPOINT_HEALTHY_MS;
+  const bootGrace =
+    driveAvailable &&
+    input.restoredAt !== null &&
+    input.schedulerStartedAt !== null &&
+    now - input.schedulerStartedAt < BOOT_GRACE_MS &&
+    !errorCurrent &&
+    (confirmedAt === null || confirmedAt <= input.restoredAt + 1000);
+  return {
+    confirmedAt,
+    confirmedSource,
+    checkpointAgeMs,
+    checkpointFresh,
+    checkpointHealthy,
+    bootGrace,
+    errorCurrent,
+    online: checkpointHealthy || bootGrace,
+  };
+}

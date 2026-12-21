@@ -16,15 +16,15 @@ const runtimeMonitor = readFileSync("client/src/lib/runtimeMonitor.ts", "utf8");
 //    pendência transitória NÃO pinta amarelo; exportação antecipada p/ 120s.
 const statusFn = routes.slice(routes.indexOf('app.get("/api/db/status"'),
   routes.indexOf("// Inventory & Menu Search Routes"));
-assert(statusFn.includes("const bootGrace = driveBackup.available"), "graça exige Drive disponível");
-assert(statusFn.includes("lastRestoredDriveCheckpointAt !== null"), "graça exige checkpoint restaurado");
-assert(statusFn.includes("process.uptime() < 420"), "graça limitada a ~7min de uptime");
-assert(statusFn.includes('status: online ? "online" : "unstable"'), "online = fresco, graça ou saudável");
-assert(statusFn.includes("checkpointAgeMs <= 30 * 60_000"), "janela saudável 30min (export ~180MB não pisca amarelo)");
-assert(statusFn.includes("!driveBackup.lastErrorMessage"), "amarelo honesto com erro real de backup");
-assert(statusFn.includes("durable: checkpointFresh"), "durable honesto (graça não finge checkpoint)");
+// Regra definitiva 21/12/2026 vive em server/dbStatusLogic.ts (testes de
+// comportamento em scripts/verify-bolinha-definitiva.ts).
+assert(statusFn.includes("computeDbStatus({"), "status usa lógica pura compartilhada");
+assert(statusFn.includes("refreshDriveCheckpointMetadata()"), "servidora aprende checkpoint alheio");
+assert(!statusFn.includes("res.status(503)"), "sem 503 por checkpoint velho (cliente não congela)");
+assert(statusFn.includes('status: computed.online ? "online" : "unstable"'), "subordinada online/unstable");
+assert(statusFn.includes("durable: computed.checkpointFresh"), "durable honesto (graça não finge checkpoint)");
 const subordinate = statusFn.slice(statusFn.indexOf("if (!fullStatus)"),
-  statusFn.indexOf("// SQLite/Google Drive is authoritative"));
+  statusFn.indexOf("return res.json({\n      status: computed.online"));
 assert(!subordinate.includes("durableCheckpointPending"),
   "pendência transitória fora do status subordinado (abertura não repinta amarelo)");
 assert(backup.includes("nextBackupNotBefore = Date.now() + 120_000"), "1ª exportação em 120s");
@@ -93,7 +93,7 @@ const staticTs = readFileSync("server/static.ts", "utf8");
 const sw = readFileSync("client/public/sw.js", "utf8");
 const mainTsx = readFileSync("client/src/main.tsx", "utf8");
 assert(staticTs.includes('urlPath === "/sw.js"'), "sw.js sem cache HTTP");
-assert(sw.includes("aura-system-pwa-v8"), "cache PWA v8");
+assert(sw.includes("aura-system-pwa-v9"), "cache PWA v9");
 assert(mainTsx.includes('updateViaCache: "none"'), "SW update sem cache");
 assert(mainTsx.includes("registration.update()"), "SW update na abertura");
 assert(mainTsx.includes("controllerchange"), "troca de shell recarrega uma vez");

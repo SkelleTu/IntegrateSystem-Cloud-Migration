@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -11,6 +11,10 @@ const RUNTIME_EVENTS_FILE = path.join(RUNTIME_DIR, 'aura-runtime.jsonl');
 const runtimeStartedAt = Date.now();
 let runtimeSequence = 0;
 let mainWindow = null;
+let coldStartCacheCleared = false;
+const APP_VERSION = (() => { try { return app.getVersion(); } catch { return '1.0.1'; } })();
+const APP_TITLE = 'Aura System v' + APP_VERSION;
+const APP_URL = process.env.AURA_APP_URL || 'https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app';
 
 function ensureRuntimeDir() {
   try {
@@ -96,7 +100,7 @@ function createWindow() {
     height: 800,
     minWidth: 900,
     minHeight: 600,
-    title: 'Aura System',
+    title: APP_TITLE,
     icon: path.join(PROJECT_ROOT, 'ico.ico'),
     frame: true,
     titleBarStyle: 'default',
@@ -115,7 +119,14 @@ function createWindow() {
     });
   });
 
+  // Título sempre com a versão do instalador (a página não sobrescreve).
+  mainWindow.on('page-title-updated', (event) => {
+    event.preventDefault();
+    mainWindow?.setTitle(APP_TITLE);
+  });
+
   mainWindow.webContents.on('did-finish-load', () => {
+    mainWindow?.setTitle(APP_TITLE);
     sendRuntimeEvent('electron-load-finished', 'Interface carregada no Electron', {
       phase: 'electron',
       progress: 100,
@@ -161,7 +172,11 @@ function createWindow() {
     });
   });
 
-  mainWindow.loadURL(process.env.AURA_APP_URL || 'https://integratesystem-cloud-migration-2209374970.southamerica-east1.run.app').catch((error) => {
+  // no-cache na navegação inicial: shell novo a cada abertura, sem
+  // depender do service worker antigo liberar a versão.
+  mainWindow.loadURL(APP_URL, {
+    extraHeaders: 'Cache-Control: no-cache\nPragma: no-cache\n',
+  }).catch((error) => {
     sendRuntimeEvent('electron-load-error', 'Falha ao carregar Aura System', {
       phase: 'electron',
       error: {
@@ -189,11 +204,35 @@ function createWindow() {
 
 if (process.platform === 'win32') app.setAppUserModelId('com.aurasystem.app');
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   sendRuntimeEvent('electron-ready', 'Electron ficou pronto', {
     phase: 'electron',
     progress: 96,
+    version: APP_VERSION,
   });
+
+  // Cold start (21/12/2026): a sessão persistente prendia o service
+  // worker/cache antigos e o app instalado seguia na versão velha após
+  // deploy. Limpa HTTP cache + service workers + Cache Storage ANTES da
+  // primeira navegação, preservando cookies/localStorage (login fica).
+  if (!coldStartCacheCleared) {
+    coldStartCacheCleared = true;
+    try {
+      await session.defaultSession.clearCache();
+      await session.defaultSession.clearStorageData({
+        storages: ['serviceworkers', 'cachestorage'],
+      });
+      sendRuntimeEvent('electron-cache-cleared', 'Cache/SW limpos no cold start (login preservado)', {
+        phase: 'electron',
+        version: APP_VERSION,
+      });
+    } catch (error) {
+      sendRuntimeEvent('electron-cache-clear-error', 'Falha ao limpar cache/SW no cold start', {
+        phase: 'electron',
+        error: { message: error?.message || String(error) },
+      });
+    }
+  }
 
   createWindow();
 

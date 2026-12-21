@@ -3,6 +3,12 @@ import react from "@vitejs/plugin-react";
 import path from "path";
 
 export default defineConfig({
+  define: {
+    // Build visível na StatusBar (21/12/2026): SHA do commit embutido.
+    __AURA_BUILD__: JSON.stringify(
+      process.env.VITE_BUILD_SHA || process.env.GITHUB_SHA || "dev",
+    ),
+  },
   plugins: [
     react(),
   ],

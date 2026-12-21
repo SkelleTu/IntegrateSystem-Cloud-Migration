@@ -308,7 +308,8 @@ async function getAuthoritativeEnterprise(id: number): Promise<any | undefined> 
 import { eq, desc, asc, and, isNull, gte, lte, or } from "drizzle-orm";
 import { db, dbLocal, getAllDatabases, auditDatabaseParity, tursoClient, persistLocalSqlite, neonOperational, neonSessionStoreReady, lastRestoredDriveCheckpointAt, restoreVerifiedMasterPasswordFromDriveArchives } from "./db";
 import { insertFiscalSettingsSchema } from "../shared/schema";
-import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive, requestDurableCheckpoint } from "./googleDriveBackup";
+import { getGoogleDriveBackupStatus, backupSqliteToGoogleDrive, requestDurableCheckpoint, refreshDriveCheckpointMetadata } from "./googleDriveBackup";
+import { computeDbStatus, isCurrentBackupError } from "./dbStatusLogic";
 import { queueDurableRow, queueDurableRows, flushDurableRows, getDurabilityStatus, assertDurableWritable } from "./durability";
 
 // ─── Estoque: unidade canônica e durabilidade ───────────────────────────────
@@ -1240,110 +1241,94 @@ export async function registerRoutes(
   });
 
   app.get("/api/db/status", isAuthenticated, async (req, res) => {
-    const driveBackup = getGoogleDriveBackupStatus();
-    const checkpointCandidates = [
-      driveBackup.lastSuccessfulBackupAt,
-      lastRestoredDriveCheckpointAt,
-    ].filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-    const lastSuccessfulBackupAt = checkpointCandidates.length
-      ? Math.max(...checkpointCandidates)
-      : null;
-    const checkpointAgeMs = lastSuccessfulBackupAt !== null
-      ? Math.max(0, Date.now() - lastSuccessfulBackupAt)
-      : null;
+    // Correção definitiva da bolinha (21/12/2026): mesma regra p/
+    // subordinada e master (server/dbStatusLogic.ts). HTTP 200 sempre que
+    // o servidor responde — 503 por checkpoint velho fazia o cliente
+    // congelar o estado anterior (React Query mantém dado em erro) e a
+    // bolinha mentia; quem carrega o estado é o corpo (online/unstable/
+    // degraded), nunca o código HTTP.
+    let driveBackup = getGoogleDriveBackupStatus();
+    const localConfirmedAt = Math.max(
+      driveBackup.lastSuccessfulBackupAt ?? 0,
+      lastRestoredDriveCheckpointAt ?? 0,
+    ) || null;
+    const localAgeMs = localConfirmedAt === null ? null : Math.max(0, Date.now() - localConfirmedAt);
+    // Idade local >5min ou erro vigente: consultar o metadado do canônico
+    // no Drive (cache 45s single-flight) — outra instância pode ter
+    // confirmado checkpoint novo que esta servidora ainda não aprendeu.
+    if (driveBackup.available && (localAgeMs === null || localAgeMs > 5 * 60_000
+      || isCurrentBackupError(driveBackup.lastError, localConfirmedAt))) {
+      await refreshDriveCheckpointMetadata().catch(() => null);
+      driveBackup = getGoogleDriveBackupStatus();
+    }
+    const computed = computeDbStatus({
+      now: Date.now(),
+      driveAvailable: driveBackup.available,
+      localConfirmedAt,
+      driveConfirmedAt: driveBackup.driveConfirmedAt,
+      restoredAt: lastRestoredDriveCheckpointAt,
+      schedulerStartedAt: driveBackup.schedulerStartedAt,
+      error: driveBackup.lastError,
+    });
     const { getReplicaSyncStatus } = await import("./replicaSync.js");
     const replicas = getReplicaSyncStatus();
-    const production = process.env.NODE_ENV === "production";
-    const checkpointFresh = driveBackup.available && checkpointAgeMs !== null && checkpointAgeMs <= 600000;
     const fullStatus = isMasterAccount((req as any).user) || Boolean((req as any).auroraOperator || (req as any).mcpClaims);
+    const serverBuild = process.env.AURA_BUILD_SHA || process.env.K_REVISION || "dev";
+    const message = computed.checkpointFresh
+      ? "Banco principal ativo e checkpoint confirmado no Google Drive."
+      : computed.bootGrace
+        ? "Banco principal ativo; checkpoint restaurado e primeira sincronização em andamento."
+        : computed.checkpointHealthy
+          ? computed.errorCurrent
+            ? "Banco principal ativo; checkpoint confirmado no Google Drive e nova sincronização em nova tentativa."
+            : "Banco principal ativo e sincronização com o Google Drive em andamento."
+          : computed.errorCurrent
+            ? "Banco principal ativo; última sincronização com o Google Drive falhou e será repetida."
+            : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.";
     if (!fullStatus) {
-      // Subordinada: estado real sem detalhe administrativo. HTTP 200 mesmo
-      // degradado p/ a StatusBar mostrar INSTÁVEL, não "SEM CONEXÃO" falso.
-      // Graça de boot (21/12/2026): pós-hibernação o estado É o checkpoint
-      // restaurado (velho) e a 1ª exportação só sai minutos depois — pintar
-      // amarelo nesse intervalo é falso-instável (Nataly 13:43). Nos ~7min
-      // iniciais, com Drive disponível e nenhum backup novo ainda, online;
-      // passado a graça sem checkpoint fresco (export falhou), volta o
-      // amarelo honesto. Pendência transitória de checkpoint NÃO entra:
-      // abrir o caixa dispara checkpoint e repintaria amarelo à toa.
-      const bootGrace = driveBackup.available
-        && lastRestoredDriveCheckpointAt !== null
-        && (driveBackup.lastSuccessfulBackupAt === null
-          || driveBackup.lastSuccessfulBackupAt <= lastRestoredDriveCheckpointAt)
-        && process.uptime() < 420;
-      // Janela saudável (21/12/2026 14:14, bolinha amarela de novo): exportar
-      // ~180MB leva minutos e o intervalo é 5min — exigir checkpoint <=10min
-      // faz o verde piscar amarelo em operação normal (idade cruza 10min
-      // enquanto a exportação seguinte ainda sobe). Verde = servidor ativo,
-      // Drive disponível, checkpoint confirmado há <=30min e nenhum erro de
-      // backup registrado; amarelo honesto só com erro real ou >30min sem
-      // confirmação. `durable` segue exigindo checkpoint fresco (<=10min).
-      const checkpointHealthy = driveBackup.available
-        && checkpointAgeMs !== null
-        && checkpointAgeMs <= 30 * 60_000
-        && !driveBackup.lastErrorMessage;
-      const online = checkpointFresh || bootGrace || checkpointHealthy;
+      // Subordinada: estado real sem detalhe administrativo, HTTP 200
+      // mesmo degradado p/ a StatusBar mostrar INSTÁVEL honesto.
       return res.json({
-        status: online ? "online" : "unstable",
+        status: computed.online ? "online" : "unstable",
         provider: "google-drive-sqlite",
-        durable: checkpointFresh,
-        bootGrace,
-        lastSuccessfulBackupAt,
-        message: checkpointFresh
-          ? "Banco principal ativo e checkpoint confirmado no Google Drive."
-          : bootGrace
-            ? "Banco principal ativo; checkpoint restaurado e primeira sincronização em andamento."
-            : checkpointHealthy
-              ? "Banco principal ativo e sincronização com o Google Drive em andamento."
-              : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
+        durable: computed.checkpointFresh,
+        bootGrace: computed.bootGrace,
+        errorCurrent: computed.errorCurrent,
+        checkpointSource: computed.confirmedSource,
+        lastSuccessfulBackupAt: computed.confirmedAt,
+        serverBuild,
+        message,
         timestamp: Date.now(),
       });
     }
-
-    // SQLite/Google Drive is authoritative. A secondary Neon/Supabase outage or
-    // an active replica cycle must never mark the primary database as unavailable.
-    const masterHealthy = checkpointFresh || (driveBackup.available
-      && checkpointAgeMs !== null && checkpointAgeMs <= 30 * 60_000
-      && !driveBackup.lastErrorMessage);
-    if (masterHealthy) {
-      return res.json({
-        status: "online",
-        provider: "google-drive-sqlite",
-        durable: checkpointFresh,
-        workingDatabase: "sqlite-memory",
-        lastSuccessfulBackupAt,
-        checkpointAgeMs,
-        checkpointFreshnessLimitMs: 600000,
-        durableCheckpointPending: (driveBackup as any).durableCheckpointPending ?? null,
-        durableWriteGeneration: (driveBackup as any).durableWriteGeneration ?? null,
-        checkpointedGeneration: (driveBackup as any).checkpointedGeneration ?? null,
-        ...getDurabilityStatus(),
-        lastError: driveBackup.lastErrorMessage,
-        replicas,
-        message: (replicas as any).stale
-          ? `SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas atrasadas (Supabase ${(replicas as any).supabaseAgeMs==null?"nunca":Math.round((replicas as any).supabaseAgeMs/60000)+"min"}, Neon ${(replicas as any).neonAgeMs==null?"nunca":Math.round((replicas as any).neonAgeMs/60000)+"min"}).`
-          : replicas.pendingSupabase || replicas.pendingNeon
-            ? "SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas secundárias em sincronização."
-            : "SQLite principal ativo; checkpoint íntegro confirmado no Google Drive e réplicas sincronizadas.",
-        lastAction: req.isAuthenticated?.() ? (storage.getLastAction ? storage.getLastAction() : "Sistema ocioso") : undefined,
-        timestamp: Date.now(),
-      });
-    }
-
-    return res.status(production ? 503 : 200).json({
-      status: production ? "degraded" : "online",
+    return res.json({
+      status: computed.online ? "online" : "degraded",
       provider: "google-drive-sqlite",
-      durable: false,
-      lastSuccessfulBackupAt,
-      checkpointAgeMs,
+      durable: computed.checkpointFresh,
+      bootGrace: computed.bootGrace,
+      errorCurrent: computed.errorCurrent,
+      checkpointSource: computed.confirmedSource,
+      workingDatabase: "sqlite-memory",
+      lastSuccessfulBackupAt: computed.confirmedAt,
+      checkpointAgeMs: computed.checkpointAgeMs,
       checkpointFreshnessLimitMs: 600000,
       durableCheckpointPending: (driveBackup as any).durableCheckpointPending ?? null,
       durableWriteGeneration: (driveBackup as any).durableWriteGeneration ?? null,
       checkpointedGeneration: (driveBackup as any).checkpointedGeneration ?? null,
       ...getDurabilityStatus(),
       lastError: driveBackup.lastErrorMessage,
+      lastErrorDetail: driveBackup.lastError,
+      dailyError: driveBackup.dailyError,
+      listingError: driveBackup.listingError,
+      deferred: driveBackup.deferred,
+      exportInFlight: driveBackup.exportInFlight,
+      schedulerStartedAt: driveBackup.schedulerStartedAt,
+      serverBuild,
+      revision: process.env.K_REVISION || null,
       replicas,
-      message: "O último checkpoint íntegro do SQLite no Google Drive está ausente ou ultrapassou a janela de segurança de 10 minutos.",
+      message: computed.online && (replicas as any).stale
+        ? `SQLite principal ativo; checkpoint íntegro no Google Drive; réplicas atrasadas (Supabase ${(replicas as any).supabaseAgeMs==null?"nunca":Math.round((replicas as any).supabaseAgeMs/60000)+"min"}, Neon ${(replicas as any).neonAgeMs==null?"nunca":Math.round((replicas as any).neonAgeMs/60000)+"min"}).`
+        : message,
       lastAction: req.isAuthenticated?.() ? (storage.getLastAction ? storage.getLastAction() : "Sistema ocioso") : undefined,
       timestamp: Date.now(),
     });
