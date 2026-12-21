@@ -13,6 +13,10 @@ const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform
 const BACKUP_FILENAME = "sqlite-backup-v2.db";
 const RETRY_UNAVAILABLE_MS = 60 * 1000;
 const BACKUP_INTERVAL_MS = 5 * 60 * 1000;
+// Export periódico de ~179MB a cada 5min é custo/tempo à toa sem escrita
+// durável pendente (essas têm flush próprio): sem pendência, só re-exporta
+// com checkpoint confirmado há >=25min (janela saudável é 30min).
+const CHECKPOINT_MAX_AGE_MS = 25 * 60 * 1000;
 const DAILY_ARCHIVE_LIMIT = 30;
 
 const driveConfig = {
@@ -624,8 +628,9 @@ export function startGoogleDriveBackupScheduler() {
     if (Date.now() < nextBackupNotBefore) return;
 
     const now = Date.now();
-    // Deferred (RSS/lock) e erro têm retry curto de 60s; sucesso, 5min.
-    const retryDelay = driveWasUnavailable || lastDeferred ? RETRY_UNAVAILABLE_MS : BACKUP_INTERVAL_MS;
+    // Deferred (RSS/lock) e erro têm retry curto de 60s; sucesso sem
+    // escrita durável pendente só re-exporta aos 25min de idade.
+    const retryDelay = driveWasUnavailable || lastDeferred ? RETRY_UNAVAILABLE_MS : CHECKPOINT_MAX_AGE_MS;
     const referenceTime = driveWasUnavailable || lastDeferred ? lastAttemptAt : confirmedAtLocal();
 
     if (!referenceTime || now - referenceTime >= retryDelay) {

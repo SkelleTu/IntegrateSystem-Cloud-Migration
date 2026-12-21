@@ -1269,6 +1269,9 @@ export async function registerRoutes(
       restoredAt: lastRestoredDriveCheckpointAt,
       schedulerStartedAt: driveBackup.schedulerStartedAt,
       error: driveBackup.lastError,
+      exportInFlight: driveBackup.exportInFlight,
+      lastAttemptAt: driveBackup.lastAttemptAt,
+      deferredAt: driveBackup.deferred?.at ?? null,
     });
     const { getReplicaSyncStatus } = await import("./replicaSync.js");
     const replicas = getReplicaSyncStatus();
@@ -1276,8 +1279,8 @@ export async function registerRoutes(
     const serverBuild = (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev";
     const message = computed.checkpointFresh
       ? "Banco principal ativo e checkpoint confirmado no Google Drive."
-      : computed.bootGrace
-        ? "Banco principal ativo; checkpoint restaurado e primeira sincronização em andamento."
+      : computed.bootGrace || computed.wakeGrace || computed.exporting
+        ? "Banco principal ativo e sincronização com o Google Drive em andamento."
         : computed.checkpointHealthy
           ? computed.errorCurrent
             ? "Banco principal ativo; checkpoint confirmado no Google Drive e nova sincronização em nova tentativa."
