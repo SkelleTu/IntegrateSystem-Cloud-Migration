@@ -22,9 +22,23 @@ void installAuraWebMCP().then((cleanup) => {
 // origem de produção; não há failover para outro endereço.
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
   window.addEventListener("load", () => {
-    void navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((error) => {
-      console.error("Falha ao registrar o Service Worker do Aurora Agent:", error);
+    // updateViaCache none + update() na abertura: PWA/Electron instalado
+    // recebe a versão nova ao reabrir (21/12/2026: bolinha amarela persistiu
+    // no app após deploy). controllerchange recarrega uma vez p/ trocar o
+    // shell antigo pelo novo sem loop.
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloaded || sessionStorage.getItem("aura-sw-reloaded")) return;
+      swReloaded = true;
+      sessionStorage.setItem("aura-sw-reloaded", "1");
+      window.location.reload();
     });
+    void navigator.serviceWorker
+      .register("/sw.js", { scope: "/", updateViaCache: "none" })
+      .then((registration) => registration.update())
+      .catch((error) => {
+        console.error("Falha ao registrar o Service Worker do Aurora Agent:", error);
+      });
   });
 }
 

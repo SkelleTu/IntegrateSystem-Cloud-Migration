@@ -19,7 +19,9 @@ const statusFn = routes.slice(routes.indexOf('app.get("/api/db/status"'),
 assert(statusFn.includes("const bootGrace = driveBackup.available"), "graça exige Drive disponível");
 assert(statusFn.includes("lastRestoredDriveCheckpointAt !== null"), "graça exige checkpoint restaurado");
 assert(statusFn.includes("process.uptime() < 420"), "graça limitada a ~7min de uptime");
-assert(statusFn.includes('status: online ? "online" : "unstable"'), "online = fresco ou graça");
+assert(statusFn.includes('status: online ? "online" : "unstable"'), "online = fresco, graça ou saudável");
+assert(statusFn.includes("checkpointAgeMs <= 30 * 60_000"), "janela saudável 30min (export ~180MB não pisca amarelo)");
+assert(statusFn.includes("!driveBackup.lastErrorMessage"), "amarelo honesto com erro real de backup");
 assert(statusFn.includes("durable: checkpointFresh"), "durable honesto (graça não finge checkpoint)");
 const subordinate = statusFn.slice(statusFn.indexOf("if (!fullStatus)"),
   statusFn.indexOf("// SQLite/Google Drive is authoritative"));
@@ -85,3 +87,14 @@ assert(db.includes("ALTER TABLE menu_items"), "ensure colunas menu_items no Neon
 assert(db.includes("ADD COLUMN IF NOT EXISTS cest TEXT"), "coluna fiscal cest garantida");
 
 console.log("verify-nataly-bolinha OK");
+
+// 8) App instalado recebe versão nova ao reabrir (21/12 14:14).
+const staticTs = readFileSync("server/static.ts", "utf8");
+const sw = readFileSync("client/public/sw.js", "utf8");
+const mainTsx = readFileSync("client/src/main.tsx", "utf8");
+assert(staticTs.includes('urlPath === "/sw.js"'), "sw.js sem cache HTTP");
+assert(sw.includes("aura-system-pwa-v8"), "cache PWA v8");
+assert(mainTsx.includes('updateViaCache: "none"'), "SW update sem cache");
+assert(mainTsx.includes("registration.update()"), "SW update na abertura");
+assert(mainTsx.includes("controllerchange"), "troca de shell recarrega uma vez");
+console.log("verify app-update OK");
