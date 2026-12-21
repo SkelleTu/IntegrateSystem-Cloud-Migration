@@ -1712,6 +1712,24 @@ export async function verifyNeonInBackground(): Promise<void> {
         ADD COLUMN IF NOT EXISTS cost_price_unit TEXT NOT NULL DEFAULT 'unit',
         ADD COLUMN IF NOT EXISTS sale_price_unit TEXT NOT NULL DEFAULT 'unit',
         ADD COLUMN IF NOT EXISTS package_quantity NUMERIC(12,3) DEFAULT 1;
+      -- menu_items ganhou colunas fiscais no SQLite (ALTERs locais) que o
+      -- Neon nunca recebeu: a paridade acusava missingColumns e derrubava
+      -- o Neon p/ failover a cada boot (21/12/2026). Ensure idempotente,
+      -- só adiciona coluna faltante (nunca altera tipo existente).
+      ALTER TABLE menu_items
+        ADD COLUMN IF NOT EXISTS cest TEXT,
+        ADD COLUMN IF NOT EXISTS icms_aliquota REAL,
+        ADD COLUMN IF NOT EXISTS pis_cst TEXT,
+        ADD COLUMN IF NOT EXISTS pis_aliquota REAL,
+        ADD COLUMN IF NOT EXISTS cofins_cst TEXT,
+        ADD COLUMN IF NOT EXISTS cofins_aliquota REAL,
+        ADD COLUMN IF NOT EXISTS ipi_cst TEXT,
+        ADD COLUMN IF NOT EXISTS ipi_aliquota REAL,
+        ADD COLUMN IF NOT EXISTS fcp_aliquota REAL,
+        ADD COLUMN IF NOT EXISTS unit_type TEXT NOT NULL DEFAULT 'unit',
+        ADD COLUMN IF NOT EXISTS rotation INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS image_scale INTEGER NOT NULL DEFAULT 100,
+        ADD COLUMN IF NOT EXISTS codigo_produto TEXT;
     `);
 
     const report = await auditDatabaseParity();

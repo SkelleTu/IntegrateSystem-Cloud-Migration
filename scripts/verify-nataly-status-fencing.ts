@@ -6,8 +6,9 @@ const routes = readFileSync("server/routes.ts", "utf8");
 assert(routes.includes('(m === "GET" && (p === "/api/db/status" || p === "/api/google-drive/status"))'),
   "GET status mínimo self-service");
 assert(!routes.includes('(m === "POST" && (p === "/api/db/status"'), "status não libera escrita");
-assert(routes.includes('status: checkpointFresh ? "online" : "unstable"'),
-  "subordinada vê online/unstable real, não offline falso");
+assert(routes.includes('status: online ? "online" : "unstable"')
+  && routes.includes("const online = checkpointFresh || bootGrace;"),
+  "subordinada vê online/unstable real (fresco ou graça de boot), não offline falso");
 const subBlock = routes.slice(routes.indexOf("if (!fullStatus)"), routes.indexOf("if (!fullStatus)") + 700);
 for (const leak of ["replicas", "durableWriteGeneration", "lastError", "fileId"])
   assert(!subBlock.includes(leak), `status subordinada não vaza ${leak}`);

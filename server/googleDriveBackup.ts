@@ -424,14 +424,16 @@ export function startGoogleDriveBackupScheduler() {
     // uptime e morria segundos depois, em ciclo de ~13s — o export+upload
     // imediato no boot (checkpoint velho porque o Drive estava
     // indisponível) é o pico de memória que derrubava o processo.
-    // Primeira tentativa só após 120s de processo estável.
-    nextBackupNotBefore = Date.now() + 300_000;
-    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 300s (nunca no boot).");
+    // Primeira tentativa só após 120s de processo estável (21/12/2026:
+    // 300s deixava a bolinha amarela pós-hibernação; 120s + graça de boot
+    // de ~7min no /api/db/status cobre sem exportar no pico do boot).
+    nextBackupNotBefore = Date.now() + 120_000;
+    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 120s (nunca no boot).");
     const firstTimer = setTimeout(() => {
       if (running || isMaintenanceLocked()) return;
       running = true;
       void backupSqliteToGoogleDrive().finally(() => { running = false; });
-    }, 300_000);
+    }, 120_000);
     firstTimer.unref?.();
   } else {
     console.log(

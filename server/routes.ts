@@ -187,6 +187,10 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   // com catálogo parcial e 403 (logs 20/12/2026 02:08, conta Nataly).
   if (m === "GET" && (p === "/api/fiscal/settings" || p === "/api/inventory" ||
       p === "/api/products" || p === "/api/products/cashier-items")) return "cashier";
+  // Emitir NFC-e da venda é operação de quem opera o caixa (create no
+  // cashier, escopo = empresa da venda conferido na rota); configurar/
+  // consultar fiscal segue módulo fiscal (21/12/2026, subordinada).
+  if (m === "POST" && /^\/api\/fiscal\/emitir\/\d+$/.test(p)) return "cashier";
   if (p.startsWith("/api/fiscal")) return "fiscal";
   if (p.startsWith("/api/print/")) return null; // auth + permissão na rota
   if (p.startsWith("/api/labels")) return "labels";
@@ -217,7 +221,7 @@ function actionForApiRequest(method: string, pathname: string): string {
   if (method === "DELETE" && p.includes("/suspended-sales/")) return "edit";
   if (/\/(cancel|cancelar)(\/|$)/.test(p)) return "administer";
   // Suspender/retomar venda é operação normal do caixa (create/edit), não approve.
-  if (/(approve|review|authorize|emitir|emit-fiscal|reactivate|restore|settle|reverse)/.test(p)) return "approve";
+  if (/(approve|review|authorize|emit-fiscal|reactivate|restore|settle|reverse)/.test(p)) return "approve";
   if (method === "DELETE") return "delete";
   if (method === "POST") return "create";
   return "edit";
@@ -1255,14 +1259,30 @@ export async function registerRoutes(
     if (!fullStatus) {
       // Subordinada: estado real sem detalhe administrativo. HTTP 200 mesmo
       // degradado p/ a StatusBar mostrar INSTÁVEL, não "SEM CONEXÃO" falso.
+      // Graça de boot (21/12/2026): pós-hibernação o estado É o checkpoint
+      // restaurado (velho) e a 1ª exportação só sai minutos depois — pintar
+      // amarelo nesse intervalo é falso-instável (Nataly 13:43). Nos ~7min
+      // iniciais, com Drive disponível e nenhum backup novo ainda, online;
+      // passado a graça sem checkpoint fresco (export falhou), volta o
+      // amarelo honesto. Pendência transitória de checkpoint NÃO entra:
+      // abrir o caixa dispara checkpoint e repintaria amarelo à toa.
+      const bootGrace = driveBackup.available
+        && lastRestoredDriveCheckpointAt !== null
+        && (driveBackup.lastSuccessfulBackupAt === null
+          || driveBackup.lastSuccessfulBackupAt <= lastRestoredDriveCheckpointAt)
+        && process.uptime() < 420;
+      const online = checkpointFresh || bootGrace;
       return res.json({
-        status: checkpointFresh ? "online" : "unstable",
+        status: online ? "online" : "unstable",
         provider: "google-drive-sqlite",
         durable: checkpointFresh,
+        bootGrace,
         lastSuccessfulBackupAt,
         message: checkpointFresh
           ? "Banco principal ativo e checkpoint confirmado no Google Drive."
-          : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
+          : bootGrace
+            ? "Banco principal ativo; checkpoint restaurado e primeira sincronização em andamento."
+            : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
         timestamp: Date.now(),
       });
     }
@@ -3022,8 +3042,17 @@ export async function registerRoutes(
   });
 
   // Emissão NFC-e 65 (normal, contingência offline tpEmis=9, simulado).
+  // Quem opera o caixa emite a NFC-e da própria venda (cashier create);
+  // fiscalAdmin segue p/ settings/logs/history/status. O escopo continua
+  // sendo a empresa DA VENDA, conferido abaixo (fail-closed).
   app.post("/api/fiscal/emitir/:saleId", isAuthenticated, async (req, res) => {
-    const user = fiscalAdmin(req, res); if (!user) return;
+    const user = req.user as any;
+    const canEmit = hasAdminRole(user) || isMasterAccount(user)
+      || sqlitePermissionAllows(user.permissions || defaultSqlitePermissions(normalizeRole(user)), "cashier", "create");
+    if (!canEmit) return res.status(403).json({ message: "Sem permissão para emitir NFC-e." });
+    if (!Number.isSafeInteger(Number(user.enterpriseId)) || Number(user.enterpriseId) <= 0) {
+      return res.status(409).json({ message: "Conta sem estabelecimento vinculado." });
+    }
     const saleId = Number(req.params.saleId);
     let saleInScope = false;
     try {
@@ -4477,8 +4506,14 @@ export async function registerRoutes(
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const user = req.user as any;
+      if (!Number.isSafeInteger(Number(user.enterpriseId)) || Number(user.enterpriseId) <= 0) {
+        return res.status(409).json({ message: "Conta sem estabelecimento vinculado." });
+      }
+      // Idempotente (21/12/2026): já aberto p/ este usuário devolve o
+      // existente (200 alreadyOpen) — clique duplo/retry entra no turno sem
+      // erro nem reimpressão, em vez do 400 que travava a abertura.
       const existing = await storage.getOpenCashRegister(user.id);
-      if (existing) return res.status(400).json({ message: "Register already open" });
+      if (existing) return res.json({ ...existing, ...registerOperators(existing.id), alreadyOpen: true });
 
       const browserTimeZone = String(req.body?.timeZone || "America/Sao_Paulo").trim();
       let validatedTimeZone = "America/Sao_Paulo";
@@ -4507,10 +4542,37 @@ export async function registerRoutes(
         timezone: validatedTimeZone,
       });
       const register = await storage.openCashRegister(data);
+      ensureCashierSchema();
       if (openingBreakdown) {
-        ensureCashierSchema();
         localSqlite.run("UPDATE cash_register SET opening_breakdown=? WHERE id=?",
           [JSON.stringify(openingBreakdown), register.id]);
+      }
+      // Abertura registrada na auditoria/movimentações (21/12/2026: nº13
+      // abriu sem cashier_audit/movements). Movimento 'abertura' com
+      // drawer_sign 0: o esperado da gaveta já soma opening_amount, somar
+      // de novo duplicaria. Idempotency-Key por caixa evita duplicar.
+      try {
+        const openingCents = Number((register as any).openingAmount || 0);
+        localSqlite.run(
+          `INSERT OR IGNORE INTO cashier_movements
+             (enterprise_id, cash_register_id, terminal_id, user_id, type,
+              amount_cents, drawer_sign, reason, idempotency_key, status, created_at)
+           VALUES (?,?,?,?, 'abertura', ?, 0, 'Abertura de caixa', ?, 'active', ?)`,
+          [Number(user.enterpriseId), register.id,
+           req.body?.terminalId ? Number(req.body.terminalId) : null,
+           user.id, openingCents, `register-open:${register.id}`, Date.now()]);
+        const movementId = Number(localSqlite.exec(
+          "SELECT id FROM cashier_movements WHERE enterprise_id=? AND idempotency_key=?",
+          [Number(user.enterpriseId), `register-open:${register.id}`])[0]?.values?.[0]?.[0] || 0);
+        if (movementId) queueDurableRow("cashier_movements", movementId);
+        localSqlite.run(
+          "INSERT INTO cashier_audit (enterprise_id, cash_register_id, user_id, action, details, created_at) VALUES (?,?,?,?,?,?)",
+          [Number(user.enterpriseId), register.id, user.id, "register_opened",
+           JSON.stringify({ openingCents, openingBreakdown, via: "cash-register/open" }), Date.now()]);
+        const auditId = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0] || 0);
+        if (auditId) queueDurableRow("cashier_audit", auditId);
+      } catch (auditErr: any) {
+        console.warn("[CASH_REGISTER_OPEN] auditoria da abertura falhou (abertura mantida):", auditErr?.message || auditErr);
       }
       queueDurableRow("cash_register", register.id);
       await flushDurableRows(); // write-through Neon antes de responder
@@ -4520,6 +4582,13 @@ export async function registerRoutes(
     } catch (err: any) {
       if (err?.status === 400 && err?.code) {
         return res.status(400).json({ message: err.message, code: err.code });
+      }
+      // Corrida clique duplo: o storage recusou porque outro request abriu
+      // primeiro — devolve o existente como alreadyOpen (idempotente).
+      if (/Já existe um caixa aberto/.test(String(err?.message || ""))) {
+        const user = req.user as any;
+        const existing = await storage.getOpenCashRegister(user.id).catch(() => undefined);
+        if (existing) return res.json({ ...existing, ...registerOperators(existing.id), alreadyOpen: true });
       }
       console.error("[CASH_REGISTER_OPEN] Falha ao abrir caixa:", err);
       return res.status(500).json({
@@ -4533,6 +4602,9 @@ export async function registerRoutes(
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
       const user = req.user as any;
+      // Revisão é ato administrativo: subordinada não vê nem é cobrada
+      // pelo card (21/12/2026) — lista vazia, sem pipocar na abertura.
+      if (!hasAdminRole(user) && !isMasterAccount(user)) return res.json([]);
       const reviews = await storage.getPendingCashRegisterReviews(user.id);
       return res.json(reviews);
     } catch (err: any) {

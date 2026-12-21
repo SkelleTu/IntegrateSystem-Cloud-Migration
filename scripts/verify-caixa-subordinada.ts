@@ -25,7 +25,8 @@ const actionFn = routes.slice(routes.indexOf("function actionForApiRequest"),
 assert(actionFn.indexOf('method === "GET"') < actionFn.indexOf('return "approve"'),
   "GET view antes das palavras approve");
 assert(!actionFn.includes("emit-fiscal|suspend|"), "suspender venda não exige approve");
-assert(actionFn.includes("emit-fiscal|reactivate"), "emitir fiscal segue approve");
+assert(actionFn.includes("emit-fiscal|reactivate"), "emit-fiscal legado segue approve");
+assert(!actionFn.includes("authorize|emitir|"), "emitir NFC-e não exige approve (cashier create, 21/12/2026)");
 // Fiscal settings: leitura mascarada sem admin, escrita com fiscalAdmin.
 const fiscalGet = routes.slice(routes.indexOf('app.get("/api/fiscal/settings"'),
   routes.indexOf('app.post("/api/fiscal/settings"'));
