@@ -61,6 +61,13 @@ function ensure() {
   add("expected_start", "expected_start TEXT");
   add("expected_end", "expected_end TEXT");
   add("pin_hash", "pin_hash TEXT");
+  // Cadastro em cadeia (21/12/2026): wizard passo a passo com rascunho
+  // salvo se interromper; digital sem leitor é etapa pulada com registro.
+  add("onboarding_step", "onboarding_step INTEGER NOT NULL DEFAULT 1");
+  add("onboarding_draft", "onboarding_draft TEXT");
+  add("fingerprint_skipped_at", "fingerprint_skipped_at INTEGER");
+  add("fingerprint_skip_reason", "fingerprint_skip_reason TEXT");
+  add("registration_completed_at", "registration_completed_at INTEGER");
 }
 function rows(sql: string, params: any[] = []): any[] {
   const q = localSqlite.exec(sql, params);
@@ -336,6 +343,37 @@ function ensureOwnEmployee(req: Request) {
   return emp;
 }
 
+// Etapas do cadastro em cadeia, na ordem do wizard. Funcionário já
+// existente (ex.: Nataly) aparece com as faltantes para completar, sem
+// duplicar. Digital pulada sem leitor conta como etapa registrada.
+function onboarding(emp: any) {
+  const mode = String(emp.pay_mode || "hourly");
+  const payment = mode === "monthly" ? Number(emp.salary_cents || 0) > 0
+    : mode === "daily" ? Number(emp.daily_rate_cents || 0) > 0
+    : Number(emp.hourly_rate_cents || 0) > 0;
+  const fingerprint = Boolean(one("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [emp.id]));
+  const steps = {
+    personal: Boolean(emp.full_name && emp.cpf && emp.address),
+    payment,
+    photo: Boolean(one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id])),
+    pin: Boolean(emp.pin_hash),
+    fingerprint: fingerprint || Boolean(emp.fingerprint_skipped_at),
+    linkCredit: Boolean(emp.user_id && emp.credit_customer_id),
+  };
+  const order = ["personal", "payment", "photo", "pin", "fingerprint", "linkCredit"] as const;
+  const done = order.filter((k) => steps[k]).length;
+  let draft: any = null;
+  try { draft = emp.onboarding_draft ? JSON.parse(emp.onboarding_draft) : null; } catch { draft = null; }
+  return {
+    steps, done, total: order.length, complete: done === order.length,
+    nextStep: order.findIndex((k) => !steps[k]) + 1 || order.length + 1,
+    savedStep: Math.min(7, Math.max(1, Number(emp.onboarding_step || 1))),
+    draft, fingerprintSkipped: Boolean(emp.fingerprint_skipped_at) && !fingerprint,
+    fingerprintSkipReason: emp.fingerprint_skip_reason || null,
+    completedAt: emp.registration_completed_at || null,
+  };
+}
+
 function dashboard(emp: any) {
   syncCreditCustomer(emp);
   emp = one("SELECT * FROM employees WHERE id=?", [emp.id]) || emp;
@@ -373,6 +411,7 @@ function dashboard(emp: any) {
     competence: comp, competenceTotal: money(competenceTotal),
     salaryAfterDeductions: money(Math.max(0, time.accruedCents - competenceTotal)),
     profileComplete: Boolean(emp.full_name && emp.cpf && emp.address),
+    onboarding: onboarding(emp),
     deductions,
   };
 }
@@ -426,48 +465,16 @@ export function registerEmployeeRoutes(app: Express) {
     if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
     res.json({ master: false, employee: dashboard(emp) });
   });
+  // Perfil do funcionário é SOMENTE LEITURA (Victor, 21/12/2026 19:09):
+  // ele vê salário/horas/crédito/compras/dados, sem mexer em nada.
+  // Edição só pela Conta Mestre, no cadastro em cadeia ou na ficha.
   app.put("/api/employees/me", async (req, res) => {
     if (!auth(req, res)) return;
-    if (master(req)) return res.status(403).json({ message: "Conta Mestre edita funcionários pela lista." });
-    const emp = ensureOwnEmployee(req);
-    if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
-    const { error } = applyPersonal(req, emp, req.body || {});
-    if (error) return res.status(error.status).json(error.body);
-    const fresh = one("SELECT * FROM employees WHERE id=?", [emp.id]);
-    syncCreditCustomer(fresh);
-    const auditId = audit(req, emp.id, "employee.profile_updated", {});
-    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
-    res.json({ employee: dashboard(fresh) });
+    return res.status(403).json({ message: "Perfil somente leitura: peça à Conta Mestre para alterar seus dados.", code: "EMPLOYEE_READ_ONLY" });
   });
-  // Funcionário lança a própria compra no crédito (auditado), dentro do limite.
   app.post("/api/employees/me/purchases", async (req, res) => {
     if (!auth(req, res)) return;
-    if (master(req)) return res.status(403).json({ message: "Conta Mestre lança pela ficha do funcionário." });
-    const emp = ensureOwnEmployee(req);
-    if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
-    const amount = cents(req.body?.amount);
-    const description = txt(req.body?.description, 200) || "Compra do funcionário";
-    if (amount <= 0) return res.status(400).json({ message: "Informe o valor da compra." });
-    const dash = dashboard(emp);
-    if (!dash.profileComplete) return res.status(409).json({ message: "Complete nome, CPF e endereço antes de usar o crédito.", code: "PROFILE_INCOMPLETE" });
-    if (amount > Math.round(dash.available * 100)) return res.status(409).json({ message: "Limite de crédito mensal insuficiente." });
-    const fresh = one("SELECT * FROM employees WHERE id=?", [emp.id]);
-    const custId = syncCreditCustomer(fresh);
-    const now = Date.now();
-    const comp = currentCompetence(Number(fresh.closing_day || 25));
-    const [cy, cm] = comp.split("-").map(Number);
-    const due = new Date(cy, cm - 1, Number(fresh.closing_day || 25), 23, 59, 59).getTime();
-    localSqlite.run(
-      "INSERT INTO credit_internal_purchases(enterprise_id,customer_id,description,amount_cents,due_at,status,notes,purchased_at) VALUES(?,?,?,?,?,'open','Lançado pelo próprio funcionário',?)",
-      [eid(req), custId, description, amount, due, now]);
-    const purchaseId = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0]);
-    localSqlite.run(
-      "INSERT INTO employee_payroll_deductions(enterprise_id,employee_id,purchase_id,description,amount_cents,competence,status,source,actor_user_id,created_at) VALUES(?,?,?,?,?,?,'open','funcionario',?,?)",
-      [eid(req), emp.id, purchaseId, description, amount, comp, uid(req), now]);
-    queueDurableRow("credit_internal_purchases", purchaseId);
-    const auditId = audit(req, emp.id, "employee.purchase_created", { purchaseId, amountCents: amount, competence: comp });
-    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
-    res.status(201).json({ employee: dashboard(fresh) });
+    return res.status(403).json({ message: "Perfil somente leitura: compras no crédito são lançadas no caixa pelo CPF.", code: "EMPLOYEE_READ_ONLY" });
   });
 
   // Master: lista de todos os funcionários com crédito/compras/salário.
@@ -507,6 +514,87 @@ export function registerEmployeeRoutes(app: Express) {
     const auditId = audit(req, emp.id, "employee.updated", {
       salarySet: req.body?.salary !== undefined, creditPct: req.body?.creditPct, closingDay: req.body?.closingDay,
     });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
+  });
+  // Contas subordinadas disponíveis para vincular no cadastro em cadeia.
+  app.get("/api/employees/linkable-users", (req, res) => {
+    if (!auth(req, res)) return;
+    if (!master(req)) return res.status(403).json({ message: "Acesso exclusivo da Conta Mestre." });
+    const users = rows(
+      "SELECT u.id,u.username,u.role,e.id AS employee_id FROM users u LEFT JOIN employees e ON e.user_id=u.id " +
+      "WHERE u.enterprise_id=? AND LOWER(COALESCE(u.role,''))<>'owner' AND LOWER(u.username)<>'skelletu' ORDER BY u.username",
+      [eid(req)]);
+    res.json({ users: users.map((u: any) => ({ id: u.id, username: u.username, role: u.role, employeeId: u.employee_id || null })) });
+  });
+  // Rascunho do wizard: etapa atual + campos das etapas 1-2 (nunca PIN/foto).
+  app.post("/api/employees/:id/onboarding", async (req, res) => {
+    if (!auth(req, res)) return;
+    if (!master(req)) return res.status(403).json({ message: "Acesso exclusivo da Conta Mestre." });
+    const emp = one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(req.params.id), eid(req)]);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const step = Math.min(7, Math.max(1, Math.round(Number(req.body?.step) || 1)));
+    let draftJson: string | null = emp.onboarding_draft || null;
+    if (req.body?.draft !== undefined) {
+      const d = req.body.draft && typeof req.body.draft === "object" ? { ...req.body.draft } : null;
+      if (d) { delete d.pin; delete d.photo; delete d.newPin; }
+      draftJson = d ? JSON.stringify(d).slice(0, 8000) : null;
+    }
+    localSqlite.run("UPDATE employees SET onboarding_step=?,onboarding_draft=?,updated_at=? WHERE id=?",
+      [step, draftJson, Date.now(), emp.id]);
+    try { await confirmDurable(emp.id); } catch { return durableError(res); }
+    res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
+  });
+  // Digital sem leitor neste aparelho: etapa pulada automaticamente, registrada.
+  app.post("/api/employees/:id/onboarding/skip-fingerprint", async (req, res) => {
+    if (!auth(req, res)) return;
+    if (!master(req)) return res.status(403).json({ message: "Acesso exclusivo da Conta Mestre." });
+    const emp = one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(req.params.id), eid(req)]);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const reason = txt(req.body?.reason, 120) || "sem_leitor_neste_aparelho";
+    localSqlite.run("UPDATE employees SET fingerprint_skipped_at=?,fingerprint_skip_reason=?,updated_at=? WHERE id=?",
+      [Date.now(), reason, Date.now(), emp.id]);
+    const auditId = audit(req, emp.id, "employee.fingerprint_skipped_no_sensor", { reason });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
+  });
+  // Vínculo com a conta subordinada (etapa 6) + crédito mensal pelo CPF.
+  app.post("/api/employees/:id/link", async (req, res) => {
+    if (!auth(req, res)) return;
+    if (!master(req)) return res.status(403).json({ message: "Acesso exclusivo da Conta Mestre." });
+    const emp = one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(req.params.id), eid(req)]);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const userId = req.body?.userId ? Number(req.body.userId) : null;
+    if (userId) {
+      const u = one("SELECT id,username,role FROM users WHERE id=? AND enterprise_id=?", [userId, eid(req)]);
+      if (!u || String(u.role || "").toLowerCase() === "owner" || String(u.username).toLowerCase() === "skelletu")
+        return res.status(400).json({ message: "Conta subordinada inválida para vínculo." });
+      const other = one("SELECT id FROM employees WHERE user_id=? AND id<>?", [userId, emp.id]);
+      if (other) return res.status(409).json({ message: "Esta conta já está vinculada a outro funcionário." });
+    }
+    localSqlite.run("UPDATE employees SET user_id=?,updated_at=? WHERE id=?", [userId, Date.now(), emp.id]);
+    syncCreditCustomer(one("SELECT * FROM employees WHERE id=?", [emp.id]));
+    const auditId = audit(req, emp.id, "employee.linked_account", { linked: Boolean(userId) });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
+  });
+  // Conclusão da cadeia: só fecha com todas as etapas registradinhas.
+  app.post("/api/employees/:id/onboarding/complete", async (req, res) => {
+    if (!auth(req, res)) return;
+    if (!master(req)) return res.status(403).json({ message: "Acesso exclusivo da Conta Mestre." });
+    const emp = one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(req.params.id), eid(req)]);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    syncCreditCustomer(emp);
+    const fresh = one("SELECT * FROM employees WHERE id=?", [emp.id]);
+    const ob = onboarding(fresh);
+    if (!ob.complete) {
+      const names: Record<string, string> = { personal: "dados pessoais", payment: "pagamento/valor", photo: "foto de referência", pin: "PIN", fingerprint: "digital", linkCredit: "vínculo e crédito" };
+      const missing = Object.entries(ob.steps).filter(([, v]) => !v).map(([k]) => names[k]);
+      return res.status(409).json({ message: `Cadastro incompleto. Falta: ${missing.join(", ")}.`, code: "ONBOARDING_INCOMPLETE", onboarding: ob });
+    }
+    localSqlite.run("UPDATE employees SET registration_completed_at=?,onboarding_step=7,onboarding_draft=NULL,updated_at=? WHERE id=?",
+      [Date.now(), Date.now(), emp.id]);
+    const auditId = audit(req, emp.id, "employee.registration_completed", { fingerprintSkipped: ob.fingerprintSkipped });
     try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
     res.json({ employee: dashboard(one("SELECT * FROM employees WHERE id=?", [emp.id])) });
   });
@@ -638,6 +726,7 @@ export function registerEmployeeRoutes(app: Express) {
         "INSERT INTO employee_webauthn_credentials(enterprise_id,employee_id,credential_id,public_key,sign_count,transports,created_by,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(credential_id) DO UPDATE SET employee_id=excluded.employee_id,public_key=excluded.public_key",
         [eid(req), emp.id, credentialId, JSON.stringify(jwk), authData.readUInt32BE(33),
          Array.isArray(req.body?.transports) ? req.body.transports.join(",") : null, uid(req), Date.now()]);
+      localSqlite.run("UPDATE employees SET fingerprint_skipped_at=NULL,fingerprint_skip_reason=NULL,updated_at=? WHERE id=?", [Date.now(), emp.id]);
       const auditId = audit(req, emp.id, "employee.fingerprint_enrolled", {});
       try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
       res.json({ ok: true, fingerprintEnrolled: true });

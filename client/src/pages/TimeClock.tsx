@@ -20,16 +20,16 @@ const errMsg = (e: Error) => { let m = e.message; try { m = JSON.parse(m.replace
 
 // Digital (WebAuthn) no aparelho mestre: onde houver sensor, a batida é
 // digital + PIN + foto; sem sensor (notebook/tablet), PIN + foto seguem.
-const b64uToBuf = (v: string) => Uint8Array.from(atob(v.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)).buffer;
-const bufToB64u = (b: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-async function sensorAvailable(): Promise<boolean> {
+export const b64uToBuf = (v: string) => Uint8Array.from(atob(v.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)).buffer;
+export const bufToB64u = (b: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export async function sensorAvailable(): Promise<boolean> {
   try {
     return Boolean((window as any).PublicKeyCredential &&
       await (window as any).PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable?.());
   } catch { return false; }
 }
 
-function useCamera() {
+export function useCamera() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [on, setOn] = useState(false);
