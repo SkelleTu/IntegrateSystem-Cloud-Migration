@@ -37,14 +37,19 @@ function ProfileForm({ employee, master, onSaved }: any) {
       addressNumber: employee.addressNumber || "", complement: employee.complement || "",
       neighborhood: employee.neighborhood || "", city: employee.city || "", state: employee.state || "",
       zipCode: employee.zipCode || "", phone: employee.phone || "", email: employee.email || "",
-      salary: employee.salary || "", creditPct: employee.creditPct ?? 30, closingDay: employee.closingDay ?? 25,
+      salary: employee.fixedSalary ?? employee.salary ?? "", creditPct: employee.creditPct ?? 30, closingDay: employee.closingDay ?? 25,
+      payMode: employee.payMode || "hourly", hourlyRate: employee.hourlyRate || "", dailyRate: employee.dailyRate || "",
+      toleranceMinutes: employee.toleranceMinutes ?? 15, expectedStart: employee.expectedStart || "", expectedEnd: employee.expectedEnd || "",
     });
   }, [employee.id]);
   const save = useMutation({
     mutationFn: async () => {
       const body: any = { ...form };
-      if (!master) { delete body.salary; delete body.creditPct; delete body.closingDay; }
-      else { body.salary = Number(String(form.salary).replace(",", ".")) || 0; body.creditPct = Number(form.creditPct); body.closingDay = Number(form.closingDay); }
+      if (!master) { for (const k of ["salary","creditPct","closingDay","payMode","hourlyRate","dailyRate","toleranceMinutes","expectedStart","expectedEnd"]) delete body[k]; }
+      else { body.salary = Number(String(form.salary).replace(",", ".")) || 0; body.creditPct = Number(form.creditPct); body.closingDay = Number(form.closingDay);
+        body.hourlyRate = Number(String(form.hourlyRate).replace(",", ".")) || 0;
+        body.dailyRate = Number(String(form.dailyRate).replace(",", ".")) || 0;
+        body.toleranceMinutes = Number(form.toleranceMinutes); }
       const r = await apiRequest("PUT", master ? `/api/employees/${employee.id}` : "/api/employees/me", body);
       return r.json();
     },
@@ -71,6 +76,23 @@ function ProfileForm({ employee, master, onSaved }: any) {
             <Input value={form.salary} inputMode="decimal" onChange={(e) => setForm({ ...form, salary: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
           <div><Label className="text-white/60 text-xs">Crédito mensal (% do salário)</Label>
             <Input value={form.creditPct} inputMode="decimal" onChange={(e) => setForm({ ...form, creditPct: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
+          <div><Label className="text-white/60 text-xs">Forma de pagamento (freelancer)</Label>
+            <select value={form.payMode} onChange={(e) => setForm({ ...form, payMode: e.target.value })}
+              className="w-full h-10 rounded-md bg-white/5 border border-white/10 text-white px-2">
+              <option value="hourly">Por hora trabalhada (ponto)</option>
+              <option value="daily">Por dia trabalhado (ponto)</option>
+              <option value="monthly">Salário mensal fixo</option>
+            </select></div>
+          <div><Label className="text-white/60 text-xs">Valor da hora (R$)</Label>
+            <Input value={form.hourlyRate} inputMode="decimal" onChange={(e) => setForm({ ...form, hourlyRate: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
+          <div><Label className="text-white/60 text-xs">Valor da diária (R$)</Label>
+            <Input value={form.dailyRate} inputMode="decimal" onChange={(e) => setForm({ ...form, dailyRate: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
+          <div><Label className="text-white/60 text-xs">Tolerância do ponto (minutos)</Label>
+            <Input value={form.toleranceMinutes} inputMode="numeric" onChange={(e) => setForm({ ...form, toleranceMinutes: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
+          <div><Label className="text-white/60 text-xs">Horário combinado — entrada</Label>
+            <Input value={form.expectedStart} type="time" onChange={(e) => setForm({ ...form, expectedStart: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
+          <div><Label className="text-white/60 text-xs">Horário combinado — saída</Label>
+            <Input value={form.expectedEnd} type="time" onChange={(e) => setForm({ ...form, expectedEnd: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
           <div><Label className="text-white/60 text-xs">Dia de fechamento (desconto no salário)</Label>
             <Input value={form.closingDay} inputMode="numeric" onChange={(e) => setForm({ ...form, closingDay: e.target.value })} className="bg-white/5 border-white/10 text-white" /></div>
         </>}
@@ -117,7 +139,8 @@ function EmployeeDashboard({ employee, master, onChanged }: any) {
       Complete nome completo, CPF e endereço para usar o crédito mensal. No caixa, a compra é lançada pelo seu CPF.
     </div>}
     <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-      <Stat title="Salário" value={brl(employee.salary)} Icon={Wallet} />
+      <Stat title={employee.payMode === "monthly" ? "Salário" : "Salário apurado (ponto)"} value={brl(employee.salary)} Icon={Wallet} />
+      <Stat title="Horas / dias no mês" value={`${employee.timeClock?.totalHours ?? 0}h • ${employee.timeClock?.daysWorked ?? 0}d`} Icon={CalendarClock} />
       <Stat title={`Crédito mensal (${employee.creditPct}%)`} value={brl(employee.creditLimit)} Icon={CreditCard} />
       <Stat title="Em aberto" value={brl(employee.openDebt)} Icon={PiggyBank} />
       <Stat title="Disponível" value={brl(employee.available)} Icon={CreditCard} />

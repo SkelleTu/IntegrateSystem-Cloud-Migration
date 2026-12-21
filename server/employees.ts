@@ -9,6 +9,7 @@
 // Durabilidade igual contas/caixa: write-through Neon antes de responder +
 // checkpoint Drive; CPF nunca vai para log/chat, só fica no sistema.
 import type { Express, Request } from "express";
+import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { queueDurableRow, flushDurableRows } from "./durability.js";
 import { requestDurableCheckpoint } from "./googleDriveBackup.js";
@@ -39,8 +40,24 @@ function ensure() {
   localSqlite.exec(
     "CREATE TABLE IF NOT EXISTS employees(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,user_id INTEGER UNIQUE,credit_customer_id INTEGER,full_name TEXT,cpf TEXT,address TEXT,address_number TEXT,complement TEXT,neighborhood TEXT,city TEXT,state TEXT,zip_code TEXT,phone TEXT,email TEXT,salary_cents INTEGER NOT NULL DEFAULT 0,credit_pct REAL NOT NULL DEFAULT 30,closing_day INTEGER NOT NULL DEFAULT 25,active INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);" +
     "CREATE TABLE IF NOT EXISTS employee_payroll_deductions(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,purchase_id INTEGER UNIQUE,sale_id INTEGER,description TEXT NOT NULL,amount_cents INTEGER NOT NULL,competence TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'open',source TEXT NOT NULL DEFAULT 'caixa',actor_user_id INTEGER,created_at INTEGER NOT NULL DEFAULT 0,settled_at INTEGER);" +
-    "CREATE TABLE IF NOT EXISTS employee_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER,actor_user_id INTEGER,action TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}',created_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS employee_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER,actor_user_id INTEGER,action TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}',created_at INTEGER NOT NULL DEFAULT 0);" +
+    // Ponto do funcionário freelancer (21/12/2026): batidas entrada/saída
+    // no aparelho mestre com foto de presença + prova de vida (piscar) +
+    // PIN; cadastro de referência com consentimento, apagável pelo master.
+    // Nenhum template biométrico é gerado/guardado: só a foto de presença
+    // para conferência visual do master e auditoria de cada batida.
+    "CREATE TABLE IF NOT EXISTS employee_time_punches(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,type TEXT NOT NULL,punched_at INTEGER NOT NULL,method TEXT NOT NULL DEFAULT 'camera_pin',photo_data TEXT,liveness_blinks INTEGER,actor_user_id INTEGER,status TEXT NOT NULL DEFAULT 'confirmed',note TEXT,created_at INTEGER NOT NULL DEFAULT 0);" +
+    "CREATE TABLE IF NOT EXISTS employee_face_enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL UNIQUE,photo_data TEXT NOT NULL,consent_at INTEGER NOT NULL,consent_version TEXT NOT NULL DEFAULT 'v1',created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0)",
   );
+  const cols = rows("PRAGMA table_info(employees)").map((c: any) => c.name);
+  const add = (name: string, ddl: string) => { if (!cols.includes(name)) localSqlite.exec(`ALTER TABLE employees ADD COLUMN ${ddl}`); };
+  add("pay_mode", "pay_mode TEXT NOT NULL DEFAULT 'hourly'");
+  add("hourly_rate_cents", "hourly_rate_cents INTEGER NOT NULL DEFAULT 0");
+  add("daily_rate_cents", "daily_rate_cents INTEGER NOT NULL DEFAULT 0");
+  add("tolerance_minutes", "tolerance_minutes INTEGER NOT NULL DEFAULT 15");
+  add("expected_start", "expected_start TEXT");
+  add("expected_end", "expected_end TEXT");
+  add("pin_hash", "pin_hash TEXT");
 }
 function rows(sql: string, params: any[] = []): any[] {
   const q = localSqlite.exec(sql, params);
@@ -60,6 +77,10 @@ async function confirmDurable(employeeId: number, auditId = 0) {
   if (emp?.credit_customer_id) queueDurableRow("credit_internal_customers", Number(emp.credit_customer_id));
   for (const d of rows("SELECT id FROM employee_payroll_deductions WHERE employee_id=?", [employeeId]))
     queueDurableRow("employee_payroll_deductions", Number(d.id));
+  for (const d of rows("SELECT id FROM employee_time_punches WHERE employee_id=? ORDER BY id DESC LIMIT 50", [employeeId]))
+    queueDurableRow("employee_time_punches", Number(d.id));
+  const enr = one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [employeeId]);
+  if (enr) queueDurableRow("employee_face_enrollments", Number(enr.id));
   await flushDurableRows();
   requestDurableCheckpoint("employees");
   persistLocalSqlite();
@@ -78,11 +99,96 @@ function competenceFor(ts: number, closingDay: number): string {
 }
 const currentCompetence = (closingDay: number) => competenceFor(Date.now(), closingDay);
 
+
+// ===== Ponto freelancer: horas/dias reais -> salário da competência =====
+// Tolerância (default 15 min, configurável): com horário combinado, chegar
+// até 15 min atrasado ou sair até 15 min cedo não penaliza; chegar até 15
+// min cedo ou ficar até 15 min a mais não paga além do combinado. Sem
+// horário combinado, o dia é arredondado ao bloco de tolerância mais
+// próximo. Sem batida no dia = sem salário do dia, sem crédito.
+const spParts = (ts: number) => {
+  const f = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const o: any = {}; for (const x of f.formatToParts(new Date(ts))) o[x.type] = x.value;
+  return { date: `${o.year}-${o.month}-${o.day}`, minutes: (Number(o.hour) % 24) * 60 + Number(o.minute) };
+};
+const hm = (v: any) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(v || "")); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+
+export function payableMinutes(emp: any, inTs: number, outTs: number): number {
+  const tol = Math.max(0, Number(emp.tolerance_minutes ?? 15));
+  const worked = Math.max(0, Math.round((outTs - inTs) / 60000));
+  const es = hm(emp.expected_start), ee = hm(emp.expected_end);
+  if (es === null || ee === null || ee <= es) {
+    if (!tol) return worked;
+    return Math.round(worked / tol) * tol;
+  }
+  let start = spParts(inTs).minutes, end = spParts(outTs).minutes;
+  if (end < start) end += 24 * 60;
+  if (start > es && start - es <= tol) start = es;       // atraso dentro da tolerância
+  if (start < es && es - start <= tol) start = es;       // cedo dentro da tolerância não soma
+  if (end < ee && ee - end <= tol) end = ee;             // saída cedo dentro da tolerância
+  if (end > ee && end - ee <= tol) end = ee;             // extra dentro da tolerância não soma
+  return Math.max(0, end - start);
+}
+
+function competenceRange(closingDay: number, comp?: string) {
+  const c = comp || currentCompetence(closingDay);
+  const [y, m] = c.split("-").map(Number);
+  const end = new Date(Date.UTC(y, m - 1, closingDay, 23, 59, 59)).getTime() + 3 * 3600e3;
+  const start = new Date(Date.UTC(m === 1 ? y - 1 : y, m === 1 ? 11 : m - 2, closingDay, 0, 0, 0)).getTime() + 3 * 3600e3 + 86400e3;
+  return { competence: c, start, end };
+}
+
+function timeSummary(emp: any, comp?: string) {
+  const { competence, start, end } = competenceRange(Number(emp.closing_day || 25), comp);
+  const punches = rows(
+    "SELECT id,type,punched_at,method,status,note,liveness_blinks,actor_user_id,created_at FROM employee_time_punches WHERE employee_id=? AND status='confirmed' AND punched_at>=? AND punched_at<=? ORDER BY punched_at,id",
+    [emp.id, start, end]);
+  const days = new Map<string, any>();
+  let openIn: any = null, totalMinutes = 0;
+  for (const p of punches) {
+    const d = spParts(Number(p.punched_at)).date;
+    if (!days.has(d)) days.set(d, { date: d, punches: [], minutes: 0, worked: false });
+    days.get(d).punches.push({ id: p.id, type: p.type, at: Number(p.punched_at), method: p.method });
+    if (p.type === "in") openIn = p;
+    else if (p.type === "out" && openIn) {
+      const mins = payableMinutes(emp, Number(openIn.punched_at), Number(p.punched_at));
+      const day = days.get(spParts(Number(openIn.punched_at)).date);
+      day.minutes += mins; day.worked = true; totalMinutes += mins; openIn = null;
+    }
+  }
+  const daysWorked = [...days.values()].filter((d: any) => d.worked).length;
+  const mode = String(emp.pay_mode || "hourly");
+  const accruedCents = mode === "monthly" ? Number(emp.salary_cents || 0)
+    : mode === "daily" ? daysWorked * Number(emp.daily_rate_cents || 0)
+    : Math.round(totalMinutes / 60 * Number(emp.hourly_rate_cents || 0));
+  const last = rows("SELECT id,type,punched_at FROM employee_time_punches WHERE employee_id=? AND status='confirmed' ORDER BY punched_at DESC,id DESC LIMIT 1", [emp.id])[0] || null;
+  return {
+    competence, payMode: mode, toleranceMinutes: Number(emp.tolerance_minutes ?? 15),
+    expectedStart: emp.expected_start || null, expectedEnd: emp.expected_end || null,
+    hourlyRate: money(emp.hourly_rate_cents), dailyRate: money(emp.daily_rate_cents),
+    totalMinutes, totalHours: Math.round(totalMinutes / 60 * 100) / 100,
+    daysWorked, accruedSalary: money(accruedCents), accruedCents,
+    openShift: Boolean(openIn), lastPunch: last ? { type: last.type, at: Number(last.punched_at) } : null,
+    days: [...days.values()].sort((a: any, b: any) => a.date.localeCompare(b.date)),
+  };
+}
+const effectiveSalaryCents = (emp: any) => timeSummary(emp).accruedCents;
+
+const pinHash = (pin: string) => { const salt = randomBytes(16).toString("hex"); return `${salt}:${scryptSync(pin, salt, 32).toString("hex")}`; };
+function pinOk(emp: any, pin: any) {
+  const stored = String(emp.pin_hash || ""); if (!stored.includes(":")) return false;
+  const [salt, hash] = stored.split(":");
+  const calc = scryptSync(String(pin || ""), salt, 32);
+  const orig = Buffer.from(hash, "hex");
+  return calc.length === orig.length && timingSafeEqual(calc, orig);
+}
+const validPhoto = (v: any) => typeof v === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(v) && v.length < 400000;
+
 // Vincula/cria o cliente de crédito interno do funcionário pelo CPF e
 // sincroniza o limite mensal = salário × percentual.
 function syncCreditCustomer(emp: any): number | null {
   if (!emp.cpf) return emp.credit_customer_id ? Number(emp.credit_customer_id) : null;
-  const limit = Math.round(Number(emp.salary_cents || 0) * Number(emp.credit_pct || 30) / 100);
+  const limit = Math.round(effectiveSalaryCents(emp) * Number(emp.credit_pct || 30) / 100);
   let cust = emp.credit_customer_id
     ? one("SELECT id FROM credit_internal_customers WHERE id=? AND enterprise_id=?", [emp.credit_customer_id, emp.enterprise_id])
     : null;
@@ -161,7 +267,8 @@ function dashboard(emp: any) {
   syncCreditCustomer(emp);
   emp = one("SELECT * FROM employees WHERE id=?", [emp.id]) || emp;
   syncDeductions(emp);
-  const limit = Math.round(Number(emp.salary_cents || 0) * Number(emp.credit_pct || 30) / 100);
+  const time = timeSummary(emp);
+  const limit = Math.round(time.accruedCents * Number(emp.credit_pct || 30) / 100);
   const openDebt = emp.credit_customer_id ? Number(one(
     "SELECT COALESCE(SUM(amount_cents-paid_cents),0) s FROM credit_internal_purchases WHERE enterprise_id=? AND customer_id=? AND status NOT IN ('paid','cancelled')",
     [emp.enterprise_id, emp.credit_customer_id])?.s || 0) : 0;
@@ -178,12 +285,19 @@ function dashboard(emp: any) {
     fullName: emp.full_name, cpf: emp.cpf, address: emp.address, addressNumber: emp.address_number,
     complement: emp.complement, neighborhood: emp.neighborhood, city: emp.city, state: emp.state,
     zipCode: emp.zip_code, phone: emp.phone, email: emp.email,
-    salary: money(emp.salary_cents), creditPct: Number(emp.credit_pct || 30),
+    salary: money(time.accruedCents), fixedSalary: money(emp.salary_cents),
+    payMode: time.payMode, hourlyRate: time.hourlyRate, dailyRate: time.dailyRate,
+    toleranceMinutes: time.toleranceMinutes, expectedStart: time.expectedStart, expectedEnd: time.expectedEnd,
+    timeClock: { totalMinutes: time.totalMinutes, totalHours: time.totalHours, daysWorked: time.daysWorked,
+      openShift: time.openShift, lastPunch: time.lastPunch, days: time.days },
+    faceEnrolled: Boolean(one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id])),
+    pinSet: Boolean(emp.pin_hash),
+    creditPct: Number(emp.credit_pct || 30),
     closingDay: Number(emp.closing_day || 25), active: Number(emp.active) === 1,
     creditLimit: money(limit), openDebt: money(openDebt),
     available: money(Math.max(0, limit - openDebt)),
     competence: comp, competenceTotal: money(competenceTotal),
-    salaryAfterDeductions: money(Math.max(0, Number(emp.salary_cents || 0) - competenceTotal)),
+    salaryAfterDeductions: money(Math.max(0, time.accruedCents - competenceTotal)),
     profileComplete: Boolean(emp.full_name && emp.cpf && emp.address),
     deductions,
   };
@@ -214,6 +328,12 @@ function applyMasterFields(emp: any, b: any) {
   if (b.creditPct !== undefined) { sets.push("credit_pct=?"); params.push(Math.min(100, Math.max(0, Number(b.creditPct) || 0))); }
   if (b.closingDay !== undefined) { sets.push("closing_day=?"); params.push(Math.min(28, Math.max(1, Math.round(Number(b.closingDay) || 25)))); }
   if (b.active !== undefined) { sets.push("active=?"); params.push(b.active ? 1 : 0); }
+  if (b.payMode !== undefined && ["hourly", "daily", "monthly"].includes(b.payMode)) { sets.push("pay_mode=?"); params.push(b.payMode); }
+  if (b.hourlyRate !== undefined) { sets.push("hourly_rate_cents=?"); params.push(cents(b.hourlyRate)); }
+  if (b.dailyRate !== undefined) { sets.push("daily_rate_cents=?"); params.push(cents(b.dailyRate)); }
+  if (b.toleranceMinutes !== undefined) { sets.push("tolerance_minutes=?"); params.push(Math.min(60, Math.max(0, Math.round(Number(b.toleranceMinutes) || 0)))); }
+  if (b.expectedStart !== undefined) { sets.push("expected_start=?"); params.push(hm(b.expectedStart) === null ? null : String(b.expectedStart)); }
+  if (b.expectedEnd !== undefined) { sets.push("expected_end=?"); params.push(hm(b.expectedEnd) === null ? null : String(b.expectedEnd)); }
   if (sets.length) localSqlite.run(`UPDATE employees SET ${sets.join(",")},updated_at=? WHERE id=?`, [...params, Date.now(), emp.id]);
 }
 
@@ -337,5 +457,152 @@ export function registerEmployeeRoutes(app: Express) {
     const auditId = audit(req, emp.id, "employee.payroll_settled", { competence: comp, totalCents: total, count: open.length });
     try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
     res.json({ settled: open.length, total: money(total), competence: comp, employee: dashboard(emp) });
+  });
+
+  // ===== Ponto no aparelho mestre (padaria) =====
+  const masterOnly = (req: Request, res: any) => {
+    if (!auth(req, res)) return false;
+    if (!master(req)) { res.status(403).json({ message: "Ponto é batido no aparelho da Conta Mestre." }); return false; }
+    return true;
+  };
+  const empById = (req: Request, id: any) =>
+    one("SELECT * FROM employees WHERE id=? AND enterprise_id=?", [Number(id), eid(req)]);
+
+  app.get("/api/employees/timeclock/board", (req, res) => {
+    if (!masterOnly(req, res)) return;
+    ensureLinkedEmployees(eid(req));
+    const list = rows("SELECT * FROM employees WHERE enterprise_id=? AND active=1 ORDER BY full_name,id", [eid(req)])
+      .map((e: any) => {
+        const t = timeSummary(e);
+        const enr = one("SELECT photo_data,consent_at FROM employee_face_enrollments WHERE employee_id=?", [e.id]);
+        return { id: e.id, fullName: e.full_name, username: e.user_id ? one("SELECT username FROM users WHERE id=?", [e.user_id])?.username : null,
+          faceEnrolled: Boolean(enr), referencePhoto: enr?.photo_data || null, pinSet: Boolean(e.pin_hash),
+          openShift: t.openShift, lastPunch: t.lastPunch, totalHours: t.totalHours, daysWorked: t.daysWorked,
+          accruedSalary: t.accruedSalary, toleranceMinutes: t.toleranceMinutes };
+      });
+    res.json({ employees: list, now: Date.now() });
+  });
+
+  // Cadastro de referência (foto) com consentimento registrado; master apaga.
+  app.post("/api/employees/:id/face-enroll", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    if (req.body?.consent !== true) return res.status(400).json({ message: "Registre o consentimento do funcionário para guardar a foto de referência." });
+    if (!validPhoto(req.body?.photo)) return res.status(400).json({ message: "Foto inválida: capture pela câmera." });
+    const now = Date.now();
+    localSqlite.run(
+      "INSERT INTO employee_face_enrollments(enterprise_id,employee_id,photo_data,consent_at,consent_version,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(employee_id) DO UPDATE SET photo_data=excluded.photo_data,consent_at=excluded.consent_at,updated_at=excluded.updated_at",
+      [eid(req), emp.id, req.body.photo, now, "v1", uid(req), now, now]);
+    const auditId = audit(req, emp.id, "employee.face_enrolled", { consentVersion: "v1" });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true, faceEnrolled: true });
+  });
+  app.delete("/api/employees/:id/face-enroll", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const enr = one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id]);
+    localSqlite.run("DELETE FROM employee_face_enrollments WHERE employee_id=?", [emp.id]);
+    if (enr) queueDurableRow("employee_face_enrollments", Number(enr.id));
+    const auditId = audit(req, emp.id, "employee.face_enrollment_deleted", {});
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true, faceEnrolled: false });
+  });
+
+  // PIN do funcionário (master define; funcionário troca com o atual).
+  app.post("/api/employees/:id/pin", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const pin = String(req.body?.pin || "");
+    if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ message: "PIN deve ter de 4 a 6 dígitos." });
+    localSqlite.run("UPDATE employees SET pin_hash=?,updated_at=? WHERE id=?", [pinHash(pin), Date.now(), emp.id]);
+    const auditId = audit(req, emp.id, "employee.pin_set", {});
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true, pinSet: true });
+  });
+
+  // Batida: câmera (foto de presença + piscar) + PIN, na sessão mestre.
+  // Fallback sem câmera: só com aprovação do master e motivo, auditado.
+  app.post("/api/employees/timeclock/punch", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.body?.employeeId);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    if (!emp.pin_hash) return res.status(409).json({ message: "Defina o PIN do funcionário antes de bater o ponto.", code: "PIN_NOT_SET" });
+    if (!pinOk(emp, req.body?.pin)) {
+      audit(req, emp.id, "employee.punch_pin_rejected", {});
+      return res.status(403).json({ message: "PIN incorreto.", code: "PIN_INVALID" });
+    }
+    const fallback = req.body?.fallback === true;
+    if (fallback) {
+      if (!txt(req.body?.reason, 200)) return res.status(400).json({ message: "Informe o motivo do ponto sem câmera." });
+    } else {
+      if (!one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id]))
+        return res.status(409).json({ message: "Cadastre a foto de referência do funcionário primeiro.", code: "FACE_NOT_ENROLLED" });
+      if (!validPhoto(req.body?.photo)) return res.status(400).json({ message: "Capture a foto de presença pela câmera." });
+      if (Number(req.body?.blinks || 0) < 1)
+        return res.status(400).json({ message: "Prova de vida: pisque olhando para a câmera.", code: "LIVENESS_REQUIRED" });
+    }
+    const last = rows("SELECT type,punched_at FROM employee_time_punches WHERE employee_id=? AND status='confirmed' ORDER BY punched_at DESC,id DESC LIMIT 1", [emp.id])[0];
+    const now = Date.now();
+    if (last && now - Number(last.punched_at) < 2 * 60000)
+      return res.status(409).json({ message: "Ponto já registrado há menos de 2 minutos." });
+    const type = last?.type === "in" ? "out" : "in";
+    localSqlite.run(
+      "INSERT INTO employee_time_punches(enterprise_id,employee_id,type,punched_at,method,photo_data,liveness_blinks,actor_user_id,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      [eid(req), emp.id, type, now, fallback ? "pin_master_fallback" : "camera_pin",
+       fallback ? null : req.body.photo, fallback ? null : Number(req.body.blinks), uid(req),
+       "confirmed", fallback ? txt(req.body.reason, 200) : null, now]);
+    const punchId = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0]);
+    syncCreditCustomer(emp);
+    const auditId = audit(req, emp.id, "employee.punch", { punchId, type, method: fallback ? "pin_master_fallback" : "camera_pin" });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    const t = timeSummary(emp);
+    res.status(201).json({ punch: { id: punchId, type, at: now }, employeeName: emp.full_name,
+      totalHours: t.totalHours, daysWorked: t.daysWorked, accruedSalary: t.accruedSalary, openShift: t.openShift });
+  });
+
+  // Correção manual do master (auditada) e anulação de batida.
+  app.post("/api/employees/:id/timeclock/manual", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const type = req.body?.type === "out" ? "out" : "in";
+    const at = Number(req.body?.at || Date.now());
+    if (!Number.isFinite(at) || at > Date.now() + 60000) return res.status(400).json({ message: "Horário inválido." });
+    localSqlite.run(
+      "INSERT INTO employee_time_punches(enterprise_id,employee_id,type,punched_at,method,actor_user_id,status,note,created_at) VALUES(?,?,?,?,?,?,?,?)",
+      [eid(req), emp.id, type, at, "master_manual", uid(req), "confirmed", txt(req.body?.note, 200), Date.now()]);
+    const punchId = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0]);
+    syncCreditCustomer(emp);
+    const auditId = audit(req, emp.id, "employee.punch_manual", { punchId, type, at });
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.status(201).json({ ok: true, timeClock: timeSummary(emp) });
+  });
+  app.post("/api/employees/timeclock/punches/:punchId/void", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const punch = one("SELECT * FROM employee_time_punches WHERE id=? AND enterprise_id=?", [Number(req.params.punchId), eid(req)]);
+    if (!punch) return res.status(404).json({ message: "Batida não encontrada." });
+    localSqlite.run("UPDATE employee_time_punches SET status='void' WHERE id=?", [punch.id]);
+    queueDurableRow("employee_time_punches", Number(punch.id));
+    const auditId = audit(req, punch.employee_id, "employee.punch_voided", { punchId: punch.id });
+    try { await confirmDurable(punch.employee_id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true });
+  });
+
+  // Funcionário vê só as próprias horas; master vê as de cada um.
+  app.get("/api/employees/me/timeclock", (req, res) => {
+    if (!auth(req, res)) return;
+    if (master(req)) return res.json({ master: true });
+    const emp = ensureOwnEmployee(req);
+    if (!emp) return res.status(404).json({ message: "Funcionário não vinculado." });
+    res.json({ timeClock: timeSummary(emp, txt(req.query?.competence, 7) || undefined) });
+  });
+  app.get("/api/employees/:id/timeclock", (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    res.json({ timeClock: timeSummary(emp, txt(req.query?.competence, 7) || undefined) });
   });
 }
