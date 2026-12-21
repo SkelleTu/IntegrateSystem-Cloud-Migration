@@ -60,6 +60,7 @@ const Reports = lazy(() => import("@/pages/Reports"));
 const Inventory = lazy(() => import("@/pages/Inventory"));
 const ClientCart = lazy(() => import("@/pages/ClientCart"));
 const TimeClock = lazy(() => import("@/pages/TimeClock"));
+const Funcionarios = lazy(() => import("@/pages/Funcionarios"));
 import FiscalConfig from "@/pages/fiscal/FiscalConfig";
 const LabelSystem = lazy(() => import("@/pages/LabelSystem"));
 import MasterControl from "./pages/MasterControl";
@@ -201,6 +202,7 @@ function Router() {
             <Route path="/menu" component={DigitalMenu} />
             <Route path="/barber-queue" component={BarberQueue} />
             <Route path="/ponto" component={TimeClock} />
+            <Route path="/funcionarios" component={Funcionarios} />
             <Route path="/caixa" component={Cashier} />
             <Route path="/caixa/fechar" component={CashierClose} />
             <Route path="/financeiro" component={Financeiro} />

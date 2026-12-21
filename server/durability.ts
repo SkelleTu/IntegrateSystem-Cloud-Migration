@@ -28,6 +28,11 @@ export const DURABLE_TABLES = new Set([
   // persistLocalSqlite() é no-op em produção; sem write-through, conta criada
   // sumia se a instância morresse antes do checkpoint Drive de 5 min.
   "users","aura_account_controls","aura_account_audit",
+  // Funcionários + crédito mensal (21/12/2026): funcionário, descontos de
+  // folha, auditoria e o crédito interno que o sustenta, write-through igual.
+  "employees","employee_payroll_deductions","employee_audit",
+  "credit_internal_customers","credit_internal_purchases",
+  "credit_internal_payments","credit_internal_authorizations","credit_internal_audit",
 ]);
 const DURABLE_PK: Record<string, string> = { aura_account_controls: "user_id" };
 const revision = () => process.env.K_REVISION || process.env.AURA_REVISION || "local";

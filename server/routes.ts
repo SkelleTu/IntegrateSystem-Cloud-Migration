@@ -194,6 +194,7 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   if (p.startsWith("/api/fiscal")) return "fiscal";
   if (p.startsWith("/api/print/")) return null; // auth + permissão na rota
   if (p.startsWith("/api/labels")) return "labels";
+  if (p.startsWith("/api/employees")) return null; // Funcionários: auth + escopo na rota (próprios dados; master vê todos)
   if (p.startsWith("/api/credit-internal/cashier")) return "cashier";
   if (p.startsWith("/api/credit-internal")) return "master";
   if (p === "/api/platform-state") return null; // estado do próprio usuário; auth na rota
