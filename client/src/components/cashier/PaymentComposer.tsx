@@ -119,7 +119,7 @@ export function PaymentComposer({ totalCents, payments, onChange, settings, onRe
 
   const methodButton = (m: PaymentMethod, icon: React.ReactNode) => (
     <Button key={m} variant="outline" disabled={remaining <= 0} onClick={() => openMethod(m)}
-      className="flex flex-col items-center justify-center h-14 gap-1 border-white/10 bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5 rounded-xl">
+      className="flex flex-col items-center justify-center h-11 gap-0.5 border-white/10 bg-zinc-900/50 text-white hover:border-primary/50 hover:bg-primary/5 rounded-xl">
       {icon}<span className="text-[8px] font-black uppercase italic">{METHOD_LABEL[m]}</span>
     </Button>
   );

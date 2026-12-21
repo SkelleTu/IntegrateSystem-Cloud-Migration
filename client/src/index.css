@@ -409,51 +409,58 @@
 .tour-spotlight-border {
   animation: tour-pulse 2s ease-in-out infinite;
 }
-/* Cashier responsive layout: portrait tablets must not force two full-height flex children into one viewport. */
+/* Caixa enquadrado na tela (Victor 21/12/2026): a interface inteira cabe
+   em 100dvh em qualquer dispositivo, SEM rolagem da página. Só as listas
+   internas rolam (produtos e itens do carrinho); cabeçalho, busca, total e
+   ações ficam sempre visíveis. Navbar fixa = 72px no topo, StatusBar = 32px
+   embaixo (padding do .cashier-layout). */
+.cashier-shell { height: 100dvh; }
 @media (max-width: 1023px) and (orientation: portrait) {
   .cashier-shell {
     position: fixed;
     inset: 0;
-    overflow-y: auto !important;
-    overflow-x: hidden !important;
-  }
-
-  .cashier-layout {
-    flex: none !important;
-    min-height: auto !important;
-    height: auto !important;
-    overflow: visible !important;
-    padding-top: 64px !important;
-  }
-
-  .cashier-products {
-    flex: none !important;
-    min-height: 0 !important;
-    height: 54vh !important;
+    height: 100dvh;
     overflow: hidden !important;
   }
-
+  .cashier-layout {
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden !important;
+  }
+  /* Produtos ocupam a fatia de cima e rolam por dentro */
+  .cashier-products {
+    flex: 1 1 40%;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: hidden !important;
+  }
+  /* Carrinho/pagamento ocupam o resto, também sem vazar da tela */
   .cashier-sidebar {
+    flex: 1 1 60%;
     width: 100% !important;
     height: auto !important;
     min-height: 0 !important;
-    flex: none !important;
     border-left: 0 !important;
-    border-top: 1px solid rgba(255,255,255,0.10);
   }
-
-  .cashier-sidebar > div {
+  .cashier-sidebar > div { flex: 1; min-height: 0 !important; }
+  .cashier-cart-list { flex: 1; min-height: 0; }
+}
+/* Celular deitado / tela baixa: lado a lado compacto, tudo visível */
+@media (max-width: 1023px) and (orientation: landscape) {
+  .cashier-shell { overflow: hidden !important; }
+  .cashier-layout { flex-direction: row; height: 100%; min-height: 0; overflow: hidden !important; }
+  .cashier-products { flex: 1 1 auto; min-width: 0; min-height: 0 !important; }
+  .cashier-sidebar {
+    flex: 0 0 340px;
+    width: 340px !important;
+    height: auto !important;
     min-height: 0 !important;
   }
+  .cashier-sidebar > div { flex: 1; min-height: 0 !important; }
+  .cashier-cart-list { flex: 1; min-height: 0; }
+  .cashier-search { padding: 8px !important; }
 }
-
-@media (max-width: 767px) and (orientation: portrait) {
-  .cashier-products {
-    height: 50vh !important;
-    padding: 12px !important;
-  }
-}
-
 
 /* Modo Desempenho: interrompe animações, pulsos, brilhos e efeitos caros em dispositivos móveis. */
 .aura-performance-mode *,
