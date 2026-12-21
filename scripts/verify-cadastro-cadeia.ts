@@ -40,7 +40,7 @@ check("funcionário só vê, sem mexer", page.includes("Meus dados (somente leit
 check("master ficha completa editável", page.includes("Ficha completa do funcionário"));
 
 const sw = read("client/public/sw.js");
-check("SW bump v15", sw.includes("aura-system-pwa-v15"));
+check("SW bump v17", sw.includes("aura-system-pwa-v17"));
 
 if (fails) { console.error(`${fails} falhas`); process.exit(1); }
 console.log("verify-cadastro-cadeia OK");

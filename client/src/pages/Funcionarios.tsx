@@ -97,13 +97,13 @@ function formFromEmployee(employee: any) {
   return { ...base, ...(employee?.onboarding?.draft || {}) };
 }
 
-function ProfileForm({ employee, master, onSaved }: any) {
+function ProfileForm({ employee, master, onSaved, saveUrl }: any) {
   const { toast } = useToast();
   const [form, setForm] = useState<any>({});
   useEffect(() => { setForm(formFromEmployee(employee)); }, [employee.id]);
   const save = useMutation({
     mutationFn: async () => {
-      const r = await apiRequest("PUT", `/api/employees/${employee.id}`, { ...form, ...paymentBody(form) });
+      const r = await apiRequest("PUT", saveUrl || `/api/employees/${employee.id}`, { ...form, ...paymentBody(form) });
       return r.json();
     },
     onSuccess: () => { toast({ title: "Dados salvos" }); onSaved(); },
@@ -290,7 +290,19 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
 
       {step === 1 && <PersonalFields form={form} setForm={setForm} />}
       {step === 2 && <div className="space-y-3"><PaymentFields form={form} setForm={setForm} />
-        <p className="text-xs text-white/40">Freelancer recebe pelas horas/dias reais do ponto. Tolerância de 15 min: atraso ou saída cedo dentro dela não penaliza; chegar cedo ou ficar a mais dentro dela não paga além do combinado.</p></div>}
+        <p className="text-xs text-white/40">Freelancer recebe pelas horas/dias reais do ponto. Tolerância de 15 min: atraso ou saída cedo dentro dela não penaliza; chegar cedo ou ficar a mais dentro dela não paga além do combinado.</p>
+        {emp?.id && <div>
+          <p className="text-sm text-white/70 mb-2">Calendário do funcionário, já no cadastro: marque as folgas negociadas
+            (só o dia, o dia da semana no mês ou o ano inteiro) e veja salário/crédito recalcularem na hora.</p>
+          <EmployeeCalendar employee={emp} editable onChanged={() => refreshEmp()}
+            beforeToggle={async () => {
+              if (paymentValid(form)) {
+                const r = await apiRequest("PUT", `/api/employees/${emp.id}`, paymentBody(form));
+                setEmp((await r.json()).employee);
+              }
+            }} />
+        </div>}
+      </div>}
       {step === 3 && <div className="space-y-3">
         {emp?.faceEnrolled
           ? <p className="text-sm text-emerald-300 flex items-center gap-2"><ScanFace className="w-4 h-4" />Foto de referência já cadastrada. Avance, ou recapture abaixo.</p>
@@ -358,7 +370,110 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
   </div>;
 }
 
-function EmployeeDashboard({ employee, master, onChanged, onContinue }: any) {
+const MONTH_NAMES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+const WEEKDAY_NAMES = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+
+// Calendário do funcionário (Victor, 21/12/2026 19:32): mês/ano inteiro,
+// master clica num dia e marca/desmarca folga — só o dia, o mesmo dia da
+// semana no mês ou no ano inteiro. Salário freelancer base 30 dias: dia
+// marcado conta, folga não; a contabilização muda na mesma tela, junto
+// com o crédito. Funcionário vê somente leitura (edita só com senha mestre).
+function EmployeeCalendar({ employee, editable, onChanged, beforeToggle }: any) {
+  const { toast } = useToast();
+  const now = new Date();
+  const [year, setYear] = useState(now.getFullYear());
+  const [month, setMonth] = useState(now.getMonth() + 1);
+  const [scope, setScope] = useState<"day" | "month" | "year">("day");
+  const qc = useQueryClient();
+  const q = useQuery<any>({
+    queryKey: ["employee-calendar", employee.id, year, month],
+    queryFn: async () => {
+      const r = await fetch(`/api/employees/${employee.id}/calendar?year=${year}&month=${month}`);
+      if (!r.ok) throw new Error("Falha ao carregar o calendário");
+      return r.json();
+    },
+    initialData: employee.calendar && employee.calendar.year === year && employee.calendar.month === month
+      ? { calendar: employee.calendar, editable } : undefined,
+  });
+  const cal = q.data?.calendar;
+  const toggle = useMutation({
+    mutationFn: async (date: string) => {
+      if (beforeToggle) await beforeToggle();
+      const r = await apiRequest("POST", `/api/employees/${employee.id}/calendar/toggle`, { date, scope });
+      return r.json();
+    },
+    onSuccess: (d: any) => {
+      qc.setQueryData(["employee-calendar", employee.id, year, month], { calendar: d.calendar, editable });
+      toast({ title: d.applied.status === "off" ? "Folga marcada" : "Dia trabalhado marcado",
+        description: `${d.applied.count} dia(s) • salário do mês ${brl(d.calendar.salary)} • crédito ${brl(d.calendar.creditLimit)}` });
+      onChanged?.();
+    },
+    onError: (e: Error) => toast({ title: "Não foi possível alterar o calendário", description: errMsg(e), variant: "destructive" }),
+  });
+  const move = (delta: number) => {
+    const d = new Date(year, month - 1 + delta, 1);
+    setYear(d.getFullYear()); setMonth(d.getMonth() + 1);
+  };
+  const firstWeekday = cal?.days?.[0]?.weekday ?? new Date(year, month - 1, 1).getDay();
+  const scopeBtn = (v: typeof scope, label: string) => <Button size="sm" variant="outline"
+    onClick={() => setScope(v)}
+    className={scope === v ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>{label}</Button>;
+  return <Card className="bg-white/[.03] border-white/10">
+    <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2">
+      <CalendarClock className="w-4 h-4 text-cyan-300" />Calendário do funcionário — salário base 30 dias
+      {!editable && <Badge className="text-white/50 border-white/20 bg-white/5">somente leitura</Badge>}
+    </CardTitle></CardHeader>
+    <CardContent className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => move(-1)}>‹</Button>
+        <b className="text-white min-w-[170px] text-center">{MONTH_NAMES[month - 1]} de {year}</b>
+        <Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => move(1)}>›</Button>
+        <Button size="sm" variant="outline" className="border-white/15 text-white"
+          onClick={() => { setYear(now.getFullYear()); setMonth(now.getMonth() + 1); }}>Este mês</Button>
+        {editable && <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+          <span className="text-xs text-white/40">Ao clicar, aplicar:</span>
+          {scopeBtn("day", "Só este dia")}
+          {scopeBtn("month", "Este dia da semana no mês")}
+          {scopeBtn("year", "Ano inteiro")}
+        </div>}
+      </div>
+      {editable && <p className="text-xs text-white/40">Clique num dia para marcar/desmarcar <b className="text-amber-300">folga</b>.
+        Dia marcado conta no salário, folga não conta — salário, crédito e desconto recalculam na hora, aqui mesmo.</p>}
+      {q.isLoading && !cal ? <p className="text-white/40 text-sm">Carregando calendário...</p> : cal && <>
+        <div className="grid grid-cols-7 gap-1.5">
+          {WEEKDAY_NAMES.map((w) => <div key={w} className="text-center text-[10px] font-black uppercase tracking-widest text-white/40 py-1">{w}</div>)}
+          {Array.from({ length: firstWeekday }).map((_, i) => <div key={`blank-${i}`} />)}
+          {cal.days.map((d: any) => {
+            const off = d.status === "off" && !d.hasPunch;
+            return <button key={d.date} type="button" disabled={!editable || toggle.isPending}
+              onClick={() => toggle.mutate(d.date)}
+              title={`${d.date.split("-").reverse().join("/")} • ${off ? "Folga" : "Trabalhado"} • ${brl(d.value)}${d.hasPunch ? ` • ponto ${Math.round(d.punchMinutes / 6) / 10}h` : ""}`}
+              className={`rounded-lg border p-1.5 min-h-[52px] text-left transition ${
+                off ? "border-amber-400/40 bg-amber-500/10 text-amber-200"
+                : "border-emerald-400/25 bg-emerald-500/[.07] text-emerald-100"} ${
+                d.isToday ? "ring-2 ring-cyan-300" : ""} ${editable ? "hover:brightness-150 cursor-pointer" : "cursor-default"}`}>
+              <div className="font-black text-sm leading-none">{d.day}</div>
+              <div className="text-[9px] font-black uppercase tracking-wide mt-1">{off ? "Folga" : "Trabalha"}</div>
+              {d.hasPunch && <div className="text-[9px] text-cyan-300">ponto {Math.round(d.punchMinutes / 6) / 10}h</div>}
+            </button>;
+          })}
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+          <Stat title="Dias trabalhados" value={`${cal.workedDays} / ${cal.baseDays}`} Icon={CalendarClock} />
+          <Stat title="Folgas no mês" value={cal.offDays} Icon={CalendarClock} />
+          <Stat title="Valor do dia" value={brl(cal.dayValue)} Icon={Wallet} />
+          <Stat title="Salário do mês" value={brl(cal.salary)} Icon={Wallet} />
+          <Stat title={`Crédito (${cal.creditPct}%)`} value={brl(cal.creditLimit)} Icon={CreditCard} />
+          <Stat title="Em aberto" value={brl(employee.openDebt)} Icon={PiggyBank} />
+        </div>
+        <p className="text-xs text-white/40">Base de 30 dias: salário do mês = dias marcados × valor do dia.
+          Dia com ponto completo paga as horas reais do ponto, mesmo se estava marcado folga — trabalhou, conta.</p>
+      </>}
+    </CardContent>
+  </Card>;
+}
+
+function EmployeeDashboard({ employee, master, onChanged, onContinue, editable }: any) {
   const { toast } = useToast();
   const settle = useMutation({
     mutationFn: async () => {
@@ -383,7 +498,7 @@ function EmployeeDashboard({ employee, master, onChanged, onContinue }: any) {
         : <span>Peça à Conta Mestre para completar.</span>}
     </div>}
     <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-      <Stat title={employee.payMode === "monthly" ? "Salário" : "Salário apurado (ponto)"} value={brl(employee.salary)} Icon={Wallet} />
+      <Stat title="Salário do mês (calendário)" value={brl(employee.salary)} Icon={Wallet} />
       <Stat title="Horas / dias no mês" value={`${employee.timeClock?.totalHours ?? 0}h • ${employee.timeClock?.daysWorked ?? 0}d`} Icon={CalendarClock} />
       <Stat title={`Crédito mensal (${employee.creditPct}%)`} value={brl(employee.creditLimit)} Icon={CreditCard} />
       <Stat title="Em aberto" value={brl(employee.openDebt)} Icon={PiggyBank} />
@@ -391,8 +506,10 @@ function EmployeeDashboard({ employee, master, onChanged, onContinue }: any) {
       <Stat title={`Desconto ${employee.competence}`} value={brl(employee.competenceTotal)} Icon={CalendarClock} />
       <Stat title="Salário após desconto" value={brl(employee.salaryAfterDeductions)} Icon={Wallet} />
     </div>
+    <EmployeeCalendar employee={employee} editable={Boolean(master || editable)} onChanged={onChanged} />
     <div className="grid lg:grid-cols-2 gap-4">
-      <ProfileForm employee={employee} master={master} onSaved={onChanged} />
+      <ProfileForm employee={employee} master={Boolean(master || editable)} onSaved={onChanged}
+        saveUrl={master ? undefined : "/api/employees/me"} />
       <div className="space-y-4">
         {master && <Card className="bg-white/[.03] border-white/10">
           <CardHeader><CardTitle className="text-sm text-white">Fechamento de folha</CardTitle></CardHeader>
@@ -429,6 +546,37 @@ export default function Funcionarios() {
     String((user as any)?.username || "").toLowerCase() === "skelletu";
   const [selected, setSelected] = useState<number | null>(null);
   const [wizard, setWizard] = useState<any>(null); // { employee: any|null }
+  // Edição na conta do funcionário só com a senha da Conta Mestre
+  // (21/12/2026 19:34): sem ela, perfil/calendário somente leitura.
+  const [editUntil, setEditUntil] = useState<number>(0);
+  const [askPassword, setAskPassword] = useState(false);
+  const [masterPassword, setMasterPassword] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
+  const { toast } = useToast();
+  const editing = editUntil > Date.now();
+  const unlockEdit = async () => {
+    try {
+      setUnlocking(true);
+      const r = await apiRequest("POST", "/api/auth/authorize-master", { masterPassword });
+      const d = await r.json();
+      setMasterPassword("");
+      const s = await apiRequest("POST", "/api/employees/me/edit-session", {});
+      const sd = await s.json();
+      setEditUntil(Number(sd.expiresAt || d.expiresAt || Date.now() + 5 * 60000));
+      setAskPassword(false);
+      toast({ title: "Edição liberada por 5 minutos", description: "Sessão de edição temporária registrada. Ao terminar, encerre a edição." });
+      qc.invalidateQueries({ queryKey: ["employees-me"] });
+    } catch (e: any) {
+      setMasterPassword("");
+      toast({ title: "Senha da Conta Mestre inválida", description: errMsg(e), variant: "destructive" });
+    } finally { setUnlocking(false); }
+  };
+  const endEdit = async () => {
+    try { await apiRequest("POST", "/api/employees/me/edit-session/end", {}); } catch {}
+    setEditUntil(0);
+    toast({ title: "Edição encerrada", description: "Perfil voltou a somente leitura." });
+    qc.invalidateQueries({ queryKey: ["employees-me"] });
+  };
   const me = useQuery<any>({
     queryKey: ["employees-me"], enabled: !!user && !isMaster,
     queryFn: async () => { const r = await fetch("/api/employees/me"); if (!r.ok) throw new Error("Falha"); return r.json(); },
@@ -451,6 +599,14 @@ export default function Funcionarios() {
       </div>
       {isMaster && <Button onClick={() => setWizard({ employee: null })} className="bg-cyan-400 text-black font-black uppercase tracking-widest">
         <Plus className="w-4 h-4 mr-2" />Cadastrar funcionário</Button>}
+      {!isMaster && (editing
+        ? <div className="flex items-center gap-2">
+            <Badge className="text-emerald-300 border-emerald-400/30 bg-emerald-500/10">
+              Edição liberada até {new Date(editUntil).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</Badge>
+            <Button onClick={endEdit} className="bg-amber-400 text-black font-black uppercase tracking-widest">Encerrar edição</Button>
+          </div>
+        : <Button onClick={() => setAskPassword(true)} className="bg-cyan-400 text-black font-black uppercase tracking-widest">
+            Editar perfil/funções</Button>)}
     </div>
     {!isMaster && <div role="alert" className="mb-6 rounded-3xl border-2 border-amber-400/70 bg-amber-400/10 p-5 md:p-7 shadow-[0_0_40px_rgba(251,191,36,.15)]">
       <div className="text-amber-300 text-xs md:text-sm font-black uppercase tracking-[.35em]">⚠ Aviso importante</div>
@@ -465,7 +621,7 @@ export default function Funcionarios() {
     {!isMaster && (me.isLoading
       ? <p className="text-white/40">Carregando...</p>
       : me.data?.employee
-        ? <EmployeeDashboard employee={me.data.employee} master={false} onChanged={() => qc.invalidateQueries({ queryKey: ["employees-me"] })} />
+        ? <EmployeeDashboard employee={me.data.employee} master={false} editable={editing} onChanged={() => qc.invalidateQueries({ queryKey: ["employees-me"] })} />
         : <p className="text-white/40">Conta não vinculada a um funcionário.</p>)}
     {isMaster && (list.isLoading
       ? <p className="text-white/40">Carregando...</p>
@@ -482,6 +638,30 @@ export default function Funcionarios() {
         {current && <EmployeeDashboard employee={current} master onChanged={refreshList}
           onContinue={() => setWizard({ employee: current })} />}
       </>)}
+    {askPassword && <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-2xl border border-cyan-400/20 bg-[#0a0f1a] p-6 text-white space-y-4">
+        <div>
+          <div className="text-[10px] font-black uppercase tracking-[.4em] text-cyan-400/60">Conta Mestre</div>
+          <h2 className="text-2xl font-black mt-1">Senha da Conta Mestre</h2>
+          <p className="text-sm text-white/50 mt-2">Editar perfil, funções e calendário do funcionário exige a senha da
+            Conta Mestre. Sem ela, é impossível editar — o perfil segue somente leitura. A liberação dura 5 minutos e fica registrada.</p>
+        </div>
+        <div>
+          <Label className="text-white/60 text-xs">Senha da Conta Mestre</Label>
+          <Input type="password" value={masterPassword} autoFocus
+            onChange={(e) => setMasterPassword(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && masterPassword) unlockEdit(); }}
+            className="bg-white/5 border-white/10 text-white" placeholder="••••••••" />
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" className="border-white/15 text-white"
+            onClick={() => { setAskPassword(false); setMasterPassword(""); }}>Cancelar</Button>
+          <Button disabled={unlocking || !masterPassword} onClick={unlockEdit}
+            className="flex-1 bg-cyan-400 text-black font-black h-11">
+            {unlocking ? "Validando..." : "Liberar edição"}</Button>
+        </div>
+      </div>
+    </div>}
     {wizard && <RegistrationWizard employee={wizard.employee}
       onClose={() => { setWizard(null); refreshList(); }}
       onDone={(emp: any) => { setWizard(null); setSelected(emp.id); refreshList(); }} />}

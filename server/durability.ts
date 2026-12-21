@@ -32,6 +32,7 @@ export const DURABLE_TABLES = new Set([
   // folha, auditoria e o crédito interno que o sustenta, write-through igual.
   "employees","employee_payroll_deductions","employee_audit",
   "employee_time_punches","employee_face_enrollments","employee_webauthn_credentials",
+  "employee_day_schedule", // calendário de folgas do funcionário (21/12/2026)
   "credit_internal_customers","credit_internal_purchases",
   "credit_internal_payments","credit_internal_authorizations","credit_internal_audit",
 ]);
