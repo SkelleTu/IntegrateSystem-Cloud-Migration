@@ -1,4 +1,4 @@
-const CACHE_NAME = "aura-system-pwa-v15";
+const CACHE_NAME = "aura-system-pwa-v16";
 const SHELL = ["/", "/manifest.json", "/aura-app-icon-192.png", "/aura-app-icon-512.png"];
 
 // PWA instalável (Android/Windows): o app roda no aparelho e sincroniza com
