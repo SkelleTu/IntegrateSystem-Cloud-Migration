@@ -294,7 +294,7 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
           <div className="text-[10px] font-black uppercase tracking-[.4em] text-cyan-400/60">Cadastro em cadeia</div>
           <h2 className="text-2xl font-black mt-1">{emp?.fullName && emp.fullName !== "Novo funcionário" ? emp.fullName : "Cadastrar funcionário"}</h2>
         </div>
-        <Button size="sm" variant="outline" className="border-white/15 text-white"
+        <Button size="sm" variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"
           onClick={async () => { await saveDraft(step); cam.stop(); onClose(); }}>
           <X className="w-4 h-4 mr-1" />Fechar (rascunho salvo)</Button>
       </div>
@@ -303,7 +303,7 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
           const done = i < 6 && stepsDone[STEP_KEYS[i]];
           return <span key={n} className={`text-[11px] px-2.5 py-1 rounded-full border flex items-center gap-1 ${
             step === i + 1 ? "bg-cyan-400 text-black font-black border-cyan-400"
-            : done ? "border-emerald-400/40 text-emerald-300" : "border-white/15 text-white/50"}`}>
+            : done ? "border-emerald-400/40 text-emerald-300" : "bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm/50"}`}>
             {done && <Check className="w-3 h-3" />}{i + 1}. {n}</span>;
         })}
       </div>
@@ -335,7 +335,7 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
           <video ref={cam.videoRef} playsInline muted className="w-full h-full object-cover" />
           {!cam.on && <div className="absolute inset-0 flex items-center justify-center text-white/40 text-sm">Câmera desligada</div>}
         </div>
-        {!cam.on && <Button variant="outline" className="border-white/15 text-white" onClick={() => cam.start().catch(fail)}>
+        {!cam.on && <Button variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm" onClick={() => cam.start().catch(fail)}>
           <Camera className="w-4 h-4 mr-2" />Ligar câmera</Button>}
         <label className="flex items-start gap-2 text-sm text-white/70">
           <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} className="mt-1" />
@@ -384,7 +384,7 @@ function RegistrationWizard({ employee, onClose, onDone }: any) {
       </div>}
 
       <div className="flex gap-2 mt-6">
-        {step > 1 && <Button disabled={busy} variant="outline" className="border-white/15 text-white"
+        {step > 1 && <Button disabled={busy} variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"
           onClick={() => go(step - 1)}>Voltar</Button>}
         <Button disabled={busy} onClick={advance} className="flex-1 bg-cyan-400 text-black font-black h-11">
           {busy ? "Salvando..." : step === 7 ? "Concluir cadastro" : step === 3 && !emp?.faceEnrolled ? "Capturar foto e avançar" : "Salvar e avançar"}
@@ -441,7 +441,7 @@ function EmployeeCalendar({ employee, editable, onChanged, beforeToggle }: any) 
   const firstWeekday = cal?.days?.[0]?.weekday ?? new Date(year, month - 1, 1).getDay();
   const scopeBtn = (v: typeof scope, label: string) => <Button size="sm" variant="outline"
     onClick={() => setScope(v)}
-    className={scope === v ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>{label}</Button>;
+    className={scope === v ? "bg-cyan-400 text-black font-black border-cyan-400" : "bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"}>{label}</Button>;
   return <Card className="bg-white/[.03] border-white/10">
     <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2">
       <CalendarClock className="w-4 h-4 text-cyan-300" />Calendário do funcionário — salário base 30 dias
@@ -449,10 +449,10 @@ function EmployeeCalendar({ employee, editable, onChanged, beforeToggle }: any) 
     </CardTitle></CardHeader>
     <CardContent className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => move(-1)}>‹</Button>
+        <Button size="sm" variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm" onClick={() => move(-1)}>‹</Button>
         <b className="text-white min-w-[170px] text-center">{MONTH_NAMES[month - 1]} de {year}</b>
-        <Button size="sm" variant="outline" className="border-white/15 text-white" onClick={() => move(1)}>›</Button>
-        <Button size="sm" variant="outline" className="border-white/15 text-white"
+        <Button size="sm" variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm" onClick={() => move(1)}>›</Button>
+        <Button size="sm" variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"
           onClick={() => { setYear(now.getFullYear()); setMonth(now.getMonth() + 1); }}>Este mês</Button>
         {editable && <div className="flex flex-wrap items-center gap-1.5 ml-auto">
           <span className="text-xs text-white/40">Ao clicar, aplicar:</span>
@@ -473,8 +473,8 @@ function EmployeeCalendar({ employee, editable, onChanged, beforeToggle }: any) 
               onClick={() => toggle.mutate(d.date)}
               title={`${d.date.split("-").reverse().join("/")} • ${off ? "Folga" : "Trabalhado"} • ${brl(d.value)}${d.hasPunch ? ` • ponto ${Math.round(d.punchMinutes / 6) / 10}h` : ""}`}
               className={`rounded-lg border p-1.5 min-h-[52px] text-left transition ${
-                off ? "border-amber-400/40 bg-amber-500/10 text-amber-200"
-                : "border-emerald-400/25 bg-emerald-500/[.07] text-emerald-100"} ${
+                off ? "border-amber-300/50 bg-amber-500/20 text-amber-100"
+                : "border-emerald-300/40 bg-emerald-500/15 text-emerald-50"} ${
                 d.isToday ? "ring-2 ring-cyan-300" : ""} ${editable ? "hover:brightness-150 cursor-pointer" : "cursor-default"}`}>
               <div className="font-black text-sm leading-none">{d.day}</div>
               <div className="text-[9px] font-black uppercase tracking-wide mt-1">{off ? "Folga" : "Trabalha"}</div>
@@ -557,7 +557,7 @@ function EmployeeDashboard({ employee, master, onChanged, onContinue, editable, 
     <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Funções do funcionário">
       {tabs.map(([id, label, Icon]: any) => <Button key={id} size="sm" variant="outline" role="tab"
         aria-selected={tab === id} onClick={() => setTab(id)}
-        className={tab === id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
+        className={tab === id ? "bg-cyan-400 text-black font-black border-cyan-400" : "bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"}>
         <Icon className="w-3.5 h-3.5 mr-1.5" />{label}</Button>)}
     </div>
     {tab === "resumo" && stats}
@@ -698,7 +698,7 @@ export default function Funcionarios() {
         <div className="flex flex-wrap gap-2 mb-4">
           {employees.map((e) => <Button key={e.id} size="sm" variant="outline"
             onClick={() => setSelected(e.id)}
-            className={current?.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
+            className={current?.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"}>
             {e.fullName || e.username || `Funcionário ${e.id}`} • {brl(e.openDebt)} em aberto
             {e.onboarding && !e.onboarding.complete ? ` • cadastro ${e.onboarding.done}/${e.onboarding.total}` : ""}
           </Button>)}
@@ -723,7 +723,7 @@ export default function Funcionarios() {
             className="bg-white/5 border-white/10 text-white" placeholder="••••••••" />
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" className="border-white/15 text-white"
+          <Button variant="outline" className="bg-cyan-400/15 hover:bg-cyan-400/25 active:bg-cyan-400/35 border-cyan-300/40 text-white font-semibold shadow-sm"
             onClick={() => { setAskPassword(false); setMasterPassword(""); }}>Cancelar</Button>
           <Button disabled={unlocking || !masterPassword} onClick={unlockEdit}
             className="flex-1 bg-cyan-400 text-black font-black h-11">
