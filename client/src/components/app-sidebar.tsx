@@ -577,7 +577,7 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
               <div key={u.id} className="flex items-center justify-between p-3 bg-zinc-900/50 border border-zinc-800 rounded-xl">
                 <div>
                   <p className="font-bold text-sm">{u.username}</p>
-                  <p className="text-[10px] uppercase text-zinc-500">{u.role}</p>
+                  <p className="text-[10px] uppercase text-zinc-500">{({ barber: "Funcionário", admin: "Administradora", owner: "Master", trader: "Trader" } as Record<string,string>)[String(u.role||"").toLowerCase()] || u.role}</p>
                 </div>
                 {u.id !== user.id && (
                   <Button 
