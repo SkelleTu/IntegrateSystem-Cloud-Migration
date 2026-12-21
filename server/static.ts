@@ -25,6 +25,9 @@ const gzipCache = new Map<string, GzipEntry>();
 
 function cacheControlFor(urlPath: string): string {
   if (urlPath.startsWith("/assets/")) return "public, max-age=31536000, immutable";
+  // sw.js/manifest nunca em cache HTTP: app instalado (Android/Windows)
+  // precisa enxergar a versão nova na abertura, não até 24h depois.
+  if (urlPath === "/sw.js" || urlPath === "/manifest.json") return "no-cache";
   if (urlPath.endsWith(".html") || urlPath === "/") return "no-cache";
   return "public, max-age=86400";
 }

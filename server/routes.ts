@@ -1271,7 +1271,18 @@ export async function registerRoutes(
         && (driveBackup.lastSuccessfulBackupAt === null
           || driveBackup.lastSuccessfulBackupAt <= lastRestoredDriveCheckpointAt)
         && process.uptime() < 420;
-      const online = checkpointFresh || bootGrace;
+      // Janela saudável (21/12/2026 14:14, bolinha amarela de novo): exportar
+      // ~180MB leva minutos e o intervalo é 5min — exigir checkpoint <=10min
+      // faz o verde piscar amarelo em operação normal (idade cruza 10min
+      // enquanto a exportação seguinte ainda sobe). Verde = servidor ativo,
+      // Drive disponível, checkpoint confirmado há <=30min e nenhum erro de
+      // backup registrado; amarelo honesto só com erro real ou >30min sem
+      // confirmação. `durable` segue exigindo checkpoint fresco (<=10min).
+      const checkpointHealthy = driveBackup.available
+        && checkpointAgeMs !== null
+        && checkpointAgeMs <= 30 * 60_000
+        && !driveBackup.lastErrorMessage;
+      const online = checkpointFresh || bootGrace || checkpointHealthy;
       return res.json({
         status: online ? "online" : "unstable",
         provider: "google-drive-sqlite",
@@ -1282,18 +1293,23 @@ export async function registerRoutes(
           ? "Banco principal ativo e checkpoint confirmado no Google Drive."
           : bootGrace
             ? "Banco principal ativo; checkpoint restaurado e primeira sincronização em andamento."
-            : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
+            : checkpointHealthy
+              ? "Banco principal ativo e sincronização com o Google Drive em andamento."
+              : "Banco principal ativo; checkpoint do Google Drive aguardando confirmação recente.",
         timestamp: Date.now(),
       });
     }
 
     // SQLite/Google Drive is authoritative. A secondary Neon/Supabase outage or
     // an active replica cycle must never mark the primary database as unavailable.
-    if (checkpointFresh) {
+    const masterHealthy = checkpointFresh || (driveBackup.available
+      && checkpointAgeMs !== null && checkpointAgeMs <= 30 * 60_000
+      && !driveBackup.lastErrorMessage);
+    if (masterHealthy) {
       return res.json({
         status: "online",
         provider: "google-drive-sqlite",
-        durable: true,
+        durable: checkpointFresh,
         workingDatabase: "sqlite-memory",
         lastSuccessfulBackupAt,
         checkpointAgeMs,
