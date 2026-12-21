@@ -64,7 +64,11 @@ export function derivOAuthConfig(
 ): DerivOAuthConfig {
   // Recupera vars coladas no arquivo de segredos (ver env.ts).
   if (env === process.env) ensureTerminalEnv();
-  const clientId = env.DERIV_OAUTH_CLIENT_ID?.trim() || null;
+  // client_id OAuth é identificador público (não é segredo): padrão do app
+  // Aura_System_Renda_Variavel registrado por Victor em 21/12/2026.
+  // DERIV_OAUTH_CLIENT_ID no secret aura-env, se presente, tem prioridade.
+  const clientId =
+    env.DERIV_OAUTH_CLIENT_ID?.trim() || "35iJhHmMqaNA2TLlOMgGV";
   const redirectUri =
     env.DERIV_OAUTH_REDIRECT_URI?.trim() ||
     `${CLOUD_RUN_URL}${DERIV_OAUTH_CALLBACK_PATH}`;

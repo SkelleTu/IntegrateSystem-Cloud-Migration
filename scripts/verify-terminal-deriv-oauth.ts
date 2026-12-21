@@ -53,9 +53,11 @@ const { assertBinanceKeySafe, BinanceError } = await import(
 
 // 2) Config: sem client_id não configura; redirect padrão é o do Cloud Run.
 {
+  // client_id público padrão do app registrado: sem env já configura;
+  // DERIV_OAUTH_CLIENT_ID no secret, se presente, tem prioridade.
   const sem = derivOAuthConfig({});
-  assert.equal(sem.configured, false);
-  assert.equal(sem.clientId, null);
+  assert.equal(sem.configured, true);
+  assert.equal(sem.clientId, "35iJhHmMqaNA2TLlOMgGV");
   assert.ok(sem.redirectUri.endsWith(DERIV_OAUTH_CALLBACK_PATH));
   assert.ok(sem.redirectUri.startsWith("https://"));
   assert.equal(sem.scope, "trade");
