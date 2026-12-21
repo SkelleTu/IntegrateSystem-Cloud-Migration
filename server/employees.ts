@@ -9,7 +9,7 @@
 // Durabilidade igual contas/caixa: write-through Neon antes de responder +
 // checkpoint Drive; CPF nunca vai para log/chat, só fica no sistema.
 import type { Express, Request } from "express";
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, scryptSync, timingSafeEqual, createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { queueDurableRow, flushDurableRows } from "./durability.js";
 import { requestDurableCheckpoint } from "./googleDriveBackup.js";
@@ -47,7 +47,10 @@ function ensure() {
     // Nenhum template biométrico é gerado/guardado: só a foto de presença
     // para conferência visual do master e auditoria de cada batida.
     "CREATE TABLE IF NOT EXISTS employee_time_punches(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,type TEXT NOT NULL,punched_at INTEGER NOT NULL,method TEXT NOT NULL DEFAULT 'camera_pin',photo_data TEXT,liveness_blinks INTEGER,actor_user_id INTEGER,status TEXT NOT NULL DEFAULT 'confirmed',note TEXT,created_at INTEGER NOT NULL DEFAULT 0);" +
-    "CREATE TABLE IF NOT EXISTS employee_face_enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL UNIQUE,photo_data TEXT NOT NULL,consent_at INTEGER NOT NULL,consent_version TEXT NOT NULL DEFAULT 'v1',created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS employee_face_enrollments(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL UNIQUE,photo_data TEXT NOT NULL,consent_at INTEGER NOT NULL,consent_version TEXT NOT NULL DEFAULT 'v1',created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);" +
+    // Digital (WebAuthn) do funcionário no aparelho mestre: só a chave
+    // pública fica no servidor; nada biométrico sai do aparelho.
+    "CREATE TABLE IF NOT EXISTS employee_webauthn_credentials(id INTEGER PRIMARY KEY AUTOINCREMENT,enterprise_id INTEGER NOT NULL,employee_id INTEGER NOT NULL,credential_id TEXT NOT NULL UNIQUE,public_key TEXT NOT NULL,sign_count INTEGER NOT NULL DEFAULT 0,transports TEXT,created_by INTEGER,created_at INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER)",
   );
   const cols = rows("PRAGMA table_info(employees)").map((c: any) => c.name);
   const add = (name: string, ddl: string) => { if (!cols.includes(name)) localSqlite.exec(`ALTER TABLE employees ADD COLUMN ${ddl}`); };
@@ -81,6 +84,8 @@ async function confirmDurable(employeeId: number, auditId = 0) {
     queueDurableRow("employee_time_punches", Number(d.id));
   const enr = one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [employeeId]);
   if (enr) queueDurableRow("employee_face_enrollments", Number(enr.id));
+  for (const c of rows("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [employeeId]))
+    queueDurableRow("employee_webauthn_credentials", Number(c.id));
   await flushDurableRows();
   requestDurableCheckpoint("employees");
   persistLocalSqlite();
@@ -182,6 +187,74 @@ function pinOk(emp: any, pin: any) {
   const orig = Buffer.from(hash, "hex");
   return calc.length === orig.length && timingSafeEqual(calc, orig);
 }
+
+// ===== Digital do funcionário (WebAuthn no aparelho mestre) =====
+// Cadastro uma vez por funcionário neste aparelho; chave pública no
+// servidor, biometria nunca sai do aparelho. Batida com sensor exige
+// digital + PIN + foto/prova de vida; sem sensor, PIN + foto seguem.
+const b64u = (b: Buffer) => b.toString("base64url");
+const unb64u = (v: any) => Buffer.from(String(v || ""), "base64url");
+const waChallenges = new Map<string, { employeeId: number; purpose: string; exp: number }>();
+function waChallenge(employeeId: number, purpose: string) {
+  const c = b64u(randomBytes(32));
+  waChallenges.set(c, { employeeId, purpose, exp: Date.now() + 5 * 60000 });
+  return c;
+}
+function waTakeChallenge(c: any, employeeId: number, purpose: string) {
+  const e = waChallenges.get(String(c || ""));
+  if (e) waChallenges.delete(String(c));
+  return Boolean(e && e.employeeId === employeeId && e.purpose === purpose && e.exp > Date.now());
+}
+const rpIdOf = (req: Request) => String(req.headers.host || "").split(":")[0].toLowerCase();
+// CBOR mínimo (mapa/array/texto/bytes/int) p/ attestationObject e chave COSE.
+function cbor(buf: Buffer, off = 0): [any, number] {
+  const ib = buf[off++], major = ib >> 5; let ai = ib & 31, len = ai;
+  if (ai === 24) len = buf[off++];
+  else if (ai === 25) { len = buf.readUInt16BE(off); off += 2; }
+  else if (ai === 26) { len = buf.readUInt32BE(off); off += 4; }
+  else if (ai === 27) { len = Number(buf.readBigUInt64BE(off)); off += 8; }
+  if (major === 0) return [len, off];
+  if (major === 1) return [-1 - len, off];
+  if (major === 2) return [buf.subarray(off, off + len), off + len];
+  if (major === 3) return [buf.subarray(off, off + len).toString("utf8"), off + len];
+  if (major === 4) { const a: any[] = []; for (let i = 0; i < len; i++) { const [v, o] = cbor(buf, off); a.push(v); off = o; } return [a, off]; }
+  if (major === 5) { const m = new Map(); for (let i = 0; i < len; i++) { const [k, o1] = cbor(buf, off); const [v, o2] = cbor(buf, o1); m.set(k, v); off = o2; } return [m, off]; }
+  if (major === 7) return [ai === 20 ? false : ai === 21 ? true : null, off];
+  throw new Error("CBOR não suportado");
+}
+function parseClientData(req: Request, raw: any, type: string) {
+  const cd = JSON.parse(unb64u(raw).toString("utf8"));
+  if (cd.type !== type) throw new Error("tipo");
+  const host = new URL(String(cd.origin || "")).hostname.toLowerCase();
+  if (host !== rpIdOf(req)) throw new Error("origem");
+  return cd;
+}
+function verifyAssertion(req: Request, emp: any, wa: any): boolean {
+  try {
+    if (!wa?.credentialId) return false;
+    const cred = one("SELECT * FROM employee_webauthn_credentials WHERE credential_id=? AND employee_id=? AND enterprise_id=?",
+      [String(wa.credentialId), emp.id, emp.enterprise_id]);
+    if (!cred) return false;
+    const cd = parseClientData(req, wa.clientDataJSON, "webauthn.get");
+    if (!waTakeChallenge(cd.challenge, emp.id, "auth")) return false;
+    const authData = unb64u(wa.authenticatorData);
+    if (authData.length < 37) return false;
+    if (!timingSafeEqual(authData.subarray(0, 32), createHash("sha256").update(rpIdOf(req)).digest())) return false;
+    const flags = authData[32];
+    if (!(flags & 0x01) || !(flags & 0x04)) return false; // presença + verificação do usuário (digital)
+    const signed = Buffer.concat([authData, createHash("sha256").update(unb64u(wa.clientDataJSON)).digest()]);
+    const key = createPublicKey({ key: JSON.parse(cred.public_key), format: "jwk" });
+    if (!cryptoVerify("sha256", signed, { key, dsaEncoding: "der" }, unb64u(wa.signature))) return false;
+    const count = authData.readUInt32BE(33);
+    localSqlite.run("UPDATE employee_webauthn_credentials SET sign_count=?,last_used_at=? WHERE id=?",
+      [Math.max(count, Number(cred.sign_count || 0)), Date.now(), cred.id]);
+    queueDurableRow("employee_webauthn_credentials", Number(cred.id));
+    return true;
+  } catch { return false; }
+}
+const fingerprintCreds = (emp: any) =>
+  rows("SELECT credential_id FROM employee_webauthn_credentials WHERE employee_id=? AND enterprise_id=?", [emp.id, emp.enterprise_id]);
+
 const validPhoto = (v: any) => typeof v === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(v) && v.length < 400000;
 
 // Vincula/cria o cliente de crédito interno do funcionário pelo CPF e
@@ -292,6 +365,7 @@ function dashboard(emp: any) {
       openShift: time.openShift, lastPunch: time.lastPunch, days: time.days },
     faceEnrolled: Boolean(one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id])),
     pinSet: Boolean(emp.pin_hash),
+    fingerprintEnrolled: Boolean(one("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [emp.id])),
     creditPct: Number(emp.credit_pct || 30),
     closingDay: Number(emp.closing_day || 25), active: Number(emp.active) === 1,
     creditLimit: money(limit), openDebt: money(openDebt),
@@ -477,6 +551,7 @@ export function registerEmployeeRoutes(app: Express) {
         const enr = one("SELECT photo_data,consent_at FROM employee_face_enrollments WHERE employee_id=?", [e.id]);
         return { id: e.id, fullName: e.full_name, username: e.user_id ? one("SELECT username FROM users WHERE id=?", [e.user_id])?.username : null,
           faceEnrolled: Boolean(enr), referencePhoto: enr?.photo_data || null, pinSet: Boolean(e.pin_hash),
+          fingerprintEnrolled: Boolean(one("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [e.id])),
           openShift: t.openShift, lastPunch: t.lastPunch, totalHours: t.totalHours, daysWorked: t.daysWorked,
           accruedSalary: t.accruedSalary, toleranceMinutes: t.toleranceMinutes };
       });
@@ -523,7 +598,76 @@ export function registerEmployeeRoutes(app: Express) {
     res.json({ ok: true, pinSet: true });
   });
 
-  // Batida: câmera (foto de presença + piscar) + PIN, na sessão mestre.
+
+  // Cadastro da digital do funcionário neste aparelho mestre (uma vez).
+  app.post("/api/employees/:id/webauthn/register/options", (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    res.json({ challenge: waChallenge(emp.id, "register"),
+      rp: { id: rpIdOf(req), name: "Aura System" },
+      user: { id: b64u(Buffer.from(`employee-${emp.id}`)), name: emp.full_name || `funcionario-${emp.id}`,
+        displayName: emp.full_name || "Funcionário" },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      excludeCredentials: fingerprintCreds(emp).map((c: any) => ({ type: "public-key", id: c.credential_id })),
+      authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required", residentKey: "preferred" },
+      attestation: "none", timeout: 120000 });
+  });
+  app.post("/api/employees/:id/webauthn/register/verify", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    try {
+      const cd = parseClientData(req, req.body?.clientDataJSON, "webauthn.create");
+      if (!waTakeChallenge(cd.challenge, emp.id, "register"))
+        return res.status(400).json({ message: "Desafio expirado: tente cadastrar de novo." });
+      const [att] = cbor(unb64u(req.body?.attestationObject));
+      const authData: Buffer = att.get("authData");
+      if (!timingSafeEqual(authData.subarray(0, 32), createHash("sha256").update(rpIdOf(req)).digest()))
+        return res.status(400).json({ message: "Origem da digital não confere." });
+      const flags = authData[32];
+      if (!(flags & 0x01) || !(flags & 0x04) || !(flags & 0x40))
+        return res.status(400).json({ message: "Digital não verificada pelo aparelho." });
+      const credLen = authData.readUInt16BE(53);
+      const credentialId = b64u(authData.subarray(55, 55 + credLen));
+      const [cose] = cbor(authData, 55 + credLen);
+      if (cose.get(3) !== -7 || !cose.get(-2) || !cose.get(-3))
+        return res.status(400).json({ message: "Tipo de chave não suportado (use a digital do aparelho)." });
+      const jwk = { kty: "EC", crv: "P-256", x: b64u(cose.get(-2)), y: b64u(cose.get(-3)) };
+      localSqlite.run(
+        "INSERT INTO employee_webauthn_credentials(enterprise_id,employee_id,credential_id,public_key,sign_count,transports,created_by,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(credential_id) DO UPDATE SET employee_id=excluded.employee_id,public_key=excluded.public_key",
+        [eid(req), emp.id, credentialId, JSON.stringify(jwk), authData.readUInt32BE(33),
+         Array.isArray(req.body?.transports) ? req.body.transports.join(",") : null, uid(req), Date.now()]);
+      const auditId = audit(req, emp.id, "employee.fingerprint_enrolled", {});
+      try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+      res.json({ ok: true, fingerprintEnrolled: true });
+    } catch { return res.status(400).json({ message: "Não foi possível cadastrar a digital. Tente de novo neste aparelho." }); }
+  });
+  app.delete("/api/employees/:id/webauthn", async (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.params.id);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    for (const c of rows("SELECT id FROM employee_webauthn_credentials WHERE employee_id=?", [emp.id])) {
+      localSqlite.run("DELETE FROM employee_webauthn_credentials WHERE id=?", [c.id]);
+      queueDurableRow("employee_webauthn_credentials", Number(c.id));
+    }
+    const auditId = audit(req, emp.id, "employee.fingerprint_deleted", {});
+    try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
+    res.json({ ok: true, fingerprintEnrolled: false });
+  });
+  app.post("/api/employees/timeclock/webauthn/options", (req, res) => {
+    if (!masterOnly(req, res)) return;
+    const emp = empById(req, req.body?.employeeId);
+    if (!emp) return res.status(404).json({ message: "Funcionário não encontrado." });
+    const creds = fingerprintCreds(emp);
+    if (!creds.length) return res.status(409).json({ message: "Digital não cadastrada para este funcionário.", code: "FINGERPRINT_NOT_ENROLLED" });
+    res.json({ challenge: waChallenge(emp.id, "auth"), rpId: rpIdOf(req),
+      allowCredentials: creds.map((c: any) => ({ type: "public-key", id: c.credential_id })),
+      userVerification: "required", timeout: 120000 });
+  });
+
+  // Batida: digital (onde houver sensor) + câmera (foto + piscar) + PIN.
+  // Sem sensor no aparelho: PIN + foto seguem, método registrado.
   // Fallback sem câmera: só com aprovação do master e motivo, auditado.
   app.post("/api/employees/timeclock/punch", async (req, res) => {
     if (!masterOnly(req, res)) return;
@@ -535,14 +679,28 @@ export function registerEmployeeRoutes(app: Express) {
       return res.status(403).json({ message: "PIN incorreto.", code: "PIN_INVALID" });
     }
     const fallback = req.body?.fallback === true;
+    const sensorAvailable = req.body?.sensorAvailable === true;
+    let method = "camera_pin";
     if (fallback) {
-      if (!txt(req.body?.reason, 200)) return res.status(400).json({ message: "Informe o motivo do ponto sem câmera." });
+      if (!txt(req.body?.reason, 200)) return res.status(400).json({ message: "Informe o motivo da exceção aprovada pelo master." });
+      method = "pin_master_fallback";
     } else {
       if (!one("SELECT id FROM employee_face_enrollments WHERE employee_id=?", [emp.id]))
         return res.status(409).json({ message: "Cadastre a foto de referência do funcionário primeiro.", code: "FACE_NOT_ENROLLED" });
       if (!validPhoto(req.body?.photo)) return res.status(400).json({ message: "Capture a foto de presença pela câmera." });
       if (Number(req.body?.blinks || 0) < 1)
         return res.status(400).json({ message: "Prova de vida: pisque olhando para a câmera.", code: "LIVENESS_REQUIRED" });
+      if (sensorAvailable) {
+        if (!fingerprintCreds(emp).length)
+          return res.status(409).json({ message: "Cadastre a digital do funcionário neste aparelho antes de bater o ponto.", code: "FINGERPRINT_NOT_ENROLLED" });
+        if (!verifyAssertion(req, emp, req.body?.webauthn)) {
+          audit(req, emp.id, "employee.punch_fingerprint_rejected", {});
+          return res.status(403).json({ message: "Digital não conferiu. Tente de novo com o dedo do funcionário.", code: "FINGERPRINT_INVALID" });
+        }
+        method = "fingerprint_camera_pin";
+      } else {
+        method = "camera_pin_no_sensor";
+      }
     }
     const last = rows("SELECT type,punched_at FROM employee_time_punches WHERE employee_id=? AND status='confirmed' ORDER BY punched_at DESC,id DESC LIMIT 1", [emp.id])[0];
     const now = Date.now();
@@ -551,15 +709,15 @@ export function registerEmployeeRoutes(app: Express) {
     const type = last?.type === "in" ? "out" : "in";
     localSqlite.run(
       "INSERT INTO employee_time_punches(enterprise_id,employee_id,type,punched_at,method,photo_data,liveness_blinks,actor_user_id,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-      [eid(req), emp.id, type, now, fallback ? "pin_master_fallback" : "camera_pin",
+      [eid(req), emp.id, type, now, method,
        fallback ? null : req.body.photo, fallback ? null : Number(req.body.blinks), uid(req),
        "confirmed", fallback ? txt(req.body.reason, 200) : null, now]);
     const punchId = Number(localSqlite.exec("SELECT last_insert_rowid()")[0]?.values?.[0]?.[0]);
     syncCreditCustomer(emp);
-    const auditId = audit(req, emp.id, "employee.punch", { punchId, type, method: fallback ? "pin_master_fallback" : "camera_pin" });
+    const auditId = audit(req, emp.id, "employee.punch", { punchId, type, method, sensorAvailable });
     try { await confirmDurable(emp.id, auditId); } catch { return durableError(res); }
     const t = timeSummary(emp);
-    res.status(201).json({ punch: { id: punchId, type, at: now }, employeeName: emp.full_name,
+    res.status(201).json({ punch: { id: punchId, type, at: now, method }, employeeName: emp.full_name,
       totalHours: t.totalHours, daysWorked: t.daysWorked, accruedSalary: t.accruedSalary, openShift: t.openShift });
   });
 
