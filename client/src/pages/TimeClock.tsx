@@ -74,7 +74,7 @@ export function useCamera() {
   return { videoRef, on, start, stop, capture, liveness };
 }
 
-function MasterBoard() {
+export function MasterBoard({ fixedEmployeeId }: { fixedEmployeeId?: number } = {}) {
   const { toast } = useToast();
   const qc = useQueryClient();
   const cam = useCamera();
@@ -91,7 +91,7 @@ function MasterBoard() {
     queryFn: async () => { const r = await fetch("/api/employees/timeclock/board"); if (!r.ok) throw new Error("Falha"); return r.json(); },
   });
   const employees: any[] = board.data?.employees || [];
-  const emp = employees.find((e) => e.id === selected) || employees[0];
+  const emp = employees.find((e) => e.id === (fixedEmployeeId ?? selected)) || employees[0];
   const refresh = () => { qc.invalidateQueries({ queryKey: ["timeclock-board"] }); qc.invalidateQueries({ queryKey: ["employees-list"] }); };
   const fail = (e: Error) => toast({ title: "Não foi possível", description: errMsg(e), variant: "destructive" });
 
@@ -184,12 +184,12 @@ function MasterBoard() {
   if (board.isLoading) return <p className="text-white/40">Carregando...</p>;
   if (!emp) return <p className="text-white/40">Nenhum funcionário ativo. Cadastre em Funcionários.</p>;
   return <div className="space-y-4">
-    <div className="flex flex-wrap gap-2">
+    {!fixedEmployeeId && <div className="flex flex-wrap gap-2">
       {employees.map((e) => <Button key={e.id} size="sm" variant="outline" onClick={() => setSelected(e.id)}
         className={emp.id === e.id ? "bg-cyan-400 text-black font-black border-cyan-400" : "border-white/15 text-white"}>
         {e.fullName || e.username} • {e.openShift ? "trabalhando" : "fora"} • {e.totalHours}h
       </Button>)}
-    </div>
+    </div>}
     <div className="grid lg:grid-cols-2 gap-4">
       <Card className="bg-white/[.03] border-white/10">
         <CardHeader><CardTitle className="text-sm text-white flex items-center gap-2"><ScanFace className="w-4 h-4 text-cyan-300" />Bater ponto — {emp.fullName || emp.username}</CardTitle></CardHeader>
@@ -272,7 +272,7 @@ function MasterBoard() {
   </div>;
 }
 
-function OwnHours() {
+export function OwnHours() {
   const q = useQuery<any>({
     queryKey: ["timeclock-me"],
     queryFn: async () => { const r = await fetch("/api/employees/me/timeclock"); if (!r.ok) throw new Error("Falha"); return r.json(); },
@@ -300,6 +300,12 @@ function OwnHours() {
       </CardContent>
     </Card>
   </div>;
+}
+
+// Painel do ponto dentro da opção única do funcionário (Victor,
+// 21/12/2026 20:00): master bate/gerencia, funcionário vê as próprias horas.
+export function TimeClockPanel({ master, employeeId }: { master?: boolean; employeeId?: number }) {
+  return master ? <MasterBoard fixedEmployeeId={employeeId} /> : <OwnHours />;
 }
 
 export default function TimeClock() {

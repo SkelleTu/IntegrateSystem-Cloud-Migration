@@ -41,15 +41,15 @@ const storage = read("server/storage.ts");
 check("venda: dívida não conta cancelada", storage.includes("status NOT IN ('paid','cancelled')"));
 
 const navbar = read("client/src/components/layout/Navbar.tsx");
-check("menu Funcionários → Meu Crédito/Funcionários", navbar.includes('"/funcionarios"') &&
-  navbar.includes('"Meu Crédito"'));
+check("menu opção única Funcionários/Meu Perfil", navbar.includes('"/funcionarios"') &&
+  navbar.includes('"Meu Perfil"'));
 const appTsx = read("client/src/App.tsx");
 check("rota /funcionarios", appTsx.includes('path="/funcionarios"'));
 const page = read("client/src/pages/Funcionarios.tsx");
-check("página funcionário + master", page.includes("Meu Crédito") && page.includes("Fechar folha") &&
+check("página funcionário + master", page.includes("Meu Perfil") && page.includes("Fechar folha") &&
   page.includes("somente leitura"));
 const sw = read("client/public/sw.js");
-check("SW bump v17", sw.includes("aura-system-pwa-v17"));
+check("SW bump v18", sw.includes("aura-system-pwa-v18"));
 
 if (fails) { console.error(`${fails} falhas`); process.exit(1); }
 console.log("verify-funcionarios OK");
