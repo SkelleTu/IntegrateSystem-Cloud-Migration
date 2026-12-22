@@ -123,6 +123,77 @@ app.get("/api/ready", (_req: Request, res: Response) => {
   res.status(200).type("application/json").json(healthPayload());
 });
 
+// Logs do app instalado (Victor, 22/12/2026): o APK captura erros
+// JS/WebView/native, guarda fila offline e envia aqui quando conecta.
+// Ingestao pre-login (erro pode ser no login), com limites estritos e
+// sanitizacao; leitura so admin/MCP. Muse le daqui e do arquivo
+// logs/app-logs.jsonl do backend local para corrigir automaticamente.
+const appLogRate = new Map<string, { count: number; resetAt: number }>();
+const sanitizeAppLog = (v: unknown, max = 4000) =>
+  String(v ?? "")
+    .replace(/(password|senha|token|authorization|secret|api[_-]?key|cookie)\s*[:=]\s*[^\s,;"']+/gi, "$1=[redigido]")
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/g, "Bearer [redigido]")
+    .slice(0, max);
+app.post("/api/app-logs", (req: Request, res: Response) => {
+  const ip = String(req.ip || "unknown");
+  const now = Date.now();
+  const bucket = appLogRate.get(ip);
+  if (!bucket || bucket.resetAt < now) appLogRate.set(ip, { count: 1, resetAt: now + 60_000 });
+  else if (++bucket.count > 120) return res.status(429).json({ ok: false, error: "rate limit" });
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const deviceId = sanitizeAppLog(body.deviceId, 80);
+  if (!/^dev-[a-z0-9\-]{4,60}$/i.test(deviceId)) {
+    return res.status(400).json({ ok: false, error: "deviceId invalido" });
+  }
+  const events = Array.isArray(body.events) ? body.events.slice(0, 50) : [];
+  const lines: string[] = [];
+  for (const item of events) {
+    if (!item || typeof item !== "object") continue;
+    const entry = {
+      receivedAt: new Date().toISOString(),
+      ts: sanitizeAppLog(item.ts, 40), level: sanitizeAppLog(item.level, 10),
+      event: sanitizeAppLog(item.event, 120), message: sanitizeAppLog(item.message),
+      stack: item.stack ? sanitizeAppLog(item.stack) : undefined,
+      url: sanitizeAppLog(item.url, 300), deviceId,
+      appVersion: sanitizeAppLog(item.appVersion || body.appVersion, 20),
+      ua: sanitizeAppLog(item.ua, 200),
+    };
+    lines.push(JSON.stringify(entry));
+    runtimeEvent("app-log", entry.message || entry.event, {
+      phase: "installed-app", level: entry.level, appEvent: entry.event,
+      deviceId, appVersion: entry.appVersion, stack: entry.stack, url: entry.url,
+    });
+  }
+  if (lines.length) {
+    try {
+      const dir = path.join(process.cwd(), "logs");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(path.join(dir, "app-logs.jsonl"), lines.join("\n") + "\n");
+    } catch (e: any) { console.error("[APP-LOGS] gravar arquivo falhou:", e?.message || e); }
+  }
+  res.json({ ok: true, accepted: lines.length });
+});
+app.get("/api/app-logs", (req: Request, res: Response) => {
+  const token = req.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  const mcpAuthorized = Boolean(token && verifyMcpAccessToken(token, "aura.read"));
+  const role = String((req as any).user?.role || "").toLowerCase();
+  const adminSession = typeof (req as any).isAuthenticated === "function" &&
+    (req as any).isAuthenticated() && ["owner", "admin"].includes(role);
+  const localOnly = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(String(req.ip || ""));
+  if (!adminSession && !mcpAuthorized && !localOnly) {
+    return res.status(401).json({ ok: false, error: "Admin/MCP/localhost necessario" });
+  }
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 200) || 200));
+  const device = typeof req.query.deviceId === "string" ? req.query.deviceId : "";
+  try {
+    const file = path.join(process.cwd(), "logs", "app-logs.jsonl");
+    const all = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean) : [];
+    const parsed = all.map((l) => { try { return JSON.parse(l); } catch { return null; } })
+      .filter((e) => e && (!device || e.deviceId === device));
+    res.json({ ok: true, total: parsed.length, events: parsed.slice(-limit) });
+  } catch (e: any) { res.status(500).json({ ok: false, error: String(e?.message || e) }); }
+});
+
 // Boot rápido (correção 12/12/2026): a porta abre antes da restauração do
 // banco; até o initApp terminar, a API responde 503 JSON (o cliente tenta de
 // novo) e os arquivos estáticos/SPA já são servidos — sem página branca de
@@ -166,7 +237,7 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     res.setHeader("Retry-After", "3600");
     return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
   }
-  if (appReady || req.path === "/health" || req.path === "/runtime/status") return next();
+  if (appReady || req.path === "/health" || req.path === "/runtime/status" || req.path === "/app-logs") return next();
   res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
 });
 // AUDITORIA 18/12/2026 P0 (furo 17/12): wake-on-entry ANTES do estatico,
