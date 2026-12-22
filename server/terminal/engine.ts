@@ -161,6 +161,11 @@ import {
 } from "./copyTest.js";
 import { planMonitorActions } from "./monitorOrder.js";
 import {
+  saoPauloDayStartMs,
+  summarizeGuardOperations,
+  type GuardPositionRow,
+} from "./guardCounting.js";
+import {
   ORIGINAL_OVERRIDE_ACCOUNT_ID,
   ORIGINAL_OVERRIDE_NAME,
   ORIGINAL_OVERRIDE_STAKE_CAP_USD,
@@ -749,50 +754,51 @@ export async function getStrategyState(
 
   try {
     await ensureTerminalTables();
-    const opsRows = await query<Row>(
-      `SELECT COUNT(*)::int AS ops FROM terminal_positions WHERE user_id = $1 AND opened_at >= ${SP_DAY_START} AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
-      [userId],
-    );
-    opsToday = pickNumber(asRecord(opsRows?.[0]), ["ops"]) ?? 0;
-
-    const pnlRows = await query<Row>(
-      `SELECT COALESCE(SUM(pnl), 0) AS pnl FROM terminal_positions
-        WHERE user_id = $1 AND status = 'closed' AND closed_at >= ${SP_DAY_START}
+    // Contagem POR OPERAÇÃO, nunca por perna/contrato (paridade
+    // 22/12/2026): operação Bit Action/cópia abre 2 contratos; o
+    // fechamento líquido negativo das 2 pernas é UM loss p/ a pausa
+    // de 1h (2 seguidos) e p/ o limite do dia (3 = para o dia).
+    // Linhas do dia + recentes (p/ a sequência) são agrupadas por
+    // signal_key em guardCounting.ts; duplicatas entre as consultas
+    // são ignoradas pelo id. Prova excluída como antes.
+    const guardColumns =
+      "id, signal_key, status, pnl, opened_at, closed_at";
+    const todayRows = await query<Row>(
+      `SELECT ${guardColumns} FROM terminal_positions
+        WHERE user_id = $1
+          AND (opened_at >= ${SP_DAY_START} OR closed_at >= ${SP_DAY_START})
           AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
       [userId],
     );
-    pnlToday = pickNumber(asRecord(pnlRows?.[0]), ["pnl"]) ?? 0;
-
-    const lossRows = await query<Row>(
-      `SELECT COUNT(*)::int AS losses FROM terminal_positions
-        WHERE user_id = $1 AND status = 'closed' AND pnl < 0 AND closed_at >= ${SP_DAY_START}
-          AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}`,
-      [userId],
-    );
-    lossesToday = pickNumber(asRecord(lossRows?.[0]), ["losses"]) ?? 0;
-
-    // Losses consecutivos mais recentes: 2 seguidos = pausa de 1h.
     const recentRows = await query<Row>(
-      `SELECT pnl, closed_at FROM terminal_positions
-        WHERE user_id = $1 AND status = 'closed' AND closed_at IS NOT NULL
-          AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}
-        ORDER BY closed_at DESC LIMIT 5`,
+      `SELECT ${guardColumns} FROM terminal_positions
+        WHERE user_id = $1 AND ${RISK_GUARD_EXCLUDE_PROOF_SQL}
+        ORDER BY COALESCE(closed_at, opened_at) DESC LIMIT 200`,
       [userId],
     );
-    let consecutiveLosses = 0;
-    let lastLossAt: number | null = null;
-    for (const rawRow of recentRows ?? []) {
+    const guardRows: GuardPositionRow[] = [
+      ...(todayRows ?? []),
+      ...(recentRows ?? []),
+    ].map((rawRow) => {
       const row = asRecord(rawRow);
-      const pnl = pickNumber(row, ["pnl"]);
-      if (pnl === null || pnl >= 0) break;
-      consecutiveLosses += 1;
-      if (lastLossAt === null) {
-        const closedAt = row.closed_at;
-        const parsed =
-          closedAt instanceof Date ? closedAt.getTime() : Date.parse(String(closedAt));
-        if (Number.isFinite(parsed)) lastLossAt = parsed;
-      }
-    }
+      return {
+        id: (row.id as string | number | null) ?? null,
+        signalKey: pickString(row, ["signal_key"]),
+        status: pickString(row, ["status"]),
+        pnl: pickNumber(row, ["pnl"]),
+        openedAt: (row.opened_at as Date | string | null) ?? null,
+        closedAt: (row.closed_at as Date | string | null) ?? null,
+      };
+    });
+    const guardSummary = summarizeGuardOperations(
+      guardRows,
+      saoPauloDayStartMs(),
+    );
+    opsToday = guardSummary.opsToday;
+    lossesToday = guardSummary.lossesToday;
+    pnlToday = guardSummary.pnlToday;
+    const consecutiveLosses = guardSummary.consecutiveLosses;
+    const lastLossAt = guardSummary.lastLossAt;
     if (consecutiveLosses >= PAUSE_AFTER_CONSECUTIVE_LOSSES && lastLossAt !== null) {
       const until = lastLossAt + PAUSE_MS;
       if (until > Date.now()) pausedUntil = new Date(until).toISOString();

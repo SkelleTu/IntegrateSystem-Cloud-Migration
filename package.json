@@ -25,6 +25,7 @@
     "test:terminal-sync": "tsx scripts/verify-terminal-sync.ts",
     "test:terminal-monitor-order": "tsx scripts/verify-terminal-monitor-order.ts",
     "test:terminal-analysis-guard": "tsx scripts/verify-terminal-analysis-guard.ts",
+    "test:terminal-guard-counting": "tsx scripts/verify-terminal-guard-counting.ts",
     "test:terminal-test-strategy": "tsx scripts/verify-terminal-test-strategy.ts",
     "test:terminal-copy-test": "tsx scripts/verify-terminal-copy-test.ts",
     "test:terminal-session-override": "tsx scripts/verify-terminal-session-override.ts",
