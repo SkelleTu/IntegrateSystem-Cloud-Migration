@@ -7,6 +7,7 @@
 // novas que o checkpoint restaurado — sem rollback.
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { neonPool } from "./neon-db.js";
+import { isLocalMode, localDeviceId } from "./local-mode.js";
 
 export const DURABLE_TABLES = new Set([
   "sales","sale_items","payments","cash_register","platform_state",
@@ -37,7 +38,16 @@ export const DURABLE_TABLES = new Set([
   "credit_internal_payments","credit_internal_authorizations","credit_internal_audit",
 ]);
 const DURABLE_PK: Record<string, string> = { aura_account_controls: "user_id" };
-const revision = () => process.env.K_REVISION || process.env.AURA_REVISION || "local";
+// MODO LOCAL: revisão escritora estável por aparelho (restart do mesmo app
+// não bumpa epoch nem cerca a si mesmo; outro aparelho assumindo é o
+// last-writer do fencing single-writer existente).
+const revision = () => isLocalMode()
+  ? `local-${localDeviceId()}`
+  : process.env.K_REVISION || process.env.AURA_REVISION || "local";
+// Fail-closed de produção NÃO vale no aparelho: offline, a escrita fica no
+// cache operacional e sincroniza quando a rede voltar.
+const failClosedWithoutNeon = () =>
+  !isLocalMode() && (process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE));
 let epoch: number | null = null;
 let generation = 0;
 let lastWriteAt: number | null = null;
@@ -74,7 +84,7 @@ async function ensurePg(client: any) {
 /** Fencing: revisão nova assume epoch novo; escrita de epoch velho falha. */
 export async function claimDurableWriter(): Promise<void> {
   if (!neonPool) {
-    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+    if (failClosedWithoutNeon())
       throw new Error("[DURABILITY] Neon ausente em produção: escrita crítica fail-closed.");
     return;
   }
@@ -96,7 +106,7 @@ export async function claimDurableWriter(): Promise<void> {
  *  e de novo antes do upload; o arquivo v2 também a isola do legado. */
 export async function assertDurableCheckpointWriter(): Promise<void> {
   if (!neonPool) {
-    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+    if (failClosedWithoutNeon())
       throw new Error("[DURABILITY] Neon ausente em produção: checkpoint sem fencing recusado.");
     return;
   }
@@ -119,11 +129,20 @@ export async function assertDurableCheckpointWriter(): Promise<void> {
  *  produção a rota nem começa (503), em vez de gravar local e falhar depois. */
 export async function assertDurableWritable(): Promise<void> {
   if (!neonPool) {
-    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+    if (failClosedWithoutNeon())
       throw Object.assign(new Error("[DURABILITY] Neon ausente: operação de estoque não confirmada."), { status: 503, code: "DURABILITY_NOT_CONFIRMED" });
     return;
   }
-  if (epoch === null) await claimDurableWriter();
+  if (epoch === null) {
+    // MODO LOCAL offline: Neon inalcançável não bloqueia a operação — a
+    // escrita fica no cache e o flush sincroniza quando a rede voltar.
+    if (isLocalMode()) {
+      try { await claimDurableWriter(); }
+      catch (e: any) { lastError = e?.message || String(e); console.warn("[LOCAL] Neon inalcançável; operação segue no cache operacional:", lastError); }
+      return;
+    }
+    await claimDurableWriter();
+  }
 }
 function sqliteRow(table: string, key: string): any | null {
   const where = table === "platform_state" ? "enterprise_id=? AND user_id=?" : `${DURABLE_PK[table] || "id"}=?`;
@@ -146,10 +165,10 @@ export function queueDurableRows(table: string, whereSql: string, params: any[] 
   } catch (e: any) { lastError = e?.message || String(e); }
 }
 /** Commit Neon verificado de tudo pendente; lança se não gravar (fail-closed). */
-export async function flushDurableRows(): Promise<number> {
+async function flushDurableRowsStrict(): Promise<number> {
   if (!pending.size) return generation;
   if (!neonPool) {
-    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+    if (failClosedWithoutNeon())
       throw new Error("[DURABILITY] Neon ausente: operação não confirmada.");
     pending.clear(); return generation;
   }
@@ -188,13 +207,55 @@ export async function flushDurableRows(): Promise<number> {
     throw e;
   } finally { client.release(); }
 }
+let localFlushRetryTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleLocalFlushRetry() {
+  if (localFlushRetryTimer) return;
+  localFlushRetryTimer = setTimeout(() => {
+    localFlushRetryTimer = null;
+    if (pending.size) void flushDurableRows().catch(() => {});
+  }, 30_000);
+  localFlushRetryTimer.unref?.();
+}
+/** Fora do modo local: fail-closed como sempre. MODO LOCAL: escrita offline
+ *  NÃO falha a operação — fica no cache operacional (dirty) com a fila
+ *  pendente, re-tenta assumir o fencing uma vez (outro aparelho escreveu) e
+ *  sincroniza ao Neon quando houver rede (retry de 30s). */
+export async function flushDurableRows(): Promise<number> {
+  if (!isLocalMode()) return flushDurableRowsStrict();
+  try {
+    return await flushDurableRowsStrict();
+  } catch (firstError: any) {
+    try {
+      epoch = null;
+      await claimDurableWriter();
+      return await flushDurableRowsStrict();
+    } catch {
+      lastError = firstError?.message || String(firstError);
+      persistLocalSqlite();
+      scheduleLocalFlushRetry();
+      console.warn(`[LOCAL] Sync Neon pendente (${pending.size} linhas); escrita preservada no cache:`, lastError);
+      return generation;
+    }
+  }
+}
 export async function writeThroughRow(table: string, key: string | number) {
   queueDurableRow(table, key); return flushDurableRows();
 }
 /** Boot: merge Neon -> SQLite das gerações > checkpoint. Nunca rollback. */
 export async function restoreDurableMerge(): Promise<{ merged: number; generation: number }> {
   const local = localGeneration(); generation = Math.max(generation, local);
-  await claimDurableWriter();
+  if (isLocalMode() && neonPool) {
+    try { await claimDurableWriter(); }
+    catch (e: any) {
+      // Drive/cache já deram a base; Neon fora do ar no boot local degrada
+      // o merge, nunca derruba o app. O flush pendente sincroniza depois.
+      lastError = e?.message || String(e);
+      console.warn("[LOCAL] Merge durável do Neon adiado (rede indisponível):", lastError);
+      return { merged: 0, generation };
+    }
+  } else {
+    await claimDurableWriter();
+  }
   if (!neonPool) return { merged: 0, generation };
   const r = await neonPool.query(
     "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation, CASE table_name WHEN 'products' THEN 0 WHEN 'inventory' THEN 1 WHEN 'batches' THEN 2 WHEN 'stock_snapshots' THEN 3 WHEN 'batch_logs' THEN 4 WHEN 'inventory_logs' THEN 5 WHEN 'inventory_restocks' THEN 6 ELSE 7 END, row_key", [local]);
@@ -279,21 +340,37 @@ function convertStockKgToGramsLocal(): void {
  *  linhas em gramas e a flag manda pular — nunca converte 2x. Chamar no boot
  *  DEPOIS de restoreDurableMerge(), antes das rotas. Falha = boot falha
  *  (fail-closed), nunca vender com unidade ambígua. */
+function migrateStockUnitsLocalOnly(): { migrated: boolean; seeded: number } {
+  try {
+    const done = localSqlite.exec("SELECT value FROM aura_stock_unit_state WHERE key='grams'")[0]?.values?.[0]?.[0];
+    if (done) { stockGramsMigrated = true; return { migrated: false, seeded: 0 }; }
+  } catch { /* tabela ainda não existe */ }
+  convertStockKgToGramsLocal();
+  localSqlite.exec("CREATE TABLE IF NOT EXISTS aura_stock_unit_state (key TEXT PRIMARY KEY, value TEXT)");
+  localSqlite.run("INSERT OR REPLACE INTO aura_stock_unit_state(key,value) VALUES('grams','1')");
+  stockGramsMigrated = true; persistLocalSqlite();
+  return { migrated: true, seeded: 0 };
+}
 export async function migrateStockUnitsToGramsOnce(): Promise<{ migrated: boolean; seeded: number }> {
   if (!neonPool) {
-    if (process.env.NODE_ENV === "production" || process.env.K_SERVICE)
+    if (failClosedWithoutNeon())
       throw new Error("[DURABILITY] Neon ausente em produção: migração de estoque fail-closed.");
-    try {
-      const done = localSqlite.exec("SELECT value FROM aura_stock_unit_state WHERE key='grams'")[0]?.values?.[0]?.[0];
-      if (done) { stockGramsMigrated = true; return { migrated: false, seeded: 0 }; }
-    } catch { /* tabela ainda não existe */ }
-    convertStockKgToGramsLocal();
-    localSqlite.exec("CREATE TABLE IF NOT EXISTS aura_stock_unit_state (key TEXT PRIMARY KEY, value TEXT)");
-    localSqlite.run("INSERT OR REPLACE INTO aura_stock_unit_state(key,value) VALUES('grams','1')");
-    stockGramsMigrated = true; persistLocalSqlite();
-    return { migrated: true, seeded: 0 };
+    return migrateStockUnitsLocalOnly();
   }
-  if (epoch === null) await claimDurableWriter();
+  if (epoch === null) {
+    // MODO LOCAL offline: converte no cache com a flag local (nunca 2x);
+    // o seed durável no Neon acontece no próximo boot/sync com rede.
+    if (isLocalMode()) {
+      try { await claimDurableWriter(); }
+      catch (e: any) {
+        lastError = e?.message || String(e);
+        console.warn("[LOCAL] Migração de estoque só no cache (Neon inalcançável):", lastError);
+        return migrateStockUnitsLocalOnly();
+      }
+    } else {
+      await claimDurableWriter();
+    }
+  }
   const client = await neonPool.connect();
   try {
     await client.query("BEGIN"); await ensurePg(client);

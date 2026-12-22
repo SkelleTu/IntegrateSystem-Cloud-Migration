@@ -7,8 +7,11 @@ const connectionString = process.env.DATABASE_URL?.trim();
 // QA isolado só com marca explícita (ex.: serviço Cloud Run de homologação
 // com AURA_QA_RUNTIME=true); em produção DATABASE_URL continua obrigatória.
 const allowEphemeralQa = process.env.AURA_QA_RUNTIME === "true";
+// MODO LOCAL (app no aparelho): Neon é uma das fontes possíveis via env;
+// sem DATABASE_URL o app segue com Turso/checkpoint Drive/cache operacional.
+const localMode = /^(1|true|yes)$/i.test(String(process.env.AURA_LOCAL_MODE || "").trim());
 
-if (process.env.NODE_ENV === "production" && !connectionString && !allowEphemeralQa) {
+if (process.env.NODE_ENV === "production" && !connectionString && !allowEphemeralQa && !localMode) {
   throw new Error("[DB] DATABASE_URL is required in production before Neon can be activated.");
 }
 

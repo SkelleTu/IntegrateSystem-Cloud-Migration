@@ -30,12 +30,23 @@ import { registerEmployeeRoutes } from "./employees";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
 import { registerHibernation, isHibernating, isInstalledAppRequest, wakeOnEntry } from "./hibernation";
+import {
+  isLocalMode,
+  localModeStatus,
+  ensureLocalSessionSecret,
+  getLocalBootSource,
+  markLocalCacheSynced,
+  readLocalCacheMeta,
+} from "./local-mode";
 
 export const app = express();
 export const httpServer = createServer(app);
 let appReady = false;
 
 process.env.TZ = "America/Sao_Paulo";
+// MODO LOCAL: segredo de sessão gerado/persistido no aparelho quando o env
+// não traz um (sem hosting para configurar).
+ensureLocalSessionSecret();
 
 startRuntimeMonitor();
 installConsoleCapture();
@@ -91,6 +102,8 @@ const healthPayload = () => ({
   revision: process.env.K_REVISION || null,
   buildMarker: "bolinha-definitiva-20261221",
   build: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || null,
+  // MODO LOCAL: fonte/cache/sync visíveis no /health (loopback, sem segredos).
+  local: localModeStatus(),
 });
 // /health = liveness (sempre 200 com status starting|ok no corpo);
 // /ready = prontidão (503 até initApp concluir). Startup probe do Cloud Run
@@ -149,14 +162,7 @@ app.get("/api/diag/telas", async (_req: Request, res: Response) => {
 app.use("/api", (req: Request, res: Response, next: NextFunction) => {
   // Hibernação: gate antes das rotas (503 curto, sem segurar conexão);
   // liberadas: status/login/logout/user/health p/ mestre acordar.
-  // Exceção (21/12/2026): callback do login Deriv OAuth — quem demorou
-  // logando na Deriv (>5min) não pode perder o fluxo p/ o 503; o state
-  // de uso único (10min) autentica a chamada e ela só salva a credencial
-  // do próprio usuário antes de redirecionar p/ /renda-variavel.
-  const isDerivOAuthCallback =
-    req.method === "GET" &&
-    req.path === "/terminal/brokers/deriv/oauth/callback";
-  if (appReady && isHibernating() && !isInstalledAppRequest(req) && !isDerivOAuthCallback && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
+  if (appReady && isHibernating() && !isInstalledAppRequest(req) && !/^\/(hibernation|login|logout|user|auth|health|ready)/.test(req.path)) {
     res.setHeader("Retry-After", "3600");
     return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
   }
@@ -181,6 +187,10 @@ const normalizeCorsOrigin = (value: string): string => {
   try { return new URL(value.trim()).origin; } catch { return ""; }
 };
 const allowedCorsOrigins = new Set([
+  // App Android local (Capacitor): frontend embutido servido de
+  // https://localhost, API no backend local da rede (Victor, 21/12/2026).
+  "https://localhost",
+  "capacitor://localhost",
   CLOUD_RUN_URL,
   process.env.APP_URL || "",
   process.env.FRONTEND_URL || "",
@@ -192,7 +202,9 @@ app.use((req, res, next) => {
   const requestOrigin = origin ? normalizeCorsOrigin(origin) : "";
   const sameOrigin = Boolean(requestOrigin && requestOrigin === normalizeCorsOrigin(req.protocol + "://" + req.get("host")));
   const localDevelopmentOrigin = (() => {
-    if (process.env.NODE_ENV === "production" || !origin) return false;
+    // MODO LOCAL (build production no aparelho): origens loopback do
+    // próprio app são legítimas; site externo continua barrado.
+    if ((process.env.NODE_ENV === "production" && !isLocalMode()) || !origin) return false;
     try {
       const parsed = new URL(origin);
       return ["localhost", "127.0.0.1"].includes(parsed.hostname) &&
@@ -201,7 +213,7 @@ app.use((req, res, next) => {
       return false;
     }
   })();
-  const allowOpaqueOrigin = origin === "null" && process.env.AURA_ALLOW_NULL_ORIGIN === "true";
+  const allowOpaqueOrigin = origin === "null" && (process.env.AURA_ALLOW_NULL_ORIGIN === "true" || isLocalMode());
   const allowed = !origin || sameOrigin || allowedCorsOrigins.has(requestOrigin) || localDevelopmentOrigin || allowOpaqueOrigin;
 
   res.header("Vary", "Origin");
@@ -210,7 +222,7 @@ app.use((req, res, next) => {
   if (origin && allowed) {
     res.header("Access-Control-Allow-Origin", origin);
     res.header("Access-Control-Allow-Credentials", "true");
-    res.header("Access-Control-Expose-Headers", "X-Trace-Id, X-Request-Id");
+    res.header("Access-Control-Expose-Headers", "X-Trace-Id, X-Request-Id, X-Aura-Session");
   }
   res.header("Permissions-Policy", "tools=(self)");
 
@@ -219,7 +231,7 @@ app.use((req, res, next) => {
     res.header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
     res.header(
       "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, X-Requested-With, X-Trace-Id, X-Request-Id, X-Aurora-Operator-Mode",
+      "Content-Type, Authorization, X-Requested-With, X-Trace-Id, X-Request-Id, X-Aurora-Operator-Mode, X-Aura-Client, X-Aura-Native",
     );
     res.header("Access-Control-Max-Age", "600");
     return res.sendStatus(204);
@@ -318,6 +330,7 @@ app.get("/api/runtime/status", (_req: Request, res: Response) => {
   });
 });
 
+let localMirrorsHydrated = false;
 export async function initApp(httpServerOverride?: import("http").Server) {
   const initStartedAt = Date.now();
   try {
@@ -362,6 +375,30 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)
     // antes das rotas: nenhuma venda/CRUD com unidade ambígua.
     await migrateStockUnitsToGramsOnce();
+    if (isLocalMode() && getLocalBootSource() === "remote-merge") {
+      // Sem cache/checkpoint, a fonte é o banco existente: hidratar do
+      // Turso ANTES de provisionar master/registrar rotas, senão o login
+      // nasce vazio. Falha degrada com motivo, nunca fatal havendo fonte.
+      try {
+        await setupExternalMirrors();
+        localMirrorsHydrated = true;
+      } catch (mirrorError: any) {
+        console.error("[LOCAL] Hidratação da fonte remota falhou; seguindo degradado:", mirrorError?.message || String(mirrorError));
+      }
+    }
+    if (isLocalMode()) {
+      // Baseline do cache: boot a partir de checkpoint/cache limpo não
+      // vira "dirty" só pelas migrações de setup — dirty é escrita de
+      // negócio ainda não sincronizada. Cache dirty offline continua dirty.
+      const { flushLocalSqliteCache, lastRestoredDriveCheckpointAt } = await import("./db");
+      flushLocalSqliteCache();
+      const bootSource = getLocalBootSource();
+      if (bootSource === "drive-checkpoint") {
+        markLocalCacheSynced(lastRestoredDriveCheckpointAt || Date.now());
+      } else if (bootSource === "cache") {
+        markLocalCacheSynced(readLocalCacheMeta().driveCheckpointAt || Date.now());
+      }
+    }
     console.log(`[BOOT] setupDatabase (local + sessões Neon) em ${Date.now() - initStartedAt}ms`);
 
     // One-time-by-absence master provisioning. The password is supplied only as
@@ -513,7 +550,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // Readiness flips as soon as DB-local + routes are registered; static,
     // universal-status and external mirrors below must not hold /ready.
     appReady = true;
-    void setupExternalMirrors().catch((error: any) => {
+    if (!localMirrorsHydrated) void setupExternalMirrors().catch((error: any) => {
       console.error("[DB DEGRADED] Espelhos externos (Turso) falharam; SQLite local segue autoritativo:", error?.message || String(error));
     });
 
@@ -694,7 +731,9 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       // Nada pesado roda nos primeiros 45s; tarefas escalonadas com log
       // de rss para provar o pico que derruba a instância.
       const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      await wait(45_000);
+      // MODO LOCAL: sem throttling de Cloud Run, sync/checkpoint começam já
+      // (escrita offline sincroniza assim que o app abre com rede).
+      await wait(isLocalMode() ? 2_000 : 45_000);
       console.log(`[BOOT] segundo plano iniciando; rss=${Math.round(process.memoryUsage().rss / 1048576)}MiB uptime=${Math.floor(process.uptime())}s`);
       try {
         await verifyNeonInBackground();

@@ -1,0 +1,12 @@
+{
+	"appId": "com.aurasystem.app",
+	"appName": "Aura System",
+	"webDir": "dist/public",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true
+	}
+}

@@ -8,11 +8,30 @@ import { neonDb, neonPool } from "./neon-db.js";
 import * as pgSchema from "../shared/pg-schema.js";
 import { getTableConfig } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
+import os from "node:os";
+import {
+  isLocalMode,
+  localAllowEmptyBootstrap,
+  localCachePath,
+  localSourceConfig,
+  readLocalCacheMeta,
+  getLocalBootSource,
+  setLocalBootSource,
+  writeLocalCacheMeta,
+} from "./local-mode.js";
 
 // ─── 1. SQLite canônico no Google Drive; banco de trabalho em memória ────────
 // Cloud Run define K_SERVICE em toda revisão; NODE_ENV=production vem do Dockerfile.
-const isProductionRuntime = process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE);
-const localDevelopmentFile = process.env.VERCEL ? "/tmp/sqlite.db" : path.join(process.cwd(), "sqlite.db");
+// MODO LOCAL (AURA_LOCAL_MODE=1, 21/12/2026): o build também é "production",
+// mas o backend roda no aparelho (127.0.0.1) sem Render/Cloud Run — os
+// fatais de produção (Drive obrigatório, retry infinito, persist no-op) NÃO
+// valem; a fonte segue sendo o banco existente (Neon/Turso/checkpoint
+// Drive via env) e AURA_CACHE_PATH é só cache operacional.
+const localMode = isLocalMode();
+const isProductionRuntime = !localMode && (process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE));
+const localDevelopmentFile = localMode
+  ? localCachePath()
+  : process.env.VERCEL ? "/tmp/sqlite.db" : path.join(process.cwd(), "sqlite.db");
 
 export let lastRestoredDriveCheckpointAt: number | null = null;
 // Start the WASM engine once, in parallel with the Drive token/list/download.
@@ -102,7 +121,8 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       if (!download.ok || !download.body) throw new Error("download HTTP " + download.status);
       // Stream p/ arquivo: arrayBuffer de ~310MB duplicava memoria no pico
       // (chunks + concatenacao + copia WASM) e derrubava a revisao no boot.
-      const tmpPath = "/tmp/aura-restore-" + process.pid + ".db";
+      // os.tmpdir(): "/tmp" fixo não existe no Windows do app local.
+      const tmpPath = path.join(os.tmpdir(), "aura-restore-" + process.pid + ".db");
       const hash = createHash("md5");
       let downloadedBytes = 0;
       const ws = fs.createWriteStream(tmpPath);
@@ -220,7 +240,50 @@ async function loadCanonicalWithRetry(): Promise<any> {
     }
   }
 }
-if (isProductionRuntime) {
+if (localMode) {
+  // MODO LOCAL: fonte = banco existente; cache = operacional.
+  // Ordem: checkpoint Drive (quando configurado e alcançável) → cache
+  // (Drive fora do ar nunca é fatal havendo cache) → merge Neon/hidratação
+  // Turso sobre schema vazio → bootstrap vazio só com opt-in explícito.
+  // Cache "dirty" (escrita offline ainda não checkpointada) VENCE o
+  // checkpoint: restaurar o Drive por cima apagaria caixa/venda offline.
+  const sources = localSourceConfig();
+  const cacheExists = fs.existsSync(localDevelopmentFile) && fs.statSync(localDevelopmentFile).size > 0;
+  const cacheMeta = readLocalCacheMeta();
+  let driveError: string | null = null;
+  if (sources.drive && !(cacheExists && cacheMeta.dirty)) {
+    try {
+      initialSqliteDatabase = await loadCanonicalSqliteFromGoogleDrive();
+    } catch (error: any) {
+      driveError = error?.message || String(error);
+      console.error(`[LOCAL] Checkpoint do Drive indisponível (${driveError}); ${cacheExists ? "seguindo com o cache operacional" : "sem cache local"}.`);
+    }
+  }
+  if (initialSqliteDatabase) {
+    setLocalBootSource("drive-checkpoint");
+    console.log("[LOCAL] Fonte: checkpoint SQLite canônico do Google Drive; cache operacional será atualizado.");
+  } else if (cacheExists) {
+    initialSqliteBytes = fs.readFileSync(localDevelopmentFile);
+    setLocalBootSource(
+      cacheMeta.dirty ? "cache-dirty-offline" : "cache",
+      driveError ? `Drive indisponível no boot: ${driveError}` : null,
+    );
+    console.log(`[LOCAL] Fonte: cache operacional em ${localDevelopmentFile}${cacheMeta.dirty ? " (dirty: escrita offline pendente de sync)" : ""}; sync retoma quando houver rede.`);
+  } else if (sources.neon || sources.turso) {
+    // Sem cache e sem checkpoint: schema vazio + merge durável do Neon /
+    // hidratação do Turso (app.ts aguarda os espelhos neste boot).
+    setLocalBootSource("remote-merge", driveError ? `Drive indisponível no boot: ${driveError}` : null);
+    console.log(`[LOCAL] Sem cache/checkpoint: conectando direto ao banco existente (${sources.neon ? "Neon" : ""}${sources.neon && sources.turso ? "+" : ""}${sources.turso ? "Turso" : ""}) para merge/hidratação.`);
+  } else if (localAllowEmptyBootstrap()) {
+    setLocalBootSource("empty-bootstrap", "Nenhuma fonte configurada; bootstrap vazio autorizado por AURA_LOCAL_BOOTSTRAP_EMPTY.");
+    console.warn("[LOCAL] Bootstrap vazio autorizado (AURA_LOCAL_BOOTSTRAP_EMPTY): nenhuma fonte configurada. Configure DATABASE_URL/TURSO_*/GOOGLE_DRIVE_* para conectar ao banco existente.");
+  } else {
+    throw new Error(
+      "[LOCAL] Sem fonte e sem cache: configure DATABASE_URL (Neon), TURSO_DATABASE_URL+TURSO_AUTH_TOKEN ou GOOGLE_DRIVE_* (checkpoint canônico), " +
+      "ou aponte AURA_CACHE_PATH para um cache já sincronizado. Para primeiro uso vazio deliberado, AURA_LOCAL_BOOTSTRAP_EMPTY=1.",
+    );
+  }
+} else if (isProductionRuntime) {
   initialSqliteDatabase = await loadCanonicalWithRetry();
 } else if (fs.existsSync(localDevelopmentFile) && fs.statSync(localDevelopmentFile).size > 0) {
   initialSqliteBytes = fs.readFileSync(localDevelopmentFile);
@@ -264,7 +327,37 @@ export function isMaintenanceLocked(): boolean {
 }
 // Production state is held in memory and checkpointed to Google Drive by the backup
 // scheduler. The container filesystem is deliberately never used as database storage.
+// MODO LOCAL: o arquivo é o cache operacional — escrita atômica (tmp+rename)
+// com debounce, porque exportar o SQLite inteiro a cada sessão/escrita
+// travaria o aparelho; flushLocalSqliteCache() grava já (shutdown/boot).
+let localCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
+let localCachePersistPending = false;
+export function flushLocalSqliteCache(): void {
+  if (!localMode) return;
+  if (localCachePersistTimer) { clearTimeout(localCachePersistTimer); localCachePersistTimer = null; }
+  localCachePersistPending = false;
+  fs.mkdirSync(path.dirname(localDevelopmentFile), { recursive: true });
+  const tmpPath = localDevelopmentFile + ".tmp-" + process.pid;
+  fs.writeFileSync(tmpPath, sqlJsDb.export());
+  fs.renameSync(tmpPath, localDevelopmentFile);
+  // Toda gravação do cache é escrita ainda não confirmada no checkpoint:
+  // dirty até o backup do Drive confirmar (markLocalCacheSynced). Sem Drive
+  // configurado, dirty só registra que o cache é a cópia operacional viva.
+  writeLocalCacheMeta({ dirty: true, cacheWrittenAt: Date.now() });
+}
 export function persistLocalSqlite() {
+  if (localMode) {
+    localCachePersistPending = true;
+    if (localCachePersistTimer) return;
+    localCachePersistTimer = setTimeout(() => {
+      localCachePersistTimer = null;
+      if (!localCachePersistPending) return;
+      try { flushLocalSqliteCache(); }
+      catch (error: any) { console.error("[LOCAL] Falha ao gravar o cache operacional:", error?.message || String(error)); }
+    }, 250);
+    localCachePersistTimer.unref?.();
+    return;
+  }
   if (!isProductionRuntime) fs.writeFileSync(localDevelopmentFile, sqlJsDb.export());
 }
 export const dbLocal = drizzle(localSqlite, { schema });
@@ -471,7 +564,9 @@ export let tursoClient: any = null;
 // Turso is retained only as a legacy fallback when DATABASE_URL is absent;
 // no Invista Pro/Turso data migration is part of this application's bootstrap.
 
-if (!process.env.DATABASE_URL && process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
+// MODO LOCAL conecta em TODAS as fontes configuradas (Neon + Turso +
+// checkpoint Drive); fora dele, Turso segue legado só sem DATABASE_URL.
+if ((localMode || !process.env.DATABASE_URL) && process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
   try {
     const { createClient } = await import("@libsql/client");
     const { drizzle: drizzleLibsql } = await import("drizzle-orm/libsql");
@@ -479,8 +574,10 @@ if (!process.env.DATABASE_URL && process.env.TURSO_DATABASE_URL && process.env.T
       url: process.env.TURSO_DATABASE_URL,
       authToken: process.env.TURSO_AUTH_TOKEN,
     });
-    dbRemote = drizzleLibsql(tursoClient, { schema });
-    console.log("✅ Turso conectado com sucesso (banco remoto ativo).");
+    if (!process.env.DATABASE_URL) dbRemote = drizzleLibsql(tursoClient, { schema });
+    console.log(localMode
+      ? "[LOCAL] Turso conectado (fonte existente via env)."
+      : "✅ Turso conectado com sucesso (banco remoto ativo).");
   } catch (e) {
     console.error("⚠️  Falha ao conectar ao Turso:", e);
   }
@@ -1509,7 +1606,13 @@ export async function setupExternalMirrors(): Promise<void> {
 
   // In Cloud Run, SQLite is an ephemeral mirror and Turso is the durable source of truth.
   // Hydrate only when explicitly enabled; never overwrite a developer's local database by default.
-  if (isRemoteEnabled && tursoClient && process.env.NODE_ENV !== "production" && process.env.AURA_SYNC_LOCAL_MIRROR_FROM_TURSO === "true") {
+  // MODO LOCAL sem cache/checkpoint (boot remote-merge): hidratar do Turso é
+  // conectar direto na fonte existente — sem exigir NODE_ENV de dev (o build
+  // do app é production). Com cache/checkpoint, só com opt-in explícito,
+  // para nunca sobrescrever escrita offline ainda não sincronizada.
+  const localRemoteMergeBoot = localMode && getLocalBootSource() === "remote-merge";
+  if (tursoClient && (localRemoteMergeBoot ||
+      (isRemoteEnabled && process.env.NODE_ENV !== "production" && process.env.AURA_SYNC_LOCAL_MIRROR_FROM_TURSO === "true"))) {
     const mirrorTables = [...new Set(TABLE_DEFINITIONS
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
       .filter((table): table is string => Boolean(table)))];
@@ -1712,24 +1815,6 @@ export async function verifyNeonInBackground(): Promise<void> {
         ADD COLUMN IF NOT EXISTS cost_price_unit TEXT NOT NULL DEFAULT 'unit',
         ADD COLUMN IF NOT EXISTS sale_price_unit TEXT NOT NULL DEFAULT 'unit',
         ADD COLUMN IF NOT EXISTS package_quantity NUMERIC(12,3) DEFAULT 1;
-      -- menu_items ganhou colunas fiscais no SQLite (ALTERs locais) que o
-      -- Neon nunca recebeu: a paridade acusava missingColumns e derrubava
-      -- o Neon p/ failover a cada boot (21/12/2026). Ensure idempotente,
-      -- só adiciona coluna faltante (nunca altera tipo existente).
-      ALTER TABLE menu_items
-        ADD COLUMN IF NOT EXISTS cest TEXT,
-        ADD COLUMN IF NOT EXISTS icms_aliquota REAL,
-        ADD COLUMN IF NOT EXISTS pis_cst TEXT,
-        ADD COLUMN IF NOT EXISTS pis_aliquota REAL,
-        ADD COLUMN IF NOT EXISTS cofins_cst TEXT,
-        ADD COLUMN IF NOT EXISTS cofins_aliquota REAL,
-        ADD COLUMN IF NOT EXISTS ipi_cst TEXT,
-        ADD COLUMN IF NOT EXISTS ipi_aliquota REAL,
-        ADD COLUMN IF NOT EXISTS fcp_aliquota REAL,
-        ADD COLUMN IF NOT EXISTS unit_type TEXT NOT NULL DEFAULT 'unit',
-        ADD COLUMN IF NOT EXISTS rotation INTEGER NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS image_scale INTEGER NOT NULL DEFAULT 100,
-        ADD COLUMN IF NOT EXISTS codigo_produto TEXT;
     `);
 
     const report = await auditDatabaseParity();
