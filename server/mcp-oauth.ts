@@ -2,35 +2,36 @@ import crypto from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { storage } from "./storage";
 import {
-  CLOUD_RUN_URL,
-  isRemovedRenderHost,
+  canonicalPublicUrl,
+  isStaleAuraUrl,
   mcpIssuerUrl,
   mcpResourceUrl,
 } from "./cloud-run-url";
 
-// 12/12/2026: Google Cloud Run é a única plataforma de produção. Valores de
-// env apontando para host Render removido são ignorados (ver cloud-run-url.ts)
-// e entradas Render da allowlist são filtradas.
+// 22/12/2026: produção no Render. Env antiga (Render antigo/run.app
+// desativado) é ignorada e a URL canônica da plataforma manda (ver
+// cloud-run-url.ts); entradas antigas da allowlist são filtradas.
 const ISSUER = mcpIssuerUrl();
 const RESOURCE = mcpResourceUrl();
 const MCP_RESOURCE = `${RESOURCE}/mcp`;
+const CANONICAL_URL = canonicalPublicUrl();
 const RESOURCE_ALLOWLIST = new Set(
   String(process.env.MCP_RESOURCE_URLS ?? [
     RESOURCE,
     `${RESOURCE}/mcp`,
-    CLOUD_RUN_URL,
-    `${CLOUD_RUN_URL}/mcp`,
+    CANONICAL_URL,
+    `${CANONICAL_URL}/mcp`,
   ].join(","))
     .split(",")
     .map((value) => value.trim().replace(/\/$/, ""))
-    .filter((value) => value && !isRemovedRenderHost(value)),
+    .filter((value) => value && !isStaleAuraUrl(value.replace(/\/mcp$/, ""))),
 );
 // O recurso/issuer resolvidos sempre entram, mesmo se MCP_RESOURCE_URLS
 // trouxer uma lista antiga.
 RESOURCE_ALLOWLIST.add(RESOURCE);
 RESOURCE_ALLOWLIST.add(MCP_RESOURCE);
-RESOURCE_ALLOWLIST.add(CLOUD_RUN_URL);
-RESOURCE_ALLOWLIST.add(`${CLOUD_RUN_URL}/mcp`);
+RESOURCE_ALLOWLIST.add(CANONICAL_URL);
+RESOURCE_ALLOWLIST.add(`${CANONICAL_URL}/mcp`);
 const SECRET = String(process.env.MCP_OAUTH_SECRET ?? "");
 const CLIENT_ID = String(process.env.MCP_OAUTH_CLIENT_ID ?? "https://chatgpt.com/oauth/client.json");
 const codeStore = new Map<string, {

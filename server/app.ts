@@ -1,4 +1,4 @@
-import { CLOUD_RUN_URL, isRemovedRenderHost } from "./cloud-run-url";
+import { canonicalPublicUrl, isRemovedRenderHost } from "./cloud-run-url";
 import express, { type Express, Request, Response, NextFunction } from "express";
 import { randomUUID, randomBytes, scrypt } from "node:crypto";
 import { promisify } from "node:util";
@@ -99,9 +99,9 @@ const healthPayload = () => ({
   // Não existe integração Sentry neste projeto (sem dependência @sentry/* nem
   // DSN): o valor real é false — nunca inventar Sentry configurado.
   sentry: false,
-  revision: process.env.K_REVISION || null,
+  revision: process.env.K_REVISION || process.env.RENDER_GIT_COMMIT || null,
   buildMarker: "bolinha-definitiva-20261221",
-  build: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || null,
+  build: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION || process.env.RENDER_GIT_COMMIT) || null,
   // MODO LOCAL: fonte/cache/sync visíveis no /health (loopback, sem segredos).
   local: localModeStatus(),
 });
@@ -262,7 +262,7 @@ const allowedCorsOrigins = new Set([
   // https://localhost, API no backend local da rede (Victor, 21/12/2026).
   "https://localhost",
   "capacitor://localhost",
-  CLOUD_RUN_URL,
+  canonicalPublicUrl(),
   process.env.APP_URL || "",
   process.env.FRONTEND_URL || "",
   ...(process.env.AURA_ALLOWED_ORIGINS || "").split(","),
@@ -654,7 +654,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     });
 
     app.post("/api/database/backup", requireDatabaseAdmin, async (_req: Request, res: Response) => {
-      const result = await backupSqliteToGoogleDrive();
+      const result = await backupSqliteToGoogleDrive({ force: true });
       if (!result) return res.status(503).json({ accepted: false, error: "Backup SQLite/Google Drive não foi confirmado." });
       res.json({ accepted: true, fileId: result });
     });

@@ -1,6 +1,13 @@
 import fs from "fs";
 import { createHash } from "node:crypto";
+import os from "os";
 import path from "path";
+import {
+  backupMemoryDecision,
+  durableCheckpointDelayMs,
+  firstExportDelayMs,
+  memoryLimitMb,
+} from "./backup-memory.js";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
 import { assertDurableCheckpointWriter } from "./durability.js";
 import { isLocalMode, markLocalCacheSynced } from "./local-mode.js";
@@ -42,6 +49,9 @@ let dailyError: BackupErrorInfo | null = null;
 let listingError: BackupErrorInfo | null = null;
 // Adiamento (RSS/lock) NÃO é erro: é deferred, com retry curto.
 let lastDeferred: { reason: string; at: number } | null = null;
+// Cooldown do adiamento: sem ele o tick de 5s com escrita pendente
+// chamava o backup (fencing Neon + token) sem parar enquanto adiado.
+let deferredUntil = 0;
 // Checkpoint confirmado aprendido do metadado do Drive (outra instância
 // escreveu o canônico): sem isto a servidora em split-brain mostrava
 // idade local velha e amarelo falso.
@@ -95,7 +105,9 @@ export function requestDurableCheckpoint(reason = "write"): void {
   lastDurableWriteReason = reason;
   if (durableCheckpointTimer) clearTimeout(durableCheckpointTimer);
   // Coalesce rajadas (venda = varias escritas) sem esperar os 5min do scheduler.
-  durableCheckpointTimer = setTimeout(() => { void flushDurableCheckpoint(); }, 1500);
+  // No Render Free (512MiB) agrupa 30s: escrita critica ja esta duravel
+  // no Neon; export de ~179MiB a cada venda e pico de memoria a toa.
+  durableCheckpointTimer = setTimeout(() => { void flushDurableCheckpoint(); }, durableCheckpointDelayMs());
 }
 export async function flushDurableCheckpoint(): Promise<string | null> {
   if (durableCheckpointTimer) { clearTimeout(durableCheckpointTimer); durableCheckpointTimer = null; }
@@ -151,6 +163,8 @@ export type GoogleDriveBackupStatus = {
   lastDailyArchiveDate: string | null;
   lastDailyArchiveAt: number | null;
   dailyArchives: Array<{id:string;name:string;modifiedTime?:string;size?:string}>;
+  memoryLimitMb: number | null;
+  deferredUntil: number | null;
   durableWriteGeneration: number;
   checkpointedGeneration: number;
   durableCheckpointPending: boolean;
@@ -294,9 +308,18 @@ async function enforceDailyRetention(token: string) {
   dailyArchiveCount = Math.min(unique.length, DAILY_ARCHIVE_LIMIT);
 }
 
-async function verifyUploadedSqlite(fileId: string, expected: Buffer, token: string, label: string) {
+async function verifyUploadedSqlite(
+  fileId: string,
+  expectedSize: number,
+  expectedMd5: string,
+  headerOk: boolean,
+  token: string,
+  label: string,
+) {
   // Drive exposes a server-computed MD5 for binary files. Compare metadata instead
   // of downloading the full database a second time into Node memory.
+  // MD5/tamanho/assinatura foram calculados em streaming na escrita do
+  // arquivo temporario: nenhum Buffer do banco inteiro fica vivo aqui.
   const response = await driveRequest(
     "/files/" + encodeURIComponent(fileId) + "?fields=id,name,size,md5Checksum",
     {},
@@ -304,16 +327,66 @@ async function verifyUploadedSqlite(fileId: string, expected: Buffer, token: str
   );
   if (!response.ok) throw new Error(label + " não pôde ser consultado para validação (HTTP " + response.status + ").");
   const metadata: any = await response.json();
-  const expectedHash = createHash("md5").update(expected).digest("hex");
-  if (Number(metadata.size) !== expected.byteLength || String(metadata.md5Checksum || "").toLowerCase() !== expectedHash) {
+  if (Number(metadata.size) !== expectedSize || String(metadata.md5Checksum || "").toLowerCase() !== expectedMd5) {
     throw new Error(label + " foi enviado, mas a validação MD5 do Google Drive não corresponde ao conteúdo local.");
   }
-  if (expected.subarray(0, 16).toString("binary") !== "SQLite format 3\u0000") {
+  if (!headerOk) {
     throw new Error(label + " não contém uma assinatura SQLite válida.");
   }
 }
 
-async function uploadSqliteBackup(buffer: Buffer, token: string) {
+type ExportedSqliteFile = {
+  filePath: string;
+  size: number;
+  md5: string;
+  headerOk: boolean;
+};
+
+/**
+ * Exporta o SQLite para arquivo temporario em chunks de 8MiB (views do
+ * Uint8Array, sem copia extra), calculando MD5 no caminho, e SOLTA a
+ * copia do export antes do upload. Pico = RSS + 1 copia (o export em
+ * si, inevitavel no sql.js); upload depois e streaming de disco.
+ */
+function exportSqliteToTempFile(): ExportedSqliteFile {
+  const exportedBytes: Uint8Array = localSqlite.export();
+  const size = exportedBytes.byteLength;
+  if (size < 100) {
+    throw new Error("SQLite exportado está vazio ou inválido.");
+  }
+  const headerOk =
+    Buffer.from(exportedBytes.subarray(0, 16)).toString("binary") ===
+    "SQLite format 3\u0000";
+  const filePath = path.join(
+    os.tmpdir(),
+    "aura-backup-" + process.pid + "-" + Date.now() + ".db",
+  );
+  const hash = createHash("md5");
+  const fd = fs.openSync(filePath, "w");
+  try {
+    const CHUNK = 8 * 1024 * 1024;
+    for (let offset = 0; offset < size; offset += CHUNK) {
+      const view = exportedBytes.subarray(offset, Math.min(size, offset + CHUNK));
+      hash.update(view);
+      let written = 0;
+      while (written < view.byteLength) {
+        written += fs.writeSync(fd, view, written, view.byteLength - written);
+      }
+    }
+    fs.fsyncSync(fd);
+  } catch (error) {
+    try { fs.unlinkSync(filePath); } catch {}
+    throw error;
+  } finally {
+    fs.closeSync(fd);
+    // Devolve a copia de ~179MiB ao GC antes do upload (start.mjs expoe
+    // gc; sem ele, o heap cap menor do Render forca coleta mais cedo).
+    try { (globalThis as any).gc?.(); } catch {}
+  }
+  return { filePath, size, md5: hash.digest("hex"), headerOk };
+}
+
+async function uploadSqliteBackup(filePath: string, size: number, token: string) {
   if (!driveConfig.folderId) throw new Error("GOOGLE_DRIVE_BACKUP_FOLDER_ID não configurado.");
 
   const query = `'${driveConfig.folderId.replace(/'/g, "\\'")}' in parents and name = '${BACKUP_FILENAME}' and trashed = false`;
@@ -323,37 +396,24 @@ async function uploadSqliteBackup(buffer: Buffer, token: string) {
     token,
   );
   const files = ((await listResponse.json()) as any).files || [];
+  const targetId = files[0]?.id
+    ? String(files[0].id)
+    : await createDriveFile(BACKUP_FILENAME, token);
 
-  if (files[0]?.id) {
-    const response = await fetch(
-      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(files[0].id)}?uploadType=media&fields=id,name,size,modifiedTime`,
-      {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(buffer.byteLength),
-        },
-        body: buffer as unknown as BodyInit,
-      },
-    );
-    if (!response.ok) {
-      throw new Error(`Google Drive upload HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
-    }
-    return await response.json() as { id: string; name: string; size?: string };
-  }
-
-  const createdId = await createDriveFile(BACKUP_FILENAME, token);
+  // Streaming de disco (duplex half): o corpo nunca vira Buffer inteiro
+  // na RAM — era a segunda copia que derrubava o Render Free.
   const response = await fetch(
-    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(createdId)}?uploadType=media&fields=id,name,size,modifiedTime`,
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(targetId)}?uploadType=media&fields=id,name,size,modifiedTime`,
     {
       method: "PATCH",
       headers: {
-        Authorization: "Bearer " + token,
+        Authorization: `Bearer ${token}`,
         "Content-Type": "application/octet-stream",
-        "Content-Length": String(buffer.byteLength),
+        "Content-Length": String(size),
       },
-      body: buffer as unknown as BodyInit,
+      body: fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 }) as unknown as BodyInit,
+      // @ts-expect-error duplex e exigido pelo undici p/ body stream
+      duplex: "half",
     },
   );
   if (!response.ok) {
@@ -390,6 +450,8 @@ export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
     lastDailyArchiveDate,
     lastDailyArchiveAt,
     dailyArchives: [],
+    memoryLimitMb: memoryLimitMb(),
+    deferredUntil: deferredUntil || null,
     durableWriteGeneration,
     checkpointedGeneration,
     durableCheckpointPending: checkpointedGeneration < durableWriteGeneration,
@@ -454,21 +516,38 @@ export async function refreshDriveCheckpointMetadata(): Promise<number | null> {
   return driveMetadataInFlight;
 }
 
-export function backupSqliteToGoogleDrive(): Promise<string | null> {
+export function backupSqliteToGoogleDrive(
+  options: { force?: boolean } = {},
+): Promise<string | null> {
   // Single-flight rastreável: quem hiberna/acorda sabe se há export ativo
   // e pode esperar/retomar em vez de deixar export preso sem CPU.
   if (exportInFlight) return exportInFlight;
+  // Cooldown do adiamento (memoria/lock): tick de 5s nao martela fencing
+  // nem token; force (rota manual do admin) reavalia a guarda na hora.
+  if (!options.force && Date.now() < deferredUntil) return Promise.resolve(null);
   exportInFlight = runBackupSqliteToGoogleDrive().finally(() => { exportInFlight = null; });
   return exportInFlight;
+}
+
+function estimatedExportMb(): number {
+  try {
+    const pageCount = Number(localSqlite.exec("PRAGMA page_count")[0]?.values?.[0]?.[0] || 0);
+    const pageSize = Number(localSqlite.exec("PRAGMA page_size")[0]?.values?.[0]?.[0] || 0);
+    if (pageCount > 0 && pageSize > 0) return (pageCount * pageSize) / 1048576;
+  } catch {}
+  const known = Number(lastDriveFileSize || 0);
+  return known > 0 ? known / 1048576 : 0;
 }
 
 async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
   if (!tryAcquireMaintenanceLock("google-drive-backup")) {
     lastDeferred = { reason: "maintenance-lock", at: Date.now() };
+    deferredUntil = Date.now() + 60_000;
     return null;
   }
   lastAttemptAt = Date.now();
   let stage = "config";
+  let exportedFile: ExportedSqliteFile | null = null;
 
   try {
     if (!configured()) {
@@ -476,25 +555,26 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
       return null;
     }
 
-    stage = "fencing";
-    await assertDurableCheckpointWriter();
+    // Guarda de memoria ANTES de fencing/token/export (22/12/2026,
+    // Render Free 512MiB): pico = RSS + copia do export. Adiar e
+    // deferred (nao erro, nao amarela a bolinha), com cooldown de
+    // 5min; escrita critica ja esta duravel no Neon.
+    try { localSqlite.exec("PRAGMA shrink_memory"); } catch {}
     const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
-    if (rssMiB > 1400) {
-      // Adiamento por RSS = deferred, não erro (não amarela a bolinha).
-      lastDeferred = { reason: `rss=${rssMiB}MiB acima do teto seguro de 1400MiB (limite 2Gi)`, at: Date.now() };
-      console.warn("[GOOGLE DRIVE BACKUP] Export adiado: " + lastDeferred.reason);
+    const decision = backupMemoryDecision({
+      rssMb: rssMiB,
+      exportMb: estimatedExportMb(),
+      limitMb: memoryLimitMb(),
+    });
+    if (!decision.allow) {
+      lastDeferred = { reason: decision.reason, at: Date.now() };
+      deferredUntil = Date.now() + 5 * 60_000;
+      console.warn("[GOOGLE DRIVE BACKUP] Export adiado: " + decision.reason);
       return null;
     }
-    try { localSqlite.exec("PRAGMA shrink_memory"); } catch {}
-    stage = "token";
-    const token = await accessToken();
-    console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${rssMiB}MiB uptime=${Math.floor(process.uptime())}s`);
-    stage = "export";
-    const exportedBytes = localSqlite.export();
-    const exported = Buffer.from(exportedBytes.buffer as ArrayBuffer, exportedBytes.byteOffset, exportedBytes.byteLength);
-    if (exported.byteLength < 100) throw new Error("SQLite exportado está vazio ou inválido.");
     // Nunca subir banco vazio por cima do checkpoint com dados (14/12/2026:
-    // instância vazia fez backup, virou o mais novo e zerou as telas).
+    // instancia vazia fez backup, virou o mais novo e zerou as telas).
+    // Contagem ANTES do export: nao gastar o pico de memoria a toa.
     let bizRows = 0;
     for (const t of ["sales","products","transactions","financial_transactions","inventory","batches","inventory_batches","customers"]) {
       try { const r = localSqlite.exec(`SELECT count(*) FROM "${t}"`); bizRows += Number(r[0]?.values?.[0]?.[0] || 0); } catch {}
@@ -502,14 +582,22 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     if (bizRows === 0) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
 
     stage = "fencing";
+    await assertDurableCheckpointWriter();
+    stage = "token";
+    const token = await accessToken();
+    console.log(`[GOOGLE DRIVE BACKUP] Exportando SQLite; rss=${rssMiB}MiB export~${decision.exportMb}MiB limite=${decision.limitMb ?? "sem-limite"}MiB uptime=${Math.floor(process.uptime())}s`);
+    stage = "export";
+    exportedFile = exportSqliteToTempFile();
+
+    stage = "fencing";
     await assertDurableCheckpointWriter(); // fencing de novo: export demorou
     stage = "upload";
-    const uploaded = await uploadSqliteBackup(exported, token);
-    if (!uploaded?.id || Number(uploaded.size || exported.byteLength) <= 0) {
+    const uploaded = await uploadSqliteBackup(exportedFile.filePath, exportedFile.size, token);
+    if (!uploaded?.id || Number(uploaded.size || exportedFile.size) <= 0) {
       throw new Error("Google Drive não confirmou o arquivo SQLite.");
     }
     stage = "verify-md5";
-    await verifyUploadedSqlite(uploaded.id, exported, token, BACKUP_FILENAME);
+    await verifyUploadedSqlite(uploaded.id, exportedFile.size, exportedFile.md5, exportedFile.headerOk, token, BACKUP_FILENAME);
 
     // Sucesso canônico registrado LOGO após o MD5, antes do diário
     // (21/12/2026): diário lento/falhando não pode segurar nem apagar a
@@ -521,16 +609,17 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     markLocalCacheSynced(lastSuccessfulBackupAt);
     driveMetadataCacheAt = Date.now();
     lastDriveFileId = uploaded.id;
-    lastDriveFileSize = String(exported.byteLength);
+    lastDriveFileSize = String(exportedFile.size);
     lastDeferred = null;
+    deferredUntil = 0;
     driveWasUnavailable = false;
-    console.log(`[GOOGLE DRIVE BACKUP] SQLite sincronizado em ${BACKUP_FILENAME} (${exported.byteLength} bytes).`);
+    console.log(`[GOOGLE DRIVE BACKUP] SQLite sincronizado em ${BACKUP_FILENAME} (${exportedFile.size} bytes).`);
 
     const today = dateKeySP();
     if (lastDailyArchiveDate !== today) {
       try {
-        const daily = await saveDailyArchive(uploaded.id, exported.byteLength, createHash("md5").update(exported).digest("hex"), token, today);
-        if (!daily?.id || Number(daily.size || exported.byteLength) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
+        const daily = await saveDailyArchive(uploaded.id, exportedFile.size, exportedFile.md5, token, today);
+        if (!daily?.id || Number(daily.size || exportedFile.size) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
         await enforceDailyRetention(token);
         lastDailyArchiveDate = today;
         lastDailyArchiveAt = Date.now();
@@ -552,7 +641,7 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
       const meta: any = await metadata.json();
       lastDriveFileId = String(meta.id || uploaded.id);
       lastDriveFileModifiedTime = meta.modifiedTime ? String(meta.modifiedTime) : null;
-      lastDriveFileSize = meta.size ? String(meta.size) : String(exported.byteLength);
+      lastDriveFileSize = meta.size ? String(meta.size) : String(exportedFile.size);
       const modifiedAt = Date.parse(String(meta.modifiedTime || ""));
       if (Number.isFinite(modifiedAt)) driveConfirmedAt = Math.max(driveConfirmedAt ?? 0, modifiedAt);
       listingError = null;
@@ -566,6 +655,10 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     console.warn("[GOOGLE DRIVE BACKUP] Falha na sincronização (" + stage + "):", lastError!.message);
     return null;
   } finally {
+    if (exportedFile) {
+      try { fs.unlinkSync(exportedFile.filePath); } catch {}
+      exportedFile = null;
+    }
     releaseMaintenanceLock("google-drive-backup");
   }
 }
@@ -606,16 +699,18 @@ export function startGoogleDriveBackupScheduler() {
     // uptime e morria segundos depois, em ciclo de ~13s — o export+upload
     // imediato no boot (checkpoint velho porque o Drive estava
     // indisponível) é o pico de memória que derrubava o processo.
-    // Primeira tentativa só após 120s de processo estável; a graça de
-    // boot (15min do scheduler, erro cancela) cobre o intervalo honesto.
-    nextBackupNotBefore = Date.now() + 120_000;
-    console.log("[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a 120s (nunca no boot).");
+    // Primeira tentativa só após processo estável (120s; 300s no
+    // Render Free 512MiB, p/ o pico do restore assentar e o GC soltar
+    // o buffer do download); a graça de boot cobre o intervalo honesto.
+    const firstDelayMs = firstExportDelayMs();
+    nextBackupNotBefore = Date.now() + firstDelayMs;
+    console.log(`[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a ${Math.round(firstDelayMs / 1000)}s (nunca no boot).`);
     firstExportTimer = setTimeout(() => {
       firstExportTimer = null;
       if (running || isMaintenanceLocked() || isHibernatingNow()) return;
       running = true;
       void backupSqliteToGoogleDrive().finally(() => { running = false; });
-    }, 120_000);
+    }, firstDelayMs);
     firstExportTimer.unref?.();
   } else if (firstStart) {
     console.log(

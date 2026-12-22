@@ -5,10 +5,10 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { verifyMcpAccessToken } from "./mcp-oauth";
 import { getRuntimeObservability } from "./runtime-observability";
-import { CLOUD_RUN_URL, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
+import { canonicalPublicUrl, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
 
-// 12/12/2026: Google Cloud Run é a única plataforma de produção. Valores de
-// env apontando para host Render removido são ignorados (ver cloud-run-url.ts).
+// 22/12/2026: produção no Render; env antiga é ignorada e a URL
+// canônica da plataforma manda (ver cloud-run-url.ts).
 const RESOURCE_URL = mcpResourceUrl();
 const OAUTH_ISSUER = mcpIssuerUrl();
 
@@ -1236,7 +1236,7 @@ export function registerAuraDirectMcp(app: Express) {
     // contra esta lista. Ela inclui o recurso resolvido, o endpoint canônico
     // do Cloud Run e o endpoint da origem que está atendendo esta requisição
     // (host real, com "trust proxy" ativo no app).
-    const endpoints = new Set<string>([`${RESOURCE_URL}/mcp`, `${CLOUD_RUN_URL}/mcp`]);
+    const endpoints = new Set<string>([`${RESOURCE_URL}/mcp`, `${canonicalPublicUrl()}/mcp`]);
     const host = String(req.get("host") ?? "").trim().toLowerCase();
     const protocol =
       req.protocol === "https" ? "https" : req.protocol === "http" ? "http" : "";

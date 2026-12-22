@@ -37,7 +37,8 @@
     "android:sync": "node scripts/build-android.mjs",
     "android:apk": "node scripts/build-android.mjs --apk",
     "start:local": "AURA_LOCAL_MODE=1 node dist/index.js",
-    "test:local-mode": "node scripts/verify-local-mode.mjs"
+    "test:local-mode": "node scripts/verify-local-mode.mjs",
+    "test:render-aura": "tsx scripts/verify-render-aura.ts"
   },
   "dependencies": {
     "@capacitor/core": "^7.6.11",
