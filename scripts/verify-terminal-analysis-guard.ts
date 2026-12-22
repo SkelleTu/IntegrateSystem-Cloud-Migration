@@ -2,8 +2,11 @@
  * Regressão dos timeouts da análise Bit Action (17/12/2026 17:58, 18:43,
  * 19:58, 20:13, 20:43 Brasília — todos fora de sessão): guarda
  * determinística ANTES da análise pesada, veredito sem sinal com resumo
- * determinístico, payload reduzido/compactado, timeout 60s + retry 45s
- * com jitter e circuit breaker com half-open. Puro, sem banco/corretora:
+ * determinístico, payload reduzido/compactado, timeout 45s + retry 30s
+ * com jitter e circuit breaker com half-open (18/12/2026; o assert
+ * antigo de 60s/45s ficou defasado e foi corrigido na auditoria de
+ * paridade de 22/12/2026 — ver analysisGuard.ts: a Aura não tem
+ * pipeline de IA/LLM no terminal, a análise é determinística). Puro, sem banco/corretora:
  * nenhuma ordem é colocada, contas demo/real intocadas.
  * Rodar: npm run test:terminal-analysis-guard
  */
@@ -133,9 +136,23 @@ const compact = compactCandles(
 );
 assert.deepEqual(compact, [[1_700_000_000, 100.123457, 101.123457, 99.123457, 100.987654, 12.346]]);
 
-// 7) Timeouts/orçamento/jitter do desenho novo.
-assert.equal(ANALYSIS_TIMEOUT_MS, 60_000);
-assert.equal(ANALYSIS_RETRY_TIMEOUT_MS, 45_000);
+// 7) Timeouts/orçamento/jitter do desenho vigente (18/12/2026).
+assert.equal(ANALYSIS_TIMEOUT_MS, 45_000);
+assert.equal(ANALYSIS_RETRY_TIMEOUT_MS, 30_000);
+// Paridade 22/12/2026 com o fix de tail-latency da IA interna (teto
+// total de 110s/ativo): sem IA/LLM na Aura, o teto sequencial por
+// ativo (45s + jitter máx. 2s + retry 30s = 77s) já fica abaixo dos
+// 110s, sem hedge paralelo — tentativa paralela aqui só duplicaria
+// fetch/DB/execução de uma análise determinística de milissegundos.
+assert.ok(ANALYSIS_TIMEOUT_MS + 2_000 + ANALYSIS_RETRY_TIMEOUT_MS <= 110_000);
+// Candles da Aura são entrada de cálculo determinístico (EMA50,
+// range de 50, zonas), não payload de prompt: 380 no total, e
+// reduzir p/ os 132 tuplas do prompt interno mudaria o sinal.
+assert.equal(
+  FULL_CANDLE_LIMITS.h4 + FULL_CANDLE_LIMITS.h1 + FULL_CANDLE_LIMITS.m15 +
+    FULL_CANDLE_LIMITS.m5 + FULL_CANDLE_LIMITS.m1,
+  380,
+);
 assert.ok(ANALYSIS_TIMEOUT_MS + ANALYSIS_RETRY_TIMEOUT_MS < ANALYSIS_ROUND_BUDGET_MS);
 assert.equal(retryJitterMs(() => 0), 500);
 assert.ok(retryJitterMs(() => 0.999) <= 2000);
