@@ -10,7 +10,7 @@ lojas/assinatura sem ganho aqui: a UI já é web e o gargalo é o backend).
 | Cliente | Instalação | Onde roda a UI | Dados/sync |
 |---|---|---|---|
 | Android | Landing ou pós-login → "Instalar no Android" (`beforeinstallprompt`; fallback menu ⋮ → Instalar app). Manifesto, ícones 192/512 maskable e service worker já servidos pela origem pública | CPU/GPU do aparelho, tela cheia standalone, atalhos Caixa/Painel | Mesma origem/backend da web; `/api` nunca cacheado pelo SW |
-| Windows | "Baixar para Windows" → `AuraSystem-Setup.exe` (NSIS, release `aura-system-windows-latest`); AuraPrinter continua em `/api/download/app` (release `auraprinter-latest`) | Electron no PC do usuário, carregando a origem de produção (`AURA_APP_URL` sobrescreve) | Idem; etiquetas pelo AuraPrinter local |
+| Windows | "Baixar para Windows" → `AuraSystem-Setup.exe` (NSIS, release `aura-system-windows-latest`); AuraPrinter continua em `/api/download/app` (release `auraprinter-latest`) | Electron no PC do usuário com **backend embutido local** (correção 21/12/2026 21:50, sem Render/Google Cloud): `electron/main.cjs` sobe `dist/index.js` via `ELECTRON_RUN_AS_NODE`, `AURA_LOCAL_MODE=1`, `127.0.0.1` em porta livre, espera `/health` e carrega a origem local; ao fechar, mata o backend | Backend local conecta **direto nos bancos existentes** (credenciais em `<userData>/aura.env`, nunca no instalador); `<userData>` é só cache operacional (sqlite, uploads, runtime, logs, segredo de sessão gerado). Etiquetas pelo AuraPrinter local |
 | Web | URL pública | Navegador | Idem |
 
 Sincronização em tempo real é a já existente (mesma sessão/conta, APIs e
@@ -52,8 +52,14 @@ código, o Windows SmartScreen pode avisar na primeira instalação
 1. Android: abrir a URL pública no Chrome → botão "Instalar no Android" na
    landing (ou banner pós-login) → app na tela inicial, abre standalone,
    login com a mesma conta, caixa/estoque iguais aos da web.
-2. Windows: baixar `AuraSystem-Setup.exe`, instalar, abrir pelo atalho —
-   deve carregar a produção direto (não `localhost:5010`).
+2. Windows: baixar `AuraSystem-Setup.exe`, instalar, colocar o `aura.env`
+   com as credenciais dos bancos em `%APPDATA%/Aura System/aura.env`, abrir
+   pelo atalho — deve subir o backend embutido em `127.0.0.1` (porta livre,
+   sem Render/Google Cloud) e carregar a interface local após o `/health`.
+   Conferência de configuração: `npm run verify:electron-local`.
+   Empacotamento: `npm run build:electron` (electron-builder NSIS x64,
+   saída em `release/`, `dist/**` + `node_modules` de runtime incl.
+   `sql.js` wasm; payloads de `dist/public/downloads/` ficam fora).
 3. Sync: alterar algo num cliente (ex.: abrir caixa) e conferir no outro
    sem recarregar manualmente onde já há tempo real; deslogar/logar mantém
    o mesmo estado.

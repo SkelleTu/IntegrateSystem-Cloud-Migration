@@ -8,6 +8,7 @@ import {
   stopRuntimeMonitor,
 } from "./runtimeMonitor";
 import { serveStatic } from "./static";
+import { isLocalMode, localHost, localModeStatus, localSourceConfig } from "./local-mode";
 
 installConsoleCapture();
 
@@ -32,6 +33,13 @@ const shutdown = (signal: "SIGINT" | "SIGTERM") => {
   };
   void (async () => {
     try {
+      // MODO LOCAL: cache operacional gravado já, antes de qualquer rede —
+      // fechar o app nunca perde escrita offline.
+      if (isLocalMode()) {
+        const { flushLocalSqliteCache } = await import("./db");
+        flushLocalSqliteCache();
+        if (!localSourceConfig().drive) return;
+      }
       const { backupSqliteToGoogleDrive } = await import("./googleDriveBackup");
       await Promise.race([
         backupSqliteToGoogleDrive(),
@@ -90,6 +98,7 @@ function buildBootstrapApp(): Express {
     sentry: false,
     revision: process.env.K_REVISION || null,
     restoreError: (globalThis as any).__auraRestoreError || null,
+    local: localModeStatus(),
   });
   // /health é LIVENESS (200 assim que a porta abre) — a startup probe do
   // Cloud Run não pode matar a revisão enquanto o checkpoint restaura.
@@ -150,10 +159,12 @@ function buildBootstrapApp(): Express {
     });
 
     const bootStartedAt = Date.now();
+    // MODO LOCAL: loopback apenas, sem reusePort (não existe no Windows).
+    const host = isLocalMode() ? localHost() : "0.0.0.0";
     httpServer.listen(
-      { port, host: "0.0.0.0", reusePort: true },
+      isLocalMode() ? { port, host } : { port, host, reusePort: true },
       () => {
-        console.log(`serving on port ${port} (bootstrap)`);
+        console.log(`serving on ${host}:${port} (bootstrap${isLocalMode() ? ", modo local" : ""})`);
         runtimeEvent("server-listening", `Servidor ouvindo na porta ${port}`, {
           phase: "server",
           progress: 100,
@@ -170,7 +181,9 @@ function buildBootstrapApp(): Express {
     console.log(`[BOOT] initApp concluído em ${Date.now() - bootStartedAt}ms; API pronta`);
     log(`serving on port ${port}`);
 
-    void import("./mcp-compatibility-controller").then(
+    // MODO LOCAL não depende de hosting: sem loop de compatibilidade MCP
+    // contra a URL da nuvem.
+    if (!isLocalMode()) void import("./mcp-compatibility-controller").then(
       ({ startMcpCompatibilityLoop }) => startMcpCompatibilityLoop(),
     ).catch((error) => {
       runtimeError(error, "Falha ao iniciar o loop de compatibilidade MCP");

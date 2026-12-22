@@ -16,6 +16,7 @@ import {
   insertBatchSchema
 } from "../shared/schema";
 import session from "express-session";
+import { sign as signCookieValue } from "cookie-signature";
 import createMemoryStore from "memorystore";
 
 const MemoryStore = createMemoryStore(session);
@@ -29,6 +30,7 @@ import path from "path";
 import fs from "fs";
 import { verifyMcpAccessToken } from "./mcp-oauth";
 import { neonPool } from "./neon-db.js";
+import { isLocalMode, ensureLocalSessionSecret } from "./local-mode.js";
 import { ensureAuditTriggers, localSqlite } from "./db.js";
 import { NeonSessionStore } from "./neon-session-store.js";
 import { registerMarketingAIRoutes } from "./marketing-ai.js";
@@ -872,6 +874,7 @@ export async function registerRoutes(
   });
 
   // Session & Auth Setup
+  ensureLocalSessionSecret(); // modo local: segredo do aparelho, sem hosting
   const sessionSecret = String(process.env.SESSION_SECRET || "").trim();
   if (process.env.NODE_ENV === "production" && sessionSecret.length < 32) {
     throw new Error("[SECURITY] SESSION_SECRET precisa conter pelo menos 32 caracteres em produção; segredo fixo conhecido foi removido.");
@@ -885,6 +888,33 @@ export async function registerRoutes(
   console.log(neonSessionStoreReady && neonPool
     ? "[SESSION] Shared persistent session store: Neon PostgreSQL."
     : "[SESSION] Local SQLite session store active; Neon session store unavailable.");
+  // Ponte de sessão do app nativo local (APK Capacitor, 21/12/2026): a
+  // origem https://localhost do frontend embutido é cross-site para o
+  // backend local (ex.: http://192.168.x.x:5010), então o cookie de sessão
+  // (Secure/SameSite=Lax) não atravessa. O app guarda o id da própria
+  // sessão (emitido no login via header X-Aura-Session, só para quem manda
+  // X-Aura-Native) e o apresenta como Bearer; aqui ele vira o cookie
+  // assinado equivalente antes do express-session. Nenhum segredo de
+  // banco vai para o APK — só a sessão do usuário logado.
+  app.use((req: any, _res: any, next: any) => {
+    try {
+      const auth = String(req.headers?.authorization || "");
+      const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      const queryToken = req.path === "/api/marketing/events"
+        ? String((req.query as any)?.aura_token || "").trim() : "";
+      const sessionId = bearer || queryToken;
+      const hasSessionCookie = /(?:^|;\s*)connect\.sid=/.test(String(req.headers?.cookie || ""));
+      if (sessionId && !hasSessionCookie && /^[A-Za-z0-9_-]{16,128}$/.test(sessionId)) {
+        const secret = String(process.env.SESSION_SECRET || "").trim()
+          || "aura-local-development-only-secret";
+        const signed = "s:" + signCookieValue(sessionId, secret);
+        req.headers.cookie = (req.headers.cookie ? req.headers.cookie + "; " : "")
+          + "connect.sid=" + encodeURIComponent(signed);
+      }
+    } catch {}
+    next();
+  });
+
   app.use(
     session({
       store: sessionStore,
@@ -892,9 +922,13 @@ export async function registerRoutes(
       resave: false,
       saveUninitialized: false,
       cookie: {
-        secure: isIsolatedQaRuntime && process.env.SESSION_COOKIE_SECURE === "false"
-          ? false
-          : process.env.NODE_ENV === "production" || process.env.SESSION_COOKIE_SECURE === "true",
+        // MODO LOCAL: http://127.0.0.1 não é HTTPS — cookie Secure nunca
+        // voltaria e o login cairia a cada request. Só com opt-in explícito.
+        secure: process.env.SESSION_COOKIE_SECURE === "true"
+          ? true
+          : isLocalMode() || (isIsolatedQaRuntime && process.env.SESSION_COOKIE_SECURE === "false")
+            ? false
+            : process.env.NODE_ENV === "production",
         httpOnly: true,
         sameSite: "lax",
         maxAge: 30 * 24 * 60 * 60 * 1000,
@@ -1435,6 +1469,11 @@ export async function registerRoutes(
             console.warn("[AUTH] Auditoria de login falhou (login preservado):", auditError?.message || auditError);
           }
         }
+        // App nativo local: entrega o id da sessão p/ uso como Bearer
+        // (cookie cross-site não atravessa — ver ponte acima).
+        if (String(req.get("x-aura-native") || "") === "1" && req.sessionID) {
+          res.setHeader("X-Aura-Session", req.sessionID);
+        }
         const publicUser: any = toPublicUser(user);
         if (!isMasterAccount(user)) {
           const control = localSqlite.exec("SELECT status,permissions FROM aura_account_controls WHERE user_id=? LIMIT 1",[Number(user.id)])[0]?.values?.[0];
@@ -1592,7 +1631,7 @@ export async function registerRoutes(
       path: "/",
       httpOnly: true,
       sameSite: "lax" as const,
-      secure: process.env.NODE_ENV === "production" || process.env.SESSION_COOKIE_SECURE === "true",
+      secure: process.env.SESSION_COOKIE_SECURE === "true" || (!isLocalMode() && process.env.NODE_ENV === "production"),
     };
     const clearSessionCookie = () => res.clearCookie("connect.sid", cookieOptions);
 

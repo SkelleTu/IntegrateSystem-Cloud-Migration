@@ -1,5 +1,6 @@
 import type { Express, NextFunction, Request, Response } from "express";
 import { localSqlite } from "./db";
+import { isLocalMode } from "./local-mode.js";
 import {
   backupSqliteToGoogleDrive,
   startGoogleDriveBackupScheduler,
@@ -23,6 +24,9 @@ function ensureTable() {
   )`);
 }
 export function isHibernating(): boolean {
+  // MODO LOCAL: hibernação é economia de Cloud Run; no aparelho ela só
+  // travaria o app (503 após 5 min idle). Nunca hiberna local.
+  if (isLocalMode()) return false;
   if (cached !== null) return cached;
   try {
     ensureTable();
@@ -33,6 +37,7 @@ export function isHibernating(): boolean {
   return cached;
 }
 export async function setHibernating(value: boolean, by: string) {
+  if (isLocalMode()) return; // ver isHibernating(): local nunca hiberna
   // Não hibernar com export ativo (21/12/2026): export sob CPU-throttling
   // ficava preso e o checkpoint nunca fechava. Espera o export concluir
   // (teto 3min) antes de aplicar o estado e checkpointar com a flag nova.
@@ -135,7 +140,7 @@ export function wakeOnEntry(req?: Request, res?: Response): boolean {
 }
 
 function startAutoHibernate() {
-  if (autoTimer) return;
+  if (isLocalMode() || autoTimer) return;
   autoTimer = setInterval(() => {
     if (isHibernating()) return;
     if (Date.now() - lastActivityAt < AUTO_HIBERNATE_MS) return;

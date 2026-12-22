@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "tsx server/index.ts",
     "build": "tsx script/build.ts",
-    "build:electron": "npm run build && electron-builder --config electron-builder.config.json --config.npmRebuild=false --config.asar=false --publish never",
+    "build:electron": "npm run build && electron-builder --win nsis --config electron-builder.config.json --publish never",
+    "verify:electron-local": "node scripts/verify-electron-local.mjs",
     "vercel-build": "npm run build",
     "start": "node dist/index.js",
     "check": "tsc",
@@ -32,9 +33,13 @@
     "test:obd2-parser": "tsx scripts/verify-obd2-parser.ts",
     "test:terminal-partial-entry": "tsx scripts/verify-terminal-partial-entry.ts",
     "test:terminal-instant-opening": "tsx scripts/verify-terminal-instant-opening.ts",
-    "test:terminal-deriv-oauth": "tsx scripts/verify-terminal-deriv-oauth.ts"
+    "android:sync": "node scripts/build-android.mjs",
+    "android:apk": "node scripts/build-android.mjs --apk",
+    "start:local": "AURA_LOCAL_MODE=1 node dist/index.js",
+    "test:local-mode": "node scripts/verify-local-mode.mjs"
   },
   "dependencies": {
+    "@capacitor/core": "^7.6.11",
     "@hookform/resolvers": "^5.2.2",
     "@jridgewell/trace-mapping": "^0.3.31",
     "@libsql/client": "^0.17.4",
@@ -77,6 +82,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "connect-pg-simple": "^10.0.0",
+    "cookie-signature": "^1.2.2",
     "date-fns": "^3.6.0",
     "drizzle-orm": "^0.45.4",
     "drizzle-zod": "^0.7.1",
@@ -120,6 +126,8 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
     "@electron-forge/cli": "^7.11.2",
     "@electron-forge/maker-deb": "^7.11.2",
     "@electron-forge/maker-rpm": "^7.11.2",

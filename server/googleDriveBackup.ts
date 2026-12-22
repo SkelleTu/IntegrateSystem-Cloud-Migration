@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import path from "path";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
 import { assertDurableCheckpointWriter } from "./durability.js";
+import { isLocalMode, markLocalCacheSynced } from "./local-mode.js";
 import { isCurrentBackupError, type BackupErrorInfo } from "./dbStatusLogic.js";
 
 const DEFAULT_BACKUP_DIR = "G:\\Meu Drive\\Aura System - Backups\\Banco de Dados\\sqlite";
@@ -98,6 +99,9 @@ export function requestDurableCheckpoint(reason = "write"): void {
 }
 export async function flushDurableCheckpoint(): Promise<string | null> {
   if (durableCheckpointTimer) { clearTimeout(durableCheckpointTimer); durableCheckpointTimer = null; }
+  // MODO LOCAL sem Drive: escrita já está no cache operacional (+ Neon via
+  // flushDurableRows); checkpoint inexistente não é erro.
+  if (isLocalMode() && !configured()) return null;
   // Hibernando: não exportar sem CPU (export preso sob throttling); a
   // pendência fica registrada e o wake retoma via scheduler.
   if (isHibernatingNow()) return null;
@@ -512,6 +516,9 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     // confirmação do checkpoint principal.
     lastSuccessfulBackupAt = Date.now();
     driveConfirmedAt = lastSuccessfulBackupAt;
+    // MODO LOCAL: checkpoint confirmado aposenta o dirty do cache
+    // operacional (escrita offline sincronizada na fonte).
+    markLocalCacheSynced(lastSuccessfulBackupAt);
     driveMetadataCacheAt = Date.now();
     lastDriveFileId = uploaded.id;
     lastDriveFileSize = String(exported.byteLength);
@@ -570,6 +577,12 @@ export function stopGoogleDriveBackupScheduler() {
 
 export function startGoogleDriveBackupScheduler() {
   if (timer || process.env.VERCEL) return;
+  // MODO LOCAL sem Drive configurado: nada a checkpointar (a fonte é
+  // Neon/Turso); scheduler rodando só geraria erro periódico.
+  if (isLocalMode() && !configured()) {
+    console.log("[LOCAL] Checkpoint Drive não configurado; sync segue via Neon/Turso.");
+    return;
+  }
   // Relógio da graça = este (re)início do scheduler (ready ou wake).
   schedulerStartedAt = Date.now();
   const firstStart = !schedulerEverStarted;
