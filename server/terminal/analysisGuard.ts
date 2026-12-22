@@ -36,6 +36,21 @@
  * fallback autoriza ordem (signal sempre null, checklist não avaliado).
  * Checklist 7/7, stop <= 1,5%, RR >= 1:2 e guardas de risco intactos.
  *
+ * Paridade 22/12/2026 (fix de tail-latency da IA do terminal interno:
+ * contexto determinístico, payload de 132 tuplas, saída curta, hedge
+ * paralelo aos 45s, teto de 110s/ativo): NÃO se aplica à Aura porque
+ * aqui não existe pipeline de IA/LLM no terminal — nenhum agente,
+ * prompt ou inferência em server/terminal; a "análise pesada" é
+ * analyzeTimeframes (strategies.ts), função pura e síncrona de
+ * milissegundos sobre os candles já buscados, e o timeout de 45s +
+ * retry de 30s cerca fetch/DB/logs/execução, não um modelo. Os 380
+ * candles de FULL_CANDLE_LIMITS são entrada de cálculo (EMA50, range
+ * de 50, zonas/FVG/order blocks), não payload de prompt: cortá-los
+ * para 132 mudaria o sinal. O teto sequencial por ativo já é
+ * 45s + jitter (<=2s) + 30s = 77s < 110s, sem hedge paralelo (que
+ * aqui só duplicaria fetch/DB e arriscaria execução duplicada).
+ * Checklist 7/7, stop <= 1,5%, RR >= 1:2 e guardas intactos.
+ *
  * Este módulo é puro (sem I/O, sem banco, sem corretora): nenhuma ordem é
  * colocada aqui e conta demo/real não são tocadas.
  */
