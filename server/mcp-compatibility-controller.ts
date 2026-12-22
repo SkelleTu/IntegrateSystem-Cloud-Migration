@@ -1,7 +1,7 @@
 import type { Express, Request, Response } from "express";
 import crypto from "node:crypto";
 import { runtimeEvent } from "./runtimeMonitor";
-import { CLOUD_RUN_URL, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
+import { canonicalPublicUrl, mcpIssuerUrl, mcpResourceUrl } from "./cloud-run-url";
 
 type CompatibilityState = {
   startedAt: string;
@@ -33,8 +33,8 @@ const ISSUER = mcpIssuerUrl();
 const RESOURCE_CANDIDATES = [
   `${RESOURCE}/mcp`,
   RESOURCE,
-  `${CLOUD_RUN_URL}/mcp`,
-  CLOUD_RUN_URL,
+  `${canonicalPublicUrl()}/mcp`,
+  canonicalPublicUrl(),
 ].filter((value, index, all) => value && all.indexOf(value) === index);
 
 const PROTOCOL_CANDIDATES = [

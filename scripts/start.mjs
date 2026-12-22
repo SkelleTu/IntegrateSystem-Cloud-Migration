@@ -1,5 +1,5 @@
 /**
- * Boot da Aura System no Google Cloud Run.
+ * Boot da Aura System (Render Free / Cloud Run).
  *
  * O arquivo de ambiente vem de um secret do Secret Manager montado como
  * volume. O nome novo é /etc/secrets/aura.env (secret `aura-env`); o nome
@@ -27,12 +27,22 @@ const envFile = candidates.find((candidate) => {
   }
 });
 
-// Heap limitado a 1 GiB (restore de checkpoint ~310MB + sql.js WASM precisam de folga no container de 2 GiB): container de 2 GiB precisa de folga para o
-// sql.js (WASM) e buffers; sem teto o V8 cresce até o OOM do Cloud Run.
-const heapArg = `--max-old-space-size=${process.env.AURA_NODE_HEAP_MB || "1024"}`;
+// Heap por plataforma (22/12/2026): Render Free tem 512MiB no total —
+// teto de 1GiB deixava o V8 crescer ate o OOM-kill sem coletar. No
+// Render o heap JS fica em 256MiB (sql.js/WASM e externo ao old-space)
+// e --expose-gc permite soltar a copia do export do backup antes do
+// upload streaming. Cloud Run 2Gi mantem 1GiB. AURA_NODE_HEAP_MB vence.
+const isRender = Boolean(
+  process.env.RENDER === "true" ||
+    process.env.RENDER_EXTERNAL_URL ||
+    process.env.RENDER_SERVICE_ID ||
+    process.env.RENDER_INSTANCE_ID,
+);
+const heapMb = process.env.AURA_NODE_HEAP_MB || (isRender ? "256" : "1024");
+const heapArg = `--max-old-space-size=${heapMb}`;
 const args = envFile
-  ? [heapArg, `--env-file=${envFile}`, "dist/index.js"]
-  : [heapArg, "dist/index.js"];
+  ? [heapArg, "--expose-gc", `--env-file=${envFile}`, "dist/index.js"]
+  : [heapArg, "--expose-gc", "dist/index.js"];
 
 console.log(
   `[BOOT] start.mjs: envFile=${envFile ?? "(nenhum, só process.env)"} ` +
