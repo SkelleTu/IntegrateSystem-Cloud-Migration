@@ -8,6 +8,7 @@ import {
   firstExportDelayMs,
   memoryLimitMb,
 } from "./backup-memory.js";
+import { shouldExportBackup } from "./backup-trigger.js";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
 import { assertDurableCheckpointWriter } from "./durability.js";
 import { isLocalMode, markLocalCacheSynced } from "./local-mode.js";
@@ -21,10 +22,9 @@ const BACKUP_DIR = process.env.AURA_GOOGLE_DRIVE_BACKUP_DIR || (process.platform
 const BACKUP_FILENAME = "sqlite-backup-v2.db";
 const RETRY_UNAVAILABLE_MS = 60 * 1000;
 const BACKUP_INTERVAL_MS = 5 * 60 * 1000;
-// Export periódico de ~179MB a cada 5min é custo/tempo à toa sem escrita
-// durável pendente (essas têm flush próprio): sem pendência, só re-exporta
-// com checkpoint confirmado há >=25min (janela saudável é 30min).
-const CHECKPOINT_MAX_AGE_MS = 25 * 60 * 1000;
+// 22/12/2026 (ordem Victor): sem escrita nova, NUNCA re-exportar o banco
+// inteiro por idade do checkpoint. Parado = consumo zero; só troca
+// informação quando há escrita durável pendente (backup-trigger.ts).
 const DAILY_ARCHIVE_LIMIT = 30;
 
 const driveConfig = {
@@ -693,28 +693,26 @@ export function startGoogleDriveBackupScheduler() {
   if (restoredCheckpointAt != null && (lastSuccessfulBackupAt === null || lastSuccessfulBackupAt < restoredCheckpointAt)) {
     lastSuccessfulBackupAt = restoredCheckpointAt;
   }
-  if (firstStart && restoredCheckpointAge >= BACKUP_INTERVAL_MS) {
-    // Correção 12/12/2026: nunca exportar o SQLite (50+ MiB) logo após o
-    // ready. Medido em produção: a instância ficava pronta aos ~10s de
-    // uptime e morria segundos depois, em ciclo de ~13s — o export+upload
-    // imediato no boot (checkpoint velho porque o Drive estava
-    // indisponível) é o pico de memória que derrubava o processo.
-    // Primeira tentativa só após processo estável (120s; 300s no
-    // Render Free 512MiB, p/ o pico do restore assentar e o GC soltar
-    // o buffer do download); a graça de boot cobre o intervalo honesto.
+  if (firstStart && restoredCheckpointAt === null && confirmedAtLocal() === null) {
+    // Sem checkpoint nenhum: primeiro backup é informação nova de verdade.
+    // Com checkpoint restaurado, o estado É o checkpoint (merge do boot
+    // com mudança pede checkpoint próprio via requestDurableCheckpoint):
+    // exportar de novo a cada boot/wake do Render Free era o consumo
+    // parado — ~179MiB de export+upload sem nada ter mudado.
     const firstDelayMs = firstExportDelayMs();
     nextBackupNotBefore = Date.now() + firstDelayMs;
-    console.log(`[GOOGLE DRIVE BACKUP] Checkpoint antigo; primeira exportação agendada para daqui a ${Math.round(firstDelayMs / 1000)}s (nunca no boot).`);
+    console.log(`[GOOGLE DRIVE BACKUP] Sem checkpoint confirmado; primeira exportação agendada para daqui a ${Math.round(firstDelayMs / 1000)}s (nunca no boot).`);
     firstExportTimer = setTimeout(() => {
       firstExportTimer = null;
       if (running || isMaintenanceLocked() || isHibernatingNow()) return;
+      if (!shouldExportBackup({ pendingWrites: durableWriteGeneration - checkpointedGeneration, confirmedAt: confirmedAtLocal() })) return;
       running = true;
       void backupSqliteToGoogleDrive().finally(() => { running = false; });
     }, firstDelayMs);
     firstExportTimer.unref?.();
   } else if (firstStart) {
     console.log(
-      `[GOOGLE DRIVE BACKUP] Checkpoint restaurado há ${Math.round(restoredCheckpointAge / 1000)}s; exportação imediata dispensada.`
+      `[GOOGLE DRIVE BACKUP] Checkpoint restaurado há ${Math.round(restoredCheckpointAge / 1000)}s; sem escrita nova, nenhuma exportação (parado = consumo zero).`
     );
   }
   // Wake/restart: escrita durável pendente de antes da hibernação retoma já.
@@ -726,27 +724,29 @@ export function startGoogleDriveBackupScheduler() {
     if (isHibernatingNow()) { schedulerWasPaused = true; return; } // tick pula hibernando
     if (schedulerWasPaused) {
       // Voltou a ter uso (wake ou app instalado): relógio da graça
-      // recomeça e o checkpoint velho exporta já, sem esperar o ciclo.
+      // recomeça. Wake sem escrita nova não exporta nada.
       schedulerWasPaused = false;
       schedulerStartedAt = Date.now();
       nextBackupNotBefore = 0;
     }
     if (running || isMaintenanceLocked()) return;
-    if (checkpointedGeneration < durableWriteGeneration) { if (!durableCheckpointInFlight) void flushDurableCheckpoint(); return; } // retry no tick de 5s
-    if (Date.now() < nextBackupNotBefore) return;
-
-    const now = Date.now();
-    // Deferred (RSS/lock) e erro têm retry curto de 60s; sucesso sem
-    // escrita durável pendente só re-exporta aos 25min de idade.
-    const retryDelay = driveWasUnavailable || lastDeferred ? RETRY_UNAVAILABLE_MS : CHECKPOINT_MAX_AGE_MS;
-    const referenceTime = driveWasUnavailable || lastDeferred ? lastAttemptAt : confirmedAtLocal();
-
-    if (!referenceTime || now - referenceTime >= retryDelay) {
-      running = true;
-      void backupSqliteToGoogleDrive().finally(() => {
-        running = false;
-      });
+    // Só consome com informação nova: escrita durável pendente (inclui
+    // retry de erro/adiamento DESSA escrita) ou nenhum checkpoint ainda.
+    // Idade do checkpoint, erro antigo e wake sem escrita: nada exporta.
+    const pendingWrites = durableWriteGeneration - checkpointedGeneration;
+    if (!shouldExportBackup({ pendingWrites, confirmedAt: confirmedAtLocal() })) return;
+    if (pendingWrites > 0) {
+      // Retry da escrita pendente com respiro de 60s após falha/adiamento:
+      // sem martelar export de ~179MiB a cada tick de 5s.
+      const lastTry = Math.max(lastAttemptAt ?? 0, lastDeferred?.at ?? 0);
+      if ((driveWasUnavailable || lastDeferred) && Date.now() - lastTry < RETRY_UNAVAILABLE_MS) return;
+      if (!durableCheckpointInFlight) void flushDurableCheckpoint();
+      return;
     }
+    if (Date.now() < nextBackupNotBefore) return;
+    if (lastAttemptAt && Date.now() - lastAttemptAt < RETRY_UNAVAILABLE_MS) return;
+    running = true;
+    void backupSqliteToGoogleDrive().finally(() => { running = false; });
   }, 5000);
 
   timer.unref?.();
