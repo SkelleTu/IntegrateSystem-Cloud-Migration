@@ -66,6 +66,8 @@ export type DbStatusInput = {
   lastAttemptAt?: number | null;
   /** Export adiado (RSS/lock) — retry curto, não é erro. */
   deferredAt?: number | null;
+  /** Há escrita durável ainda não checkpointada (informação nova). */
+  durableCheckpointPending?: boolean;
 };
 
 export type DbStatusComputed = {
@@ -77,6 +79,8 @@ export type DbStatusComputed = {
   bootGrace: boolean;
   wakeGrace: boolean;
   exporting: boolean;
+  /** Parado e íntegro: checkpoint confirmado, sem escrita pendente. */
+  idleHealthy: boolean;
   errorCurrent: boolean;
   online: boolean;
 };
@@ -133,6 +137,14 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     ((Boolean(input.exportInFlight) &&
       (input.lastAttemptAt == null || now - input.lastAttemptAt < CHECKPOINT_HEALTHY_MS)) ||
       (input.deferredAt != null && now - input.deferredAt < BOOT_GRACE_MS));
+  // 22/12/2026 (ordem Victor): backup só consome com informação nova.
+  // Checkpoint velho SEM escrita pendente e sem erro vigente é estado
+  // saudável parado — idade sozinha nunca amarela nem força export.
+  const idleHealthy =
+    driveAvailable &&
+    confirmedAt !== null &&
+    !input.durableCheckpointPending &&
+    !errorCurrent;
   return {
     confirmedAt,
     confirmedSource,
@@ -142,7 +154,8 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     bootGrace,
     wakeGrace,
     exporting,
+    idleHealthy,
     errorCurrent,
-    online: checkpointHealthy || bootGrace || wakeGrace || exporting,
+    online: checkpointHealthy || bootGrace || wakeGrace || exporting || idleHealthy,
   };
 }

@@ -1287,11 +1287,13 @@ export async function registerRoutes(
       driveBackup.lastSuccessfulBackupAt ?? 0,
       lastRestoredDriveCheckpointAt ?? 0,
     ) || null;
-    const localAgeMs = localConfirmedAt === null ? null : Math.max(0, Date.now() - localConfirmedAt);
     // Idade local >5min ou erro vigente: consultar o metadado do canônico
     // no Drive (cache 45s single-flight) — outra instância pode ter
     // confirmado checkpoint novo que esta servidora ainda não aprendeu.
-    if (driveBackup.available && (localAgeMs === null || localAgeMs > 5 * 60_000
+    // Parado sem escrita pendente: nem metadado do Drive se consulta
+    // (22/12/2026: só consome quando há informação nova para trocar).
+    if (driveBackup.available && (localConfirmedAt === null
+      || driveBackup.durableCheckpointPending
       || isCurrentBackupError(driveBackup.lastError, localConfirmedAt))) {
       await refreshDriveCheckpointMetadata().catch(() => null);
       driveBackup = getGoogleDriveBackupStatus();
@@ -1307,6 +1309,7 @@ export async function registerRoutes(
       exportInFlight: driveBackup.exportInFlight,
       lastAttemptAt: driveBackup.lastAttemptAt,
       deferredAt: driveBackup.deferred?.at ?? null,
+      durableCheckpointPending: driveBackup.durableCheckpointPending,
     });
     const { getReplicaSyncStatus } = await import("./replicaSync.js");
     const replicas = getReplicaSyncStatus();
