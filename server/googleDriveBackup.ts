@@ -349,7 +349,7 @@ type ExportedSqliteFile = {
  * si, inevitavel no sql.js); upload depois e streaming de disco.
  */
 function exportSqliteToTempFile(): ExportedSqliteFile {
-  const exportedBytes: Uint8Array = localSqlite.export();
+  let exportedBytes: Uint8Array | null = localSqlite.export();
   const size = exportedBytes.byteLength;
   if (size < 100) {
     throw new Error("SQLite exportado está vazio ou inválido.");
@@ -379,8 +379,9 @@ function exportSqliteToTempFile(): ExportedSqliteFile {
     throw error;
   } finally {
     fs.closeSync(fd);
-    // Devolve a copia de ~179MiB ao GC antes do upload (start.mjs expoe
-    // gc; sem ele, o heap cap menor do Render forca coleta mais cedo).
+    // Solta a referencia ANTES do GC: com exportedBytes vivo no escopo o
+    // gc() nao coletava a copia de ~179MiB e ela seguia no RSS no upload.
+    exportedBytes = null;
     try { (globalThis as any).gc?.(); } catch {}
   }
   return { filePath, size, md5: hash.digest("hex"), headerOk };
@@ -560,6 +561,10 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     // deferred (nao erro, nao amarela a bolinha), com cooldown de
     // 5min; escrita critica ja esta duravel no Neon.
     try { localSqlite.exec("PRAGMA shrink_memory"); } catch {}
+    // GC ANTES de medir: RSS pos-restore inclui o Buffer ja solto do
+    // checkpoint (~179MiB); sem coletar, a guarda projetava 463+179 e
+    // adiava o checkpoint para sempre no Free (fome de checkpoint).
+    try { (globalThis as any).gc?.(); } catch {}
     const rssMiB = Math.round(process.memoryUsage().rss / 1048576);
     const decision = backupMemoryDecision({
       rssMb: rssMiB,

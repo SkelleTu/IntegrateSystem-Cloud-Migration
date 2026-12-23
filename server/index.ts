@@ -95,8 +95,12 @@ function buildBootstrapApp(): Express {
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
+    heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576),
+    heapTotalMb: Math.round(process.memoryUsage().heapTotal / 1048576),
+    externalMb: Math.round(process.memoryUsage().external / 1048576),
+    arrayBuffersMb: Math.round(process.memoryUsage().arrayBuffers / 1048576),
     sentry: false,
-    revision: process.env.K_REVISION || null,
+    revision: process.env.K_REVISION || process.env.RENDER_GIT_COMMIT || null,
     restoreError: (globalThis as any).__auraRestoreError || null,
     local: localModeStatus(),
   });
