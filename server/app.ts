@@ -436,8 +436,31 @@ export async function initApp(httpServerOverride?: import("http").Server) {
       "CREATE TABLE IF NOT EXISTS aura_account_controls(user_id INTEGER PRIMARY KEY,status TEXT NOT NULL DEFAULT 'active',permissions TEXT NOT NULL DEFAULT '{}',updated_by INTEGER,updated_at INTEGER NOT NULL DEFAULT 0);" +
       "CREATE TABLE IF NOT EXISTS aura_account_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,actor_user_id INTEGER,target_user_id INTEGER,action TEXT NOT NULL,details TEXT NOT NULL DEFAULT '{}',ip_address TEXT,user_agent TEXT,created_at INTEGER NOT NULL DEFAULT 0)",
     );
-    const { restoreDurableMerge, migrateStockUnitsToGramsOnce } = await import("./durability");
+    if (isLocalMode() && getLocalBootSource() === "remote-merge") {
+      // Hidratação Turso ANTES do merge Neon (22/12/2026, divergência
+      // Nataly no EXE): o Turso é espelho velho e a hidratação apaga/
+      // substitui users+enterprises — rodando depois, ela desfazia o
+      // merge durável e a conta nascia sem estabelecimento no aparelho.
+      // Base Turso primeiro; Neon durável por cima é a verdade recente.
+      try {
+        await setupExternalMirrors();
+        localMirrorsHydrated = true;
+      } catch (mirrorError: any) {
+        console.error("[LOCAL] Hidratação da fonte remota falhou; seguindo degradado:", mirrorError?.message || String(mirrorError));
+      }
+    }
+    const { restoreDurableMerge, migrateStockUnitsToGramsOnce, seedMissingIdentityRows } = await import("./durability");
     const durableMerge = await restoreDurableMerge();
+    // Frente canônica (web/checkpoint Drive) semeia no Neon a identidade
+    // que falta (empresas/settings/usuários) para PC/tablet enxergarem a
+    // mesma verdade sem Drive provisionado. Aparelho com cache velho
+    // nunca semeia. Falha aqui degrada com log, nunca derruba o boot.
+    if (!isLocalMode() || getLocalBootSource() === "drive-checkpoint") {
+      try { await seedMissingIdentityRows(); }
+      catch (seedError: any) {
+        console.warn("[DURABILITY] Seed de identidade adiado:", seedError?.message || String(seedError));
+      }
+    }
     // Split-brain Nataly: boot de legado ou merge Neon precisa materializar
     // o checkpoint v2 (fencing) sem esperar escrita nova; atraso evita pico
     // de memória do restore+export no mesmo instante.
@@ -450,17 +473,6 @@ export async function initApp(httpServerOverride?: import("http").Server) {
     // Estoque kg->gramas (uma vez, atômico no Neon + seed durável do estoque)
     // antes das rotas: nenhuma venda/CRUD com unidade ambígua.
     await migrateStockUnitsToGramsOnce();
-    if (isLocalMode() && getLocalBootSource() === "remote-merge") {
-      // Sem cache/checkpoint, a fonte é o banco existente: hidratar do
-      // Turso ANTES de provisionar master/registrar rotas, senão o login
-      // nasce vazio. Falha degrada com motivo, nunca fatal havendo fonte.
-      try {
-        await setupExternalMirrors();
-        localMirrorsHydrated = true;
-      } catch (mirrorError: any) {
-        console.error("[LOCAL] Hidratação da fonte remota falhou; seguindo degradado:", mirrorError?.message || String(mirrorError));
-      }
-    }
     if (isLocalMode()) {
       // Baseline do cache: boot a partir de checkpoint/cache limpo não
       // vira "dirty" só pelas migrações de setup — dirty é escrita de
