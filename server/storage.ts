@@ -20,6 +20,18 @@ import type {
 } from "../shared/schema.js";
 import { eq, desc, asc, and, isNull, gte, lte, or, sql, like, gt, ne, getTableName } from "drizzle-orm";
 import { runtimeEvent } from "./runtimeMonitor";
+import { queueDurableRow, queueDurableRows, flushDurableRows } from "./durability.js";
+
+// Identidade durável (22/12/2026): empresa/usuário alterado aqui confirma
+// no Neon antes de responder, para todas as frentes lerem a mesma verdade.
+async function confirmIdentityDurable(enterpriseId?: number, userId?: number): Promise<void> {
+  if (enterpriseId) {
+    queueDurableRow("enterprises", enterpriseId);
+    queueDurableRows("settings", "enterprise_id=?", [enterpriseId]);
+  }
+  if (userId) queueDurableRow("users", userId);
+  if (enterpriseId || userId) await flushDurableRows();
+}
 
 // sql.js rejects undefined bind values. Remove only undefined optional fields before writes.
 function withoutUndefined<T extends Record<string, any>>(value: T): T {
@@ -396,6 +408,7 @@ export class DatabaseStorage implements IStorage {
       const [rec] = await database.select().from(users).where(eq(users.id, id));
       return rec;
     });
+    await confirmIdentityDurable(undefined, id);
     return updated;
   }
 
@@ -423,6 +436,9 @@ export class DatabaseStorage implements IStorage {
       }
       return newEnterprise;
     });
+    const created = await this.getEnterprise(sharedEnterpriseId);
+    await confirmIdentityDurable(sharedEnterpriseId, sharedAdminId);
+    return created as Enterprise;
   }
 
 
@@ -430,7 +446,7 @@ export class DatabaseStorage implements IStorage {
   // serializes concurrent submissions; an identical retry reuses its result.
   async createAndActivateEnterprise(ownerId: number, enterprise: InsertEnterprise): Promise<Enterprise> {
     this.logAction(`Criação e ativação de estabelecimento: ${enterprise.name}`);
-    return await dualWriteTransaction(async (database: any) => {
+    const activated = await dualWriteTransaction(async (database: any) => {
       // sql.js does not implement PostgreSQL row-locking clauses (.for("update")).
       // Keep this operation inside the SQLite transaction and rely on its serialized writer.
       const [owner] = await database.select({ id: users.id }).from(users)
@@ -473,19 +489,25 @@ export class DatabaseStorage implements IStorage {
       if (!created) throw new Error("Não foi possível confirmar o estabelecimento criado.");
       return created;
     });
+    await confirmIdentityDurable(activated.id, ownerId);
+    return activated;
   }
 
   async updateEnterprise(id: number, update: Partial<Enterprise>): Promise<Enterprise> {
     this.logAction(`Atualização instituição ID:${id}`);
     await db.update(enterprises).set(update).where(eq(enterprises.id, id));
       const [updated] = await db.select().from(enterprises).where(eq(enterprises.id, id));
+    await confirmIdentityDurable(id);
     return updated;
   }
 
   async deleteEnterprise(id: number): Promise<void> {
     this.logAction(`Exclusão instituição ID:${id}`);
+    queueDurableRows("settings", "enterprise_id=?", [id]);
     await db.delete(settings).where(eq(settings.enterpriseId, id));
     await db.delete(enterprises).where(eq(enterprises.id, id));
+    queueDurableRow("enterprises", id);
+    await flushDurableRows();
   }
 
   async getUser(id: number): Promise<User | undefined> {

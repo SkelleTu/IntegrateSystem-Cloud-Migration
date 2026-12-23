@@ -30,6 +30,11 @@ export const DURABLE_TABLES = new Set([
   // persistLocalSqlite() é no-op em produção; sem write-through, conta criada
   // sumia se a instância morresse antes do checkpoint Drive de 5 min.
   "users","aura_account_controls","aura_account_audit",
+  // Identidade completa (22/12/2026, divergência Nataly no EXE): usuário
+  // sem a empresa não loga em frente nenhuma ("conta sem estabelecimento
+  // vinculado"). Empresa+settings viajam junto com users no Neon; antes
+  // só existiam no checkpoint Drive, que PC/tablet não têm provisionado.
+  "enterprises","settings",
   // Funcionários + crédito mensal (21/12/2026): funcionário, descontos de
   // folha, auditoria e o crédito interno que o sustenta, write-through igual.
   "employees","employee_payroll_deductions","employee_audit",
@@ -257,7 +262,7 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
   }
   if (!neonPool) return { merged: 0, generation };
   const r = await neonPool.query(
-    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation, CASE table_name WHEN 'products' THEN 0 WHEN 'inventory' THEN 1 WHEN 'batches' THEN 2 WHEN 'stock_snapshots' THEN 3 WHEN 'batch_logs' THEN 4 WHEN 'inventory_logs' THEN 5 WHEN 'inventory_restocks' THEN 6 ELSE 7 END, row_key", [local]);
+    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation, CASE table_name WHEN 'enterprises' THEN 0 WHEN 'settings' THEN 1 WHEN 'users' THEN 2 WHEN 'aura_account_controls' THEN 3 WHEN 'products' THEN 4 WHEN 'inventory' THEN 5 WHEN 'batches' THEN 6 WHEN 'stock_snapshots' THEN 7 WHEN 'batch_logs' THEN 8 WHEN 'inventory_logs' THEN 9 WHEN 'inventory_restocks' THEN 10 ELSE 11 END, row_key", [local]);
   let merged = 0;
   localSqlite.exec("BEGIN TRANSACTION");
   try {
@@ -293,6 +298,39 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
   persistLocalSqlite();
   console.log(`[DURABILITY] merge Neon->SQLite: ${merged} linhas, geração ${generation} (checkpoint ${local})`);
   return { merged, generation };
+}
+
+/** Seed de identidade a partir da frente CANÔNICA (checkpoint Drive/web):
+ *  empresas/settings/usuários que ainda NÃO existem no Neon entram como
+ *  linhas duráveis; linha existente nunca é sobrescrita por aqui. É o que
+ *  permite PC/tablet (sem Drive provisionado) enxergarem a mesma verdade
+ *  via merge Neon. Chamar só com base canônica — cache velho de aparelho
+ *  semeando por cima recriaria a divergência. */
+export async function seedMissingIdentityRows(): Promise<{ seeded: number }> {
+  if (!neonPool) return { seeded: 0 };
+  const tables = ["enterprises", "settings", "users", "aura_account_controls"];
+  const existing = new Set<string>();
+  const r = await neonPool.query(
+    "SELECT table_name,row_key FROM public.aura_durable_rows WHERE table_name = ANY($1)", [tables]);
+  for (const row of r.rows) existing.add(`${row.table_name}:${row.row_key}`);
+  let seeded = 0;
+  for (const table of tables) {
+    const pk = DURABLE_PK[table] || "id";
+    let ids: any[] = [];
+    try {
+      ids = (localSqlite.exec(`SELECT ${pk} FROM "${table}"`)[0]?.values || []).map((v: any[]) => v[0]);
+    } catch { continue; }
+    for (const id of ids) {
+      if (existing.has(`${table}:${id}`)) continue;
+      queueDurableRow(table, id);
+      seeded++;
+    }
+  }
+  if (seeded > 0) {
+    await flushDurableRows();
+    console.log(`[DURABILITY] seed de identidade: ${seeded} linhas faltantes confirmadas no Neon`);
+  }
+  return { seeded };
 }
 
 const STOCK_TABLES = ["products","batches","batch_logs","inventory","inventory_logs","inventory_restocks","stock_snapshots"];
