@@ -14,6 +14,8 @@ import {
   mcpResourceUrl,
   resolveAuraUrl,
 } from "../server/cloud-run-url.js";
+import { readFileSync } from "node:fs";
+import { writerRevision } from "../server/writer-revision.js";
 import {
   backupMemoryDecision,
   durableCheckpointDelayMs,
@@ -97,5 +99,29 @@ assert.equal(durableCheckpointDelayMs(renderEnv), 30_000);
 assert.equal(durableCheckpointDelayMs(cloudEnv), 1_500);
 assert.equal(firstExportDelayMs(renderEnv), 300_000);
 assert.equal(firstExportDelayMs(cloudEnv), 120_000);
+
+// Fencing: instancia Render nova nunca e a mesma revisao escritora.
+assert.notEqual(
+  writerRevision({ RENDER_GIT_COMMIT: "abc", RENDER_INSTANCE_ID: "i1" }, null),
+  writerRevision({ RENDER_GIT_COMMIT: "abc", RENDER_INSTANCE_ID: "i2" }, null),
+);
+assert.equal(writerRevision({ K_REVISION: "rev-1" }, null), "rev-1");
+assert.equal(writerRevision({}, "tablet-1"), "local-tablet-1");
+assert.equal(writerRevision({}, null), "local");
+
+// npm start passa pelo start.mjs (heap 256MiB + --expose-gc no Render);
+// direto no dist/index.js a guarda de memoria do PR #116 nao valia.
+const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+assert.equal(pkg.scripts.start, "node scripts/start.mjs");
+
+// GC antes de medir o RSS da guarda e copia do export solta antes do GC.
+const backup = readFileSync("server/googleDriveBackup.ts", "utf8");
+assert(
+  backup.indexOf("gc?.()") < backup.indexOf("const rssMiB"),
+  "GC antes da medicao de RSS do checkpoint",
+);
+assert(backup.includes("exportedBytes = null;"), "copia do export solta antes do GC");
+const db = readFileSync("server/db.ts", "utf8");
+assert(db.includes("neonOperational = true;"), "Neon verificado liga neonOperational");
 
 console.log("verify-render-aura: OK");
