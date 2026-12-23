@@ -8,6 +8,7 @@
 import { localSqlite, persistLocalSqlite } from "./db.js";
 import { neonPool } from "./neon-db.js";
 import { isLocalMode, localDeviceId } from "./local-mode.js";
+import { writerRevision } from "./writer-revision.js";
 
 export const DURABLE_TABLES = new Set([
   "sales","sale_items","payments","cash_register","platform_state",
@@ -41,9 +42,7 @@ const DURABLE_PK: Record<string, string> = { aura_account_controls: "user_id" };
 // MODO LOCAL: revisão escritora estável por aparelho (restart do mesmo app
 // não bumpa epoch nem cerca a si mesmo; outro aparelho assumindo é o
 // last-writer do fencing single-writer existente).
-const revision = () => isLocalMode()
-  ? `local-${localDeviceId()}`
-  : process.env.K_REVISION || process.env.AURA_REVISION || "local";
+const revision = () => writerRevision(process.env, isLocalMode() ? localDeviceId() : null);
 // Fail-closed de produção NÃO vale no aparelho: offline, a escrita fica no
 // cache operacional e sincroniza quando a rede voltar.
 const failClosedWithoutNeon = () =>
