@@ -159,6 +159,10 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       // sql.js copied the checkpoint into its WASM heap; release the JS-side
       // 300+ MiB buffer now so GC can reclaim it before schema validation.
       bytes = null;
+      // Sem GC explicito o Buffer de ~179MiB do restore seguia contando
+      // no RSS (463MiB medido no Render 22/12) e a guarda do checkpoint
+      // adiava todo export: RSS+export nunca cabia em 512MiB.
+      try { (globalThis as any).gc?.(); } catch {}
       try {
         const tables = restoredDatabase.exec(
           "SELECT count(*) FROM sqlite_master WHERE type='table'",
@@ -1819,6 +1823,12 @@ export async function verifyNeonInBackground(): Promise<void> {
 
     const report = await auditDatabaseParity();
     if (!report.ok) throw new Error(JSON.stringify(report.mismatches));
+    // neonOperational nunca virava true: credito interno, runtime_events
+    // remotos e criacao de trader ficavam mortos mesmo com Neon saudavel.
+    // So apos a verificacao completa (paridade ok) ele liga; falha acima
+    // cai no catch e volta a false sem derrubar o SQLite local.
+    neonOperational = true;
+    neonSessionStoreReady = true;
     console.log(`[DB] Neon PostgreSQL verified: ${report.tablesChecked} application tables and required columns.`);
     console.log(`[DB] Verificação do Neon em segundo plano concluída em ${Date.now() - startedAt}ms.`);
   } catch (error: any) {
