@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { localSqlite, persistLocalSqlite, tryAcquireMaintenanceLock, releaseMaintenanceLock } from "./db.js";
 import { neonPool } from "./neon-db.js";
+import { isLocalMode } from "./local-mode.js";
 
 const supabaseProject = process.env.SUPABASE_PROJECT_REF?.trim() || "iporgioruideqodqzxjo";
 const supabaseKey =
@@ -43,7 +44,9 @@ function getSnapshotPlan(): ReplicaTable[] {
     // Runtime telemetry is already dual-written to the dedicated runtime_events
     // table in Neon. Replicating its 100k+ historical rows as business data
     // needlessly holds the maintenance lock and delays durable Drive checkpoints.
-    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('aura_replica_outbox','runtime_events') ORDER BY name"
+    // fiscal_settings tem PFX/senha/CSC: segredo nunca replica (mesma regra
+    // do durability.ts). Sessões e tabelas internas de sync idem.
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'aura_durable_%' AND name NOT IN ('aura_replica_outbox','runtime_events','fiscal_settings','fiscal_numbering_local','aura_sessions','user_sessions') ORDER BY name"
   );
   const quote = (value: string) => '"' + value.replace(/"/g, '""') + '"';
   const plan: ReplicaTable[] = [];
@@ -225,6 +228,13 @@ async function finalizeNeon(syncId: string) {
 }
 
 export async function runReplicaSync() {
+  // MODO LOCAL nunca publica snapshot (23/12/2026): o finalize apaga do
+  // Neon/Supabase toda linha fora do snapshot — aparelho com cache velho
+  // apagaria linha que outra frente acabou de gravar. Sync do aparelho é
+  // bidirecional via aura_durable_rows (durability.ts); snapshot é só da
+  // frente canônica/contingência (Render), que já puxa o durável a cada
+  // ciclo antes de fotografar.
+  if (isLocalMode()) return;
   if (running || !tryAcquireMaintenanceLock("replica-sync")) { console.warn("[REPLICA] ciclo adiado: lock ocupado"); setTimeout(()=>void runReplicaSync(),60000).unref?.(); return; }
   running = true;
   try {
@@ -280,8 +290,15 @@ export async function runReplicaSync() {
       }
     }
     if (supabaseError) {
+      const firstTime = lastSupabaseError !== supabaseError;
       lastSupabaseError = supabaseError;
-      console.warn("[REPLICA] Supabase pendente:", supabaseError);
+      // Sem credencial = desativado por desenho (aparelho só com fontes):
+      // info uma vez, não warning a cada ciclo (logs PC 23/12, 28x).
+      if (!supabaseKey) {
+        if (firstTime) console.log("[REPLICA] Supabase desativado neste aparelho (sem credencial); sync segue via Neon.");
+      } else {
+        console.warn("[REPLICA] Supabase pendente:", supabaseError);
+      }
     }
 
     if (!neonError && neonPool) {

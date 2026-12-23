@@ -2,7 +2,12 @@ import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import * as schema from "../shared/pg-schema.js";
 
-const connectionString = process.env.DATABASE_URL?.trim();
+// sslmode=require/prefer/verify-ca na URL gera SECURITY WARNING do pg a
+// cada boot (logs PC 23/12) e mudará de semântica no pg v9. O comportamento
+// vigente já é verify-full (ssl.rejectUnauthorized=true abaixo): declarar
+// explicitamente na string, sem enfraquecer a verificação.
+const connectionString = process.env.DATABASE_URL?.trim()
+  ?.replace(/([?&]sslmode=)(prefer|require|verify-ca)\b/i, "$1verify-full");
 
 // QA isolado só com marca explícita (ex.: serviço Cloud Run de homologação
 // com AURA_QA_RUNTIME=true); em produção DATABASE_URL continua obrigatória.
@@ -30,15 +35,11 @@ export const neonPool = connectionString
     })
   : null;
 
-// Neon poolers reject startup "options"; set the schema on each physical
-// connection before application queries use it.
-if (neonPool) {
-  neonPool.on("connect", (client) => {
-    void client.query("SET search_path TO public").catch((error) => {
-      console.error("[DB] Failed to set Neon search_path to public:", error);
-    });
-  });
-}
+// Sem SET search_path no evento connect: ele corria com a primeira query
+// da aplicação no mesmo client e gerava DeprecationWarning do pg a cada
+// boot (logs PC 23/12). O search_path padrão do Neon já é public e
+// verifyNeonConnection() confere current_schema()='public' de forma
+// honesta; queries do app usam nomes qualificados/public onde importa.
 
 export const neonDb = neonPool ? drizzle(neonPool, { schema }) : null;
 

@@ -31,6 +31,9 @@ const roleLabel = (role?: string) => ({ barber: "Funcionário", admin: "Administ
 
 interface GoogleDriveStatus {
   available: boolean;
+  localMode?: boolean;
+  driveRequired?: boolean;
+  message?: string;
   lastSuccessfulBackupAt: number | null;
   lastErrorMessage: string | null;
 }
@@ -107,7 +110,7 @@ export function StatusBar() {
     ? "offline"
     : dbStatus?.status === "degraded" ? "unstable" : dbStatus?.status;
   const driveChecking = !googleDriveStatus && !googleDriveError;
-  const driveUnavailable = !googleDriveStatus || googleDriveStatus.available === false;
+  const driveUnavailable = !googleDriveStatus || (googleDriveStatus.available === false && googleDriveStatus.driveRequired !== false);
   const driveError = googleDriveStatus?.lastErrorMessage
     || (googleDriveError ? "Não foi possível consultar a integração do Google Drive." : "Google Drive ainda não foi verificado.");
   const driveTooltip = driveChecking
@@ -116,7 +119,9 @@ export function StatusBar() {
       ? driveError
       : googleDriveStatus.lastSuccessfulBackupAt
         ? `Último backup confirmado em ${format(new Date(googleDriveStatus.lastSuccessfulBackupAt), "dd/MM/yyyy HH:mm", { locale: ptBR })}.`
-        : "Integração conectada, mas ainda não há backup concluído confirmado.";
+        : googleDriveStatus.driveRequired === false
+          ? (googleDriveStatus.message || "Drive não exigido neste aparelho; sincronização via Neon (banco).")
+          : "Integração conectada, mas ainda não há backup concluído confirmado.";
 
   return (
     <div className="fixed bottom-0 left-0 w-full h-8 bg-black/80 backdrop-blur-md border-t border-white/10 z-[10000] px-2 md:px-4 flex items-center justify-between text-[10px] uppercase tracking-widest font-bold text-zinc-400 select-none overflow-visible">
@@ -176,6 +181,11 @@ export function StatusBar() {
                   <>
                     <CloudOff className="w-3 h-3 text-red-400 shrink-0" />
                     <span className="text-[9px] text-red-400 truncate">GOOGLE DRIVE INDISPONÍVEL</span>
+                  </>
+                ) : googleDriveStatus?.driveRequired === false ? (
+                  <>
+                    <Cloud className="w-3 h-3 text-green-400 shrink-0" />
+                    <span className="text-[9px] text-green-400 truncate">SYNC VIA NEON</span>
                   </>
                 ) : (
                   <>
