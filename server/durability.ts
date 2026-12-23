@@ -262,7 +262,7 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
   }
   if (!neonPool) return { merged: 0, generation };
   const r = await neonPool.query(
-    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 ORDER BY generation, CASE table_name WHEN 'enterprises' THEN 0 WHEN 'settings' THEN 1 WHEN 'users' THEN 2 WHEN 'aura_account_controls' THEN 3 WHEN 'products' THEN 4 WHEN 'inventory' THEN 5 WHEN 'batches' THEN 6 WHEN 'stock_snapshots' THEN 7 WHEN 'batch_logs' THEN 8 WHEN 'inventory_logs' THEN 9 WHEN 'inventory_restocks' THEN 10 ELSE 11 END, row_key", [local]);
+    "SELECT table_name,row_key,payload,generation FROM public.aura_durable_rows WHERE generation>$1 OR table_name IN ('enterprises','settings','users','aura_account_controls','employees') ORDER BY generation, CASE table_name WHEN 'enterprises' THEN 0 WHEN 'settings' THEN 1 WHEN 'users' THEN 2 WHEN 'aura_account_controls' THEN 3 WHEN 'products' THEN 4 WHEN 'inventory' THEN 5 WHEN 'batches' THEN 6 WHEN 'stock_snapshots' THEN 7 WHEN 'batch_logs' THEN 8 WHEN 'inventory_logs' THEN 9 WHEN 'inventory_restocks' THEN 10 ELSE 11 END, row_key", [local]);
   let merged = 0;
   localSqlite.exec("BEGIN TRANSACTION");
   try {
@@ -271,6 +271,14 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
       if (!DURABLE_TABLES.has(table)) continue;
       const cols = new Set((localSqlite.exec(`PRAGMA table_info("${table}")`)[0]?.values || []).map((c: any[]) => String(c[1])));
       if (!cols.size) continue;
+      // Identidade de geração antiga só preenche linha FALTANTE (aparelho
+      // que bootou código velho e avançou a geração sem a empresa);
+      // linha local existente nunca é sobrescrita por payload velho.
+      if (Number(row.generation) <= local && row.payload !== null) {
+        const pkCol = DURABLE_PK[table] || "id";
+        const exists = localSqlite.exec(`SELECT 1 FROM "${table}" WHERE ${pkCol}=?`, [Number(row.row_key)])[0]?.values?.length;
+        if (exists) continue;
+      }
       if (row.payload === null) {
         if (table === "platform_state") {
           const [e,u] = String(row.row_key).split(":").map(Number);
@@ -308,7 +316,7 @@ export async function restoreDurableMerge(): Promise<{ merged: number; generatio
  *  semeando por cima recriaria a divergência. */
 export async function seedMissingIdentityRows(): Promise<{ seeded: number }> {
   if (!neonPool) return { seeded: 0 };
-  const tables = ["enterprises", "settings", "users", "aura_account_controls"];
+  const tables = ["enterprises", "settings", "users", "aura_account_controls", "employees"];
   const existing = new Set<string>();
   const r = await neonPool.query(
     "SELECT table_name,row_key FROM public.aura_durable_rows WHERE table_name = ANY($1)", [tables]);
