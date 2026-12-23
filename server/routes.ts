@@ -1298,8 +1298,15 @@ export async function registerRoutes(
       await refreshDriveCheckpointMetadata().catch(() => null);
       driveBackup = getGoogleDriveBackupStatus();
     }
+    const durability = getDurabilityStatus();
     const computed = computeDbStatus({
       now: Date.now(),
+      // Modo local: sync é via Neon; Drive ausente no aparelho não amarela.
+      localNeonSync: isLocalMode() ? {
+        configured: durability.durableNeonConfigured,
+        lastSyncAt: Math.max(durability.durableLastPullAt ?? 0, durability.durableLastWriteAt ?? 0) || null,
+        pending: durability.durablePending,
+      } : null,
       driveAvailable: driveBackup.available,
       localConfirmedAt,
       driveConfirmedAt: driveBackup.driveConfirmedAt,
@@ -1315,7 +1322,11 @@ export async function registerRoutes(
     const replicas = getReplicaSyncStatus();
     const fullStatus = isMasterAccount((req as any).user) || Boolean((req as any).auroraOperator || (req as any).mcpClaims);
     const serverBuild = (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev";
-    const message = computed.checkpointFresh
+    const message = computed.localSyncHealthy
+      ? "Banco local ativo e sincronizado via Neon (banco). Drive não é exigido neste aparelho."
+      : isLocalMode()
+        ? "Banco local ativo; sincronização via Neon aguardando confirmação (rede ou escrita pendente)."
+        : computed.checkpointFresh
       ? "Banco principal ativo e checkpoint confirmado no Google Drive."
       : computed.bootGrace || computed.wakeGrace || computed.exporting
         ? "Banco principal ativo e sincronização com o Google Drive em andamento."
@@ -1331,8 +1342,9 @@ export async function registerRoutes(
       // mesmo degradado p/ a StatusBar mostrar INSTÁVEL honesto.
       return res.json({
         status: computed.online ? "online" : "unstable",
-        provider: "google-drive-sqlite",
-        durable: computed.checkpointFresh,
+        provider: isLocalMode() ? "local-neon-sync" : "google-drive-sqlite",
+        durable: computed.checkpointFresh || computed.localSyncHealthy,
+        localSyncHealthy: computed.localSyncHealthy,
         bootGrace: computed.bootGrace,
         wakeGrace: computed.wakeGrace,
         exporting: computed.exporting,
@@ -1348,8 +1360,9 @@ export async function registerRoutes(
     }
     return res.json({
       status: computed.online ? "online" : "degraded",
-      provider: "google-drive-sqlite",
-      durable: computed.checkpointFresh,
+      provider: isLocalMode() ? "local-neon-sync" : "google-drive-sqlite",
+      durable: computed.checkpointFresh || computed.localSyncHealthy,
+      localSyncHealthy: computed.localSyncHealthy,
       bootGrace: computed.bootGrace,
       errorCurrent: computed.errorCurrent,
       checkpointSource: computed.confirmedSource,
@@ -1900,7 +1913,7 @@ export async function registerRoutes(
       if (currentSlug.length >= 3 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(currentSlug)) continue;
       const canonical = String(enterprise.name || "")
         .normalize("NFD")
-        .replace(/\p{Diacritic}/gu, "")
+        .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
@@ -1928,7 +1941,7 @@ export async function registerRoutes(
       const normalizedName = name.trim();
       const baseSlug = normalizedName
         .normalize("NFD")
-        .replace(/\p{Diacritic}/gu, "")
+        .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");

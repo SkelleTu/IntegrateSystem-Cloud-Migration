@@ -371,6 +371,10 @@ export class DatabaseStorage implements IStorage {
 
   private logAction(action: string) {
     this.lastAction = `${action} em ${new Date().toLocaleTimeString('pt-BR')}`;
+    // Leitura de rotina (Consulta usuário a cada poll de status) não é
+    // log nem evento persistido — enchia o painel e gravava no banco a
+    // cada 11s (logs PC 23/12). Escrita/login seguem auditados.
+    if (/^Consulta\b/.test(action)) return;
     console.log(`[DB ACTION]: ${this.lastAction}`);
     runtimeEvent("db-action", action, { phase: "database", operation: action });
   }

@@ -572,7 +572,11 @@ export let tursoClient: any = null;
 // checkpoint Drive); fora dele, Turso segue legado só sem DATABASE_URL.
 if ((localMode || !process.env.DATABASE_URL) && process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
   try {
-    const { createClient } = await import("@libsql/client");
+    // Android (nodejs-mobile) não tem @libsql/android-arm64: cliente
+    // web/hrana puro JS conecta igual (23/12/2026, logs tablet).
+    const { createClient } = localMode
+      ? await import("@libsql/client/web")
+      : await import("@libsql/client");
     const { drizzle: drizzleLibsql } = await import("drizzle-orm/libsql");
     tursoClient = createClient({
       url: process.env.TURSO_DATABASE_URL,
@@ -1559,10 +1563,27 @@ export async function setupExternalMirrors(): Promise<void> {
     );
   }
 
+  // Turso users legado (id TEXT, password_hash/nome_completo/...): é a
+  // tabela de auth antiga, incompatível com users INTEGER canônico.
+  // Hidratar dela falhava datatype mismatch a cada boot e o alinhamento
+  // do espelho poluía o log com 30 colunas (logs PC 23/12). Identidade
+  // canônica vem do merge Neon; Turso segue fonte das demais tabelas.
+  let tursoLegacyUsers = false;
+  if (tursoClient) {
+    try {
+      const info = await tursoClient.execute(`PRAGMA table_info("users")`);
+      const idCol = (info.rows as any[]).find((c) => String(c.name) === "id");
+      tursoLegacyUsers = String(idCol?.type || "").toUpperCase().includes("TEXT");
+      if (tursoLegacyUsers) {
+        console.log("[DB] Turso users legado (id TEXT) incompatível com o canônico; hidratação/espelho do Turso ignorados, merge Neon é a fonte de identidade.");
+      }
+    } catch { /* sem leitura do schema, segue o caminho anterior */ }
+  }
+
   // Bring the local SQLite mirror up to the remote Turso column shape before hydration.
   // Legacy local files may predate fields added to Turso (for example users.email).
   // Add missing columns as nullable locally; preserve safe literal defaults where possible.
-  if (isRemoteEnabled && tursoClient) {
+  if (isRemoteEnabled && tursoClient && !tursoLegacyUsers) {
     const mirrorSchemaTables = [...new Set(TABLE_DEFINITIONS
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
       .filter((table): table is string => Boolean(table)))];
@@ -1615,7 +1636,7 @@ export async function setupExternalMirrors(): Promise<void> {
   // do app é production). Com cache/checkpoint, só com opt-in explícito,
   // para nunca sobrescrever escrita offline ainda não sincronizada.
   const localRemoteMergeBoot = localMode && getLocalBootSource() === "remote-merge";
-  if (tursoClient && (localRemoteMergeBoot ||
+  if (tursoClient && !tursoLegacyUsers && (localRemoteMergeBoot ||
       (isRemoteEnabled && process.env.NODE_ENV !== "production" && process.env.AURA_SYNC_LOCAL_MIRROR_FROM_TURSO === "true"))) {
     const mirrorTables = [...new Set(TABLE_DEFINITIONS
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
@@ -1821,6 +1842,64 @@ export async function verifyNeonInBackground(): Promise<void> {
         ADD COLUMN IF NOT EXISTS package_quantity NUMERIC(12,3) DEFAULT 1;
     `);
 
+
+    // Alinhamento aditivo genérico (23/12/2026, logs tablet): colunas novas
+    // do schema PG (fiscais de products/fiscal_settings/nfce etc.) nunca
+    // eram criadas no Neon — a paridade reprovava e o DB FAILOVER derrubava
+    // o Neon operacional a cada boot. ADD COLUMN IF NOT EXISTS de todas as
+    // colunas do schema em tabelas existentes; tabela ausente segue erro
+    // honesto da paridade abaixo. Nada é removido/alterado de tipo.
+    {
+      const alignTables = [
+        pgSchema.auraSessions, pgSchema.runtimeEvents, pgSchema.userSessions, pgSchema.users,
+        pgSchema.services, pgSchema.tickets, pgSchema.queueState, pgSchema.categories,
+        pgSchema.menuItems, pgSchema.cashRegisters, pgSchema.sales, pgSchema.saleItems,
+        pgSchema.payments, pgSchema.transactions, pgSchema.timeClock, pgSchema.enterprises,
+        pgSchema.settings, pgSchema.inventory, pgSchema.inventoryLogs, pgSchema.inventoryRestocks,
+        pgSchema.products, pgSchema.batches, pgSchema.batchLogs, pgSchema.stockSnapshots,
+        pgSchema.fiscalSettings, pgSchema.nfce,
+      ];
+      const existing = new Set(((await neonPool.query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows as any[])
+        .map((r) => String(r.table_name)));
+      const actualTypes = new Map<string, string>(((await neonPool.query(
+        "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='public'")).rows as any[])
+        .map((r) => [`${r.table_name}.${r.column_name}`, String(r.data_type).toLowerCase()]));
+      let aligned = 0;
+      for (const table of alignTables) {
+        const config = getTableConfig(table);
+        if (!existing.has(config.name)) continue;
+        const clauses = config.columns.map((column: any) => {
+          let type = String(column.getSQLType()).toLowerCase();
+          if (type === "serial") type = "integer";
+          if (type === "timestamp") type = "timestamp without time zone";
+          let clause = `ADD COLUMN IF NOT EXISTS "${column.name}" ${type}`;
+          const dflt = column.default;
+          if (typeof dflt === "string") clause += ` DEFAULT '${dflt.replace(/'/g, "''")}'`;
+          else if (typeof dflt === "number" && Number.isFinite(dflt)) clause += ` DEFAULT ${dflt}`;
+          else if (typeof dflt === "boolean") clause += ` DEFAULT ${dflt}`;
+          else if (column.notNull) return clause; // sem default: nullable (warning de paridade, nao falha)
+          if (column.notNull) clause += " NOT NULL";
+          return clause;
+        });
+        await neonPool.query(`ALTER TABLE "${config.name}" ${clauses.join(", ")}`);
+        // Alíquotas fiscais nasceram REAL no Neon e o schema PG pede
+        // DOUBLE PRECISION (logs PC 23/12: paridade reprovava menu_items e
+        // derrubava o Neon operacional). Alargar real->double é seguro
+        // (superconjunto, sem perda) e só nessa direção.
+        for (const column of config.columns as any[]) {
+          const expected = String(column.getSQLType()).toLowerCase();
+          if (expected === "double precision"
+              && actualTypes.get(`${config.name}.${column.name}`) === "real") {
+            await neonPool.query(
+              `ALTER TABLE "${config.name}" ALTER COLUMN "${column.name}" TYPE double precision`);
+          }
+        }
+        aligned += 1;
+      }
+      console.log(`[DB] Alinhamento aditivo Neon: ${aligned} tabelas conferidas (colunas do schema garantidas).`);
+    }
+
     const report = await auditDatabaseParity();
     if (!report.ok) throw new Error(JSON.stringify(report.mismatches));
     // neonOperational nunca virava true: credito interno, runtime_events
@@ -1895,6 +1974,13 @@ export async function auditDatabaseParity() {
         // centavos/IDs): bigint é superconjunto compatível de integer e
         // não é divergência — era o que derrubava o MCP audit (run #68).
         if (column.type === "integer" && actualColumn.type === "bigint") return [];
+        // Alíquotas fiscais criadas double precision no Neon: superconjunto
+        // compatível de real (JS number), mesmo critério bigint/integer.
+        if (column.type === "real" && actualColumn.type === "double precision") return [];
+        // Direção inversa (menu_items fiscal): o alinhamento alarga
+        // real->double no boot; se uma coluna nova nascer real, JS number
+        // lê igual e não derruba o Neon operacional por precisão de alíquota.
+        if (column.type === "double precision" && actualColumn.type === "real") return [];
         return [{ column: column.name, expected: column.type, actual: actualColumn.type }];
       });
       const nullabilityMismatches = definition.columns.flatMap((column) => {

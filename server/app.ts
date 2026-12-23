@@ -17,6 +17,9 @@ import {
   runtimeEvent,
   startRuntimeMonitor,
   installConsoleCapture,
+  getRuntimeLogs,
+  subscribeRuntimeLogs,
+  runtimeLogOnly,
   enableDurableRuntimePersistence,
 } from "./runtimeMonitor";
 import { supremeOperatorMiddleware } from "./supreme-operator";
@@ -115,6 +118,10 @@ const healthPayload = () => ({
 app.get("/health", (_req: Request, res: Response) => {
   res.status(200).type("application/json").json(healthPayload());
 });
+// Raiz: quem serve é o serveStatic (SPA). Rota JSON aqui quebrava o
+// Electron Windows, que carrega http://127.0.0.1:<porta>/ como interface
+// (provado no PC 23/12: janela abriu no JSON, sem tela). Health é
+// /api/health; frontend Capacitor usa os assets do próprio app.
 app.get("/api/health", (_req: Request, res: Response) => {
   res.status(200).type("application/json").json(healthPayload());
 });
@@ -177,6 +184,38 @@ app.post("/api/app-logs", (req: Request, res: Response) => {
   }
   res.json({ ok: true, accepted: lines.length });
 });
+// Painel de logs 100% em tempo real (Victor 23/12/2026): aberto na
+// landing/login do app (PC/tablet) escancarando rotas/códigos/erros/
+// furos para modificar/corrigir na hora. Leitura: loopback (backend
+// local no próprio aparelho, pré-login), sessão admin/owner ou MCP.
+// Na nuvem sem login admin, nada vaza.
+const canReadLiveLogs = (req: Request): boolean => {
+  const token = req.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  if (token && verifyMcpAccessToken(token, "aura.read")) return true;
+  const role = String((req as any).user?.role || "").toLowerCase();
+  if (typeof (req as any).isAuthenticated === "function" && (req as any).isAuthenticated()
+    && ["owner", "admin"].includes(role)) return true;
+  return ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(String(req.ip || ""));
+};
+app.get("/api/logs", (req: Request, res: Response) => {
+  if (!canReadLiveLogs(req)) return res.status(401).json({ ok: false, error: "Logs: localhost/admin/MCP necessario" });
+  const since = Math.max(0, Number(req.query.since ?? 0) || 0);
+  const limit = Math.min(1000, Math.max(1, Number(req.query.limit ?? 500) || 500));
+  const events = getRuntimeLogs(since, limit);
+  res.json({ ok: true, events, lastSequence: events.length ? events[events.length - 1].sequence : since,
+    errors: events.filter((e) => e.level === "error").length });
+});
+app.get("/api/logs/stream", (req: Request, res: Response) => {
+  if (!canReadLiveLogs(req)) return res.status(401).json({ ok: false, error: "Logs: localhost/admin/MCP necessario" });
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  const since = Math.max(0, Number(req.query.since ?? 0) || 0);
+  for (const e of getRuntimeLogs(since, 1000)) res.write(`data: ${JSON.stringify(e)}\n\n`);
+  const unsub = subscribeRuntimeLogs((e) => { try { res.write(`data: ${JSON.stringify(e)}\n\n`); } catch {} });
+  const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch {} }, 15_000);
+  ping.unref?.();
+  req.on("close", () => { unsub(); clearInterval(ping); });
+});
+
 app.get("/api/app-logs", (req: Request, res: Response) => {
   const token = req.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   const mcpAuthorized = Boolean(token && verifyMcpAccessToken(token, "aura.read"));
@@ -241,7 +280,7 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     res.setHeader("Retry-After", "3600");
     return res.status(503).json({ hibernating: true, message: "Aura hibernando. Acorde com a conta mestre." });
   }
-  if (appReady || req.path === "/health" || req.path === "/runtime/status" || req.path === "/app-logs") return next();
+  if (appReady || req.path === "/health" || req.path === "/runtime/status" || req.path === "/app-logs" || req.path === "/logs" || req.path === "/logs/stream") return next();
   res.status(503).json({ message: "Servidor iniciando. Tente de novo em instantes." });
 });
 // AUDITORIA 18/12/2026 P0 (furo 17/12): wake-on-entry ANTES do estatico,
@@ -371,7 +410,11 @@ app.use((req, res, next) => {
     const duration = Date.now() - start;
 
     // Só erro/lentidão viram evento persistido; request normal é só log.
-    if (res.statusCode >= 400 || duration > 2000) runtimeEvent("http-request", `${req.method} ${requestPath}`, {
+    // 401 de sonda pré-login (user/auth/me/activity) é esperado, não erro.
+    const unauthProbe = res.statusCode === 401 && (
+      requestPath === "/api/user" || requestPath === "/api/auth/me" ||
+      requestPath === "/api/hibernation/activity");
+    if (!unauthProbe && (res.statusCode >= 400 || duration > 2000)) runtimeEvent("http-request", `${req.method} ${requestPath}`, {
       phase: "http",
       method: req.method,
       path: requestPath,
@@ -383,8 +426,28 @@ app.use((req, res, next) => {
       operatorMode: res.locals.operatorMode || null,
     });
 
-    if (requestPath.startsWith("/api") && requestPath !== "/api/runtime/event") {
+    // Polling de status com sucesso não é log (logs PC 23/12: 343x
+    // db/status + 62x google-drive/status enchiam o painel e escondiam
+    // erro de verdade). Erro (>=400) e lentidão (>2s) sempre aparecem.
+    const quietUnauthProbe = res.statusCode === 401 && (
+      requestPath === "/api/user" || requestPath === "/api/auth/me" ||
+      requestPath === "/api/hibernation/activity");
+    const quietPolling = quietUnauthProbe || (res.statusCode < 400 && duration <= 2000 && (
+      requestPath === "/api/db/status" ||
+      requestPath === "/api/google-drive/status" ||
+      requestPath === "/api/hibernation/activity" ||
+      requestPath === "/api/hibernation" ||
+      requestPath === "/api/user" ||
+      requestPath === "/api/platform-state"));
+    if (!quietPolling && requestPath.startsWith("/api") && requestPath !== "/api/runtime/event") {
       log(`${req.method} ${requestPath} ${res.statusCode} in ${duration}ms`, "express");
+      if (!requestPath.startsWith("/api/logs")) {
+        runtimeLogOnly("http-route", `${req.method} ${requestPath} ${res.statusCode} ${duration}ms`, {
+          phase: "http", method: req.method, path: requestPath,
+          statusCode: res.statusCode, durationMs: duration,
+          traceId: res.locals.traceId || null, requestId: res.locals.requestId || null,
+        });
+      }
     }
   });
 
@@ -449,6 +512,9 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         console.error("[LOCAL] Hidratação da fonte remota falhou; seguindo degradado:", mirrorError?.message || String(mirrorError));
       }
     }
+    // Colunas fiscais (products cest/icms/pis/cofins, nfce) ANTES do merge:
+    // sem elas o payload durável perdia a coluna no boot (failover fiscal).
+    try { (await import("./fiscal/fiscal-store")).ensureFiscalTables(); } catch {}
     const { restoreDurableMerge, migrateStockUnitsToGramsOnce, seedMissingIdentityRows } = await import("./durability");
     const durableMerge = await restoreDurableMerge();
     // Frente canônica (web/checkpoint Drive) semeia no Neon a identidade
@@ -522,7 +588,9 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         process.env.AURA_MASTER_PASSWORD = "";
       }
     } else {
-      console.log("[BOOT] Master account provisioning skipped; secure master secret is not configured.");
+      // Modo local: identidade canônica vem do merge Neon, sem segredo
+      // master no aparelho — não é erro nem warning.
+      if (!isLocalMode()) console.log("[BOOT] Master account provisioning skipped; secure master secret is not configured.");
     }
 
     // Explicitly authorized, narrowly scoped bootstrap for the named MCP operator.
@@ -615,7 +683,8 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         typeof (req as any).isAuthenticated === "function" &&
         (req as any).isAuthenticated() &&
         ["owner", "admin"].includes(role);
-      if (!adminSession && !mcpAuthorized) {
+      const localOnly = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(String(req.ip || ""));
+      if (!adminSession && !mcpAuthorized && !localOnly) {
         return res.status(401).json({ ok: false, error: "Authenticated administrator or scoped MCP token required" });
       }
       res.json(await getRuntimeObservability({
@@ -694,12 +763,18 @@ export async function initApp(httpServerOverride?: import("http").Server) {
           durable: status.available && !status.durableCheckpointPending,
           lastSuccessfulBackupAt: status.lastSuccessfulBackupAt,
           durableCheckpointPending: status.durableCheckpointPending,
-          lastErrorMessage: status.available ? null : "Google Drive indisponível no momento.",
+          // Modo local: Drive não provisionado no aparelho não é falha —
+          // sync é via Neon. Só nuvem trata ausência como indisponível.
+          localMode: isLocalMode(),
+          driveRequired: !isLocalMode(),
+          lastErrorMessage: status.available || isLocalMode() ? null : "Google Drive indisponível no momento.",
           errorCurrent: status.errorCurrent,
           serverBuild: (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev",
           message: status.available
             ? "Google Drive conectado."
-            : "Google Drive indisponível no momento.",
+            : isLocalMode()
+              ? "Drive não exigido neste aparelho; sincronização via Neon (banco)."
+              : "Google Drive indisponível no momento.",
           timestamp: Date.now(),
         });
       }
@@ -854,6 +929,13 @@ export async function initApp(httpServerOverride?: import("http").Server) {
         phase: "initialization",
         progress: 30,
       });
+      // Sync bidirecional via Neon (30s): puxa escrita das outras frentes
+      // (PC/tablet/Render) sem roubar fencing e sobe a fila pendente.
+      // Roda também hibernando? Não: hibernação é economia; ao acordar o
+      // ciclo seguinte reconcilia. Local e Render ligam igual.
+      if (!isHibernating()) {
+        try { (await import("./durability")).startDurableSyncScheduler(); } catch {}
+      }
       if (!isHibernating()) startReplicaSyncScheduler();
       runtimeEvent("database-replica", "Fila persistente iniciada após o agendamento prioritário do backup SQLite/Google Drive", {
         phase: "initialization",

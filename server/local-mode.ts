@@ -126,6 +126,15 @@ export function writeLocalCacheMeta(patch: Partial<LocalCacheMeta>): LocalCacheM
 }
 
 /** Checkpoint do Drive confirmado: cache deixa de estar dirty. */
+/** Sync via Neon confirmado e sem Drive configurado (tablet/PC): dirty
+ *  limpa — antes só o checkpoint do Drive limpava e o cacheDirty ficava
+ *  true para sempre no aparelho sem Drive (23/12/2026, logs tablet).
+ *  Com Drive, dirty continua protegendo escrita offline do restore. */
+export function markLocalCacheNeonSynced(): void {
+  if (!isLocalMode() || localSourceConfig().drive) return;
+  writeLocalCacheMeta({ dirty: false });
+}
+
 export function markLocalCacheSynced(driveCheckpointAt = Date.now()): void {
   if (!isLocalMode()) return;
   writeLocalCacheMeta({ dirty: false, driveCheckpointAt });

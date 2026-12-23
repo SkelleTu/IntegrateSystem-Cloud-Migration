@@ -6,7 +6,7 @@
 (function () {
   "use strict";
   if (window.AuraLogs) return;
-  var APP_VERSION = "1.0.3";
+  var APP_VERSION = "1.1.9";
   var LS_QUEUE = "aura.logs.queue", LS_DEVICE = "aura.logs.deviceId", LS_BASE = "aura.apiBase";
   var MAX_QUEUE = 300, flushing = false, failures = 0;
 
@@ -181,9 +181,41 @@
       '<button id="aura-logs-send" style="flex:1;padding:12px;border:0;border-radius:10px;background:#0ea5e9;color:#fff;font-weight:600">Enviar agora</button>' +
       '<button id="aura-logs-copy" style="flex:1;padding:12px;border:1px solid #2b4a5f;border-radius:10px;background:#0d1521;color:#e8f6ff">Copiar</button>' +
       '<button id="aura-logs-clear" style="flex:1;padding:12px;border:1px solid #2b4a5f;border-radius:10px;background:#0d1521;color:#e8f6ff">Limpar</button>' +
-      '<button id="aura-logs-close" style="flex:1;padding:12px;border:1px solid #2b4a5f;border-radius:10px;background:#0d1521;color:#e8f6ff">Fechar</button></div>' + rows;
+      '<button id="aura-logs-close" style="flex:1;padding:12px;border:1px solid #2b4a5f;border-radius:10px;background:#0d1521;color:#e8f6ff">Fechar</button></div>' +
+      '<h2 style="font-size:16px;margin:16px 0 4px">Sistema 100% — backend, rotas, erros (tempo real)</h2>' +
+      '<p id="aura-sys-status" style="opacity:.8;font-size:13px;margin:0 0 8px">Carregando logs do backend...</p>' +
+      '<div id="aura-sys-logs"></div>' +
+      '<h2 style="font-size:16px;margin:16px 0 4px">Frontend / aparelho</h2>' + rows;
     document.body.appendChild(box);
-    document.getElementById("aura-logs-close").onclick = function () { box.remove(); };
+    var sysTimer = null;
+    function loadSystem() {
+      var st = document.getElementById("aura-sys-status");
+      var el = document.getElementById("aura-sys-logs");
+      if (!st || !el) { if (sysTimer) clearInterval(sysTimer); return; }
+      originalFetch(internalBase() + "/api/runtime/observability?limit=150", { credentials: "include" })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          var evs = (d && (d.events || d.items || d.logs)) || [];
+          var errs = evs.filter(function (e) {
+            return /error|erro|fail|falha|401|403|404|500|503/i.test(JSON.stringify(e).slice(0, 500));
+          }).length;
+          st.innerHTML = errs
+            ? '<b style="color:#f87171">ERRO ACUSADO: ' + errs + ' evento(s) de erro/falha no backend</b> · ' + evs.length + ' eventos · atualiza a cada 3s'
+            : '<b style="color:#34d399">Sem erro acusado</b> · ' + evs.length + ' eventos do backend · atualiza a cada 3s';
+          el.innerHTML = evs.slice().reverse().map(function (e) {
+            var txt = sanitize(typeof e === "string" ? e : JSON.stringify(e));
+            var bad = /error|erro|fail|falha/i.test(txt.slice(0, 500));
+            return '<div style="border:1px solid ' + (bad ? "#7f1d1d" : "#1e3a4f") + ';border-radius:10px;padding:8px;margin:6px 0;background:#0d1521;font-size:12px;word-break:break-word">' +
+              escapeHtml(txt.slice(0, 900)) + "</div>";
+          }).join("") || '<p style="opacity:.8">Backend sem eventos ainda.</p>';
+        })
+        .catch(function (err) {
+          st.innerHTML = '<b style="color:#f87171">ERRO ACUSADO: backend de logs nao respondeu</b> — ' + escapeHtml(err && err.message || err);
+        });
+    }
+    loadSystem();
+    sysTimer = setInterval(loadSystem, 3000);
+    document.getElementById("aura-logs-close").onclick = function () { if (sysTimer) clearInterval(sysTimer); box.remove(); };
     document.getElementById("aura-logs-clear").onclick = function () { saveQueue([]); box.remove(); show(); };
     document.getElementById("aura-logs-copy").onclick = function () {
       try { navigator.clipboard.writeText(JSON.stringify(queue(), null, 2)); } catch (e) {}
