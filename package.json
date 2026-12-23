@@ -12,7 +12,7 @@
     "build:electron": "npm run build && electron-builder --win nsis --config electron-builder.config.json --publish never",
     "verify:electron-local": "node scripts/verify-electron-local.mjs",
     "vercel-build": "npm run build",
-    "start": "node dist/index.js",
+    "start": "node scripts/start.mjs",
     "check": "tsc",
     "db:push": "drizzle-kit push",
     "test:session-store": "tsx scripts/verify-turso-session-store.ts",
