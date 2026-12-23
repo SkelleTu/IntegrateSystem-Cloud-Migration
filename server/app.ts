@@ -95,6 +95,10 @@ const healthPayload = () => ({
   timestamp: new Date().toISOString(),
   uptimeSeconds: Math.floor(process.uptime()),
   rssMb: Math.round(process.memoryUsage().rss / 1048576),
+  heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576),
+  heapTotalMb: Math.round(process.memoryUsage().heapTotal / 1048576),
+  externalMb: Math.round(process.memoryUsage().external / 1048576),
+  arrayBuffersMb: Math.round(process.memoryUsage().arrayBuffers / 1048576),
   // Correção 12/12/2026: o /health não devolvia a chave `sentry` (run #19).
   // Não existe integração Sentry neste projeto (sem dependência @sentry/* nem
   // DSN): o valor real é false — nunca inventar Sentry configurado.
