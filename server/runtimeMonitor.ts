@@ -40,6 +40,50 @@ const heartbeatMs = Math.max(
 );
 
 let sequence = 0;
+let lastRemotePersistWarnAt = 0;
+// Anel de logs em tempo real (Victor 23/12/2026): 100% do sistema visível
+// no painel aberto na landing/login — rotas, console, erros, furos.
+// Só memória (últimos 1000), sem custo de arquivo/banco por linha; a
+// persistência continua nas regras existentes do runtimeEvent.
+export type RuntimeLogRecord = {
+  sequence: number; timestamp: string; event: string; message: string;
+  level: "error" | "warn" | "info"; data: Record<string, unknown>;
+};
+const logRing: RuntimeLogRecord[] = [];
+const logListeners = new Set<(r: RuntimeLogRecord) => void>();
+function levelOf(event: string, data: Record<string, unknown>): RuntimeLogRecord["level"] {
+  const l = String(data.level || "").toLowerCase();
+  if (l === "error" || event === "error" || /error|failed|rejection|exception/.test(event)) return "error";
+  if (l === "warn" || /warn|deferred|retry/.test(event)) return "warn";
+  const sc = Number(data.statusCode || 0);
+  if (sc >= 500) return "error";
+  if (sc >= 400) return "warn";
+  return "info";
+}
+function pushLogRing(event: string, message: string, data: Record<string, unknown>, seq?: number) {
+  const rec: RuntimeLogRecord = {
+    sequence: seq ?? sequence, timestamp: new Date().toISOString(),
+    event, message: String(message).slice(0, 2000),
+    level: levelOf(event, data),
+    data: redact(data) as Record<string, unknown>,
+  };
+  logRing.push(rec);
+  if (logRing.length > 1000) logRing.splice(0, logRing.length - 1000);
+  for (const fn of logListeners) { try { fn(rec); } catch {} }
+  return rec;
+}
+/** Linha só do painel ao vivo (ex.: cada rota HTTP): não grava arquivo/banco. */
+export function runtimeLogOnly(event: string, message: string, data: Record<string, unknown> = {}) {
+  sequence += 1;
+  return pushLogRing(event, message, data, sequence);
+}
+export function getRuntimeLogs(since = 0, limit = 500): RuntimeLogRecord[] {
+  return logRing.filter((r) => r.sequence > since).slice(-limit);
+}
+export function subscribeRuntimeLogs(fn: (r: RuntimeLogRecord) => void): () => void {
+  logListeners.add(fn);
+  return () => logListeners.delete(fn);
+}
 let heartbeatTimer: NodeJS.Timeout | undefined;
 let lastPhase = "server";
 let lastMessage = "Inicializando servidor";
@@ -181,6 +225,7 @@ export function runtimeEvent(
     data: enrichedData,
   };
 
+  pushLogRing(event, message, enrichedData, sequence);
   // Eventos ruidosos/de rotina não gravam em arquivo nem banco (custo/OOM):
   // heartbeat, sucesso de rede e navegação ficam só no estado em memória.
   const noisy = /heartbeat|request-success|route-change|window-focus|window-blur|visibility-change|ui-click|ui-focus|ui-change/.test(event);
@@ -287,11 +332,17 @@ async function persistRuntimeEvent(record: {
     ]);
 
     if (localResult.status === "rejected" || remoteResult.status === "rejected") {
-      // Best-effort compensation avoids leaving a one-sided event behind.
+      // Evento local NUNCA é apagado por falha remota (logs PC 23/12:
+      // Turso fetch failed apagava o evento e virava erro no painel).
+      // Local é a verdade do aparelho; remoto é espelho best-effort.
       if (localResult.status === "fulfilled" && remoteResult.status === "rejected") {
-        const cleanup = localSqlite.prepare("DELETE FROM runtime_events WHERE session_id = ? AND sequence = ?");
-        try { cleanup.run([record.sessionId, record.sequence]); } finally { cleanup.free(); }
-        persistLocalSqlite();
+        const now = Date.now();
+        if (now - lastRemotePersistWarnAt > 5 * 60_000) {
+          lastRemotePersistWarnAt = now;
+          originalConsole.warn("[RUNTIME OBSERVABILITY] evento guardado local; espelho remoto falhou (nova tentativa nos próximos eventos):",
+            String((remoteResult as PromiseRejectedResult).reason));
+        }
+        return;
       } else if (localResult.status === "rejected" && remoteResult.status === "fulfilled") {
         if (neonPool && neonOperational) {
           await neonPool.query(

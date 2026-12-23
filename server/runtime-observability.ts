@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { and, asc, eq, gt } from "drizzle-orm";
+import { and, asc, desc, eq, gt } from "drizzle-orm";
 import { runtimeEvents } from "../shared/pg-schema.js";
 import { db } from "./db";
 
@@ -83,7 +83,7 @@ function parseFileFallback(query: RuntimeObservationQuery) {
     }
   }
 
-  const events = parsed.slice(0, limit);
+  const events = sinceSequence > 0 ? parsed.slice(0, limit) : parsed.slice(-limit);
   const latestSequence = events.length
     ? Number(events[events.length - 1].sequence ?? sinceSequence)
     : sinceSequence;
@@ -126,11 +126,11 @@ export async function getRuntimeObservability(query: RuntimeObservationQuery = {
       .select()
       .from(runtimeEvents)
       .where(and(...conditions))
-      .orderBy(asc(runtimeEvents.id))
+      .orderBy(sinceSequence > 0 ? asc(runtimeEvents.id) : desc(runtimeEvents.id))
       .limit(limit + 1);
 
     const hasMore = rows.length > limit;
-    const selected = rows.slice(0, limit);
+    const selected = sinceSequence > 0 ? rows.slice(0, limit) : rows.slice(0, limit).reverse();
     const events = selected.map((row: any) => ({
       id: row.id,
       sequence: row.id,

@@ -86,10 +86,13 @@ export function HibernationButton() {
 // (hiberna sozinho aos 5 min); aqui só avisamos a atividade (throttle
 // 20s) e, vencidos 5 min locais sem interação, conferimos 1× o estado
 // para mostrar o overlay sem polling.
-function useRealActivity(onIdleCheck: () => void) {
+function useRealActivity(onIdleCheck: () => void, enabled: boolean) {
   const lastPing = useRef(0);
   const idleTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
+    // Sem sessão o servidor responde 401 ao ping (logs PC 23/12): só
+    // avisa atividade com usuário logado.
+    if (!enabled) return;
     const app = isInstalledApp(); // app: ping silencioso, sem overlay/idle-check
     const ping = () => {
       const now = Date.now();
@@ -119,10 +122,11 @@ function useRealActivity(onIdleCheck: () => void) {
       window.clearTimeout(idleTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [enabled]);
 }
 
 export function HibernationOverlay() {
+  const { data: user } = useUser();
   const [hibernating, setHibernating] = useState(false);
   const [error, setError] = useState("");
   const [dismissed, setDismissed] = useState(false); // AUDITORIA 18/12: overlay nunca tranca o login
@@ -162,7 +166,7 @@ export function HibernationOverlay() {
     return () => window.removeEventListener(EVENT, onEvent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useRealActivity(() => check(0)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s
+  useRealActivity(() => check(0), Boolean(user)); // servidor hiberna no tick de 15s apos 5min: reconferir 10x a cada 20s
   if (isInstalledApp() || !hibernating || dismissed) return null;
   // Botão sempre visível no overlay (sem depender de useUser/sessão restaurada):
   // quem barra não-mestre é o servidor (403), exibido aqui.

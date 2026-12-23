@@ -125,6 +125,7 @@ import {
   stakeForSignal,
 } from "./autoConfig.js";
 import { isMirrorMode } from "./sync.js";
+import { isMasterKeyConfigured } from "./crypto.js";
 import {
   ANALYSIS_RETRY_TIMEOUT_MS,
   ANALYSIS_ROUND_BUDGET_MS,
@@ -3675,6 +3676,7 @@ let lastRoundStartedAtMs: number | null = null;
 let lastRoundCompletedAtMs: number | null = null;
 let lastRoundError: string | null = null;
 let analysisRecoveries = 0;
+let masterKeyMissingLogged = false;
 // Circuit breaker da análise pesada POR SÍMBOLO (18/12/2026; antes
 // global): BTC estourando timeout não pula ETH/SOL nem a cópia.
 const analysisCircuitBreaker = new PerSymbolCircuitBreaker();
@@ -4065,6 +4067,20 @@ async function runAnalysisCycle(force = false): Promise<void> {
     lastRoundError = "banco do terminal indisponível — rodada de análise não iniciada";
     return;
   }
+  // Aparelho só com fontes (PC/tablet) não tem TERMINAL_MASTER_KEY:
+  // credencial não descriptografa e execução é impossível por desenho.
+  // Rodar BTC/ETH/SOL a cada rodada só enchia o log com o mesmo bloqueio
+  // (logs PC 23/12, 60 linhas). Pausa o ciclo automático com um aviso;
+  // análise manual e rotas seguem disponíveis.
+  if (!isMasterKeyConfigured()) {
+    lastRoundError = "TERMINAL_MASTER_KEY não configurada neste aparelho — ciclo automático do terminal pausado";
+    if (!masterKeyMissingLogged) {
+      masterKeyMissingLogged = true;
+      console.log("[terminal] TERMINAL_MASTER_KEY ausente neste aparelho; ciclo automático pausado (análise manual segue disponível).");
+    }
+    return;
+  }
+  masterKeyMissingLogged = false;
   const nowMs = Date.now();
   if (
     !force &&

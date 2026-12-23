@@ -68,6 +68,17 @@ export type DbStatusInput = {
   deferredAt?: number | null;
   /** Há escrita durável ainda não checkpointada (informação nova). */
   durableCheckpointPending?: boolean;
+  /** MODO LOCAL (PC/tablet, 23/12/2026): backend local é a rota única e
+   *  quem sincroniza é o Neon (pull/flush 30s) — Drive NÃO é provisionado
+   *  no aparelho (aura.env só Neon/Turso/SESSION) e a ausência dele não é
+   *  falha. Verde local = Neon configurado, pull/flush confirmado há
+   *  <=3 ciclos e nenhuma escrita pendente. Sem rede/pendente = amarelo
+   *  honesto. Na nuvem (Render) este campo não vem e nada muda. */
+  localNeonSync?: {
+    configured: boolean;
+    lastSyncAt: number | null;
+    pending: number;
+  } | null;
 };
 
 export type DbStatusComputed = {
@@ -82,6 +93,8 @@ export type DbStatusComputed = {
   /** Parado e íntegro: checkpoint confirmado, sem escrita pendente. */
   idleHealthy: boolean;
   errorCurrent: boolean;
+  /** Modo local sincronizado via Neon (Drive não exigido no aparelho). */
+  localSyncHealthy: boolean;
   online: boolean;
 };
 
@@ -145,6 +158,12 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     confirmedAt !== null &&
     !input.durableCheckpointPending &&
     !errorCurrent;
+  const localSyncHealthy = Boolean(
+    input.localNeonSync?.configured &&
+    input.localNeonSync.pending === 0 &&
+    input.localNeonSync.lastSyncAt !== null &&
+    now - input.localNeonSync.lastSyncAt <= 3 * 30_000 + 15_000,
+  );
   return {
     confirmedAt,
     confirmedSource,
@@ -156,6 +175,7 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     exporting,
     idleHealthy,
     errorCurrent,
-    online: checkpointHealthy || bootGrace || wakeGrace || exporting || idleHealthy,
+    localSyncHealthy,
+    online: checkpointHealthy || bootGrace || wakeGrace || exporting || idleHealthy || localSyncHealthy,
   };
 }

@@ -1,3 +1,4 @@
+import "./intl-shim";
 import { createServer, type Server } from "node:http";
 import express, { type Express } from "express";
 
@@ -53,8 +54,6 @@ const shutdown = (signal: "SIGINT" | "SIGTERM") => {
     }
   })();
 };
-
-console.log("VERCEL_ENV:", process.env.VERCEL_ENV);
 
 process.on("warning", (warning) => {
   runtimeError(warning, "Warning emitido pelo Node.js", {
