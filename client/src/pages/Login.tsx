@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ArrowLeft, ShieldCheck, Loader2, Eye, EyeOff } from "lucide-react";
+import { InstallAppButtons } from "@/components/InstallApp";
 import { motion, AnimatePresence } from "framer-motion";
 
 import luxuryBg from "@assets/stock_images/professional_busines_cc21c314.jpg";
@@ -187,6 +188,10 @@ export default function Login() {
                   </div>
                 </div>
               </form>
+              {/* Downloads antes de entrar (Victor, 24/12/2026) */}
+              <div className="relative z-10 mt-6">
+                <InstallAppButtons compact />
+              </div>
             </div>
         </div>
       </motion.div>
