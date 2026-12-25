@@ -105,8 +105,8 @@ export function registerBootstrapPairing(app: Express) {
     res.json({
       ok: true,
       android: {
-        versionName: process.env.AURA_ANDROID_VERSION_NAME || "1.1.19",
-        versionCode: Number(process.env.AURA_ANDROID_VERSION_CODE || 29),
+        versionName: process.env.AURA_ANDROID_VERSION_NAME || "1.1.20",
+        versionCode: Number(process.env.AURA_ANDROID_VERSION_CODE || 30),
         apkUrl: "https://drive.google.com/uc?id=12AcycyvuYz3Vjb08TaeLKmF0fHcJxPvc&export=download",
       },
     });
