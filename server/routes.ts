@@ -967,7 +967,7 @@ export async function registerRoutes(
     // Fail-closed também p/ anônimo: só allowlist pública explícita passa sem
     // sessão (cardápio/fila do cliente, login, health, download, hibernação).
     const publicApi =
-      (method === "GET" && ["/api/health","/api/ready","/api/runtime/status","/api/download/app","/api/hibernation","/api/services","/api/queue/state","/api/categories","/api/menu-items"].includes(pathOnly)) ||
+      (method === "GET" && ["/api/health","/api/ready","/api/runtime/status","/api/download/app","/api/bootstrap/version","/api/hibernation","/api/services","/api/queue/state","/api/categories","/api/menu-items"].includes(pathOnly)) ||
       (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/bootstrap/pair","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
     if (pathOnly.startsWith("/api/") && publicApi) return next();
     if (!req.user) {
