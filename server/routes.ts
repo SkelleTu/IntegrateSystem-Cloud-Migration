@@ -161,7 +161,7 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   const m = String(method || "GET").toUpperCase();
   // Self-service explícito (sessão, sem módulo): nunca prefixo genérico.
   if (p === "/api/user" || p === "/api/auth/me" || p === "/api/auth/logout" ||
-      p === "/api/auth/login" || p === "/api/auth/change-password" ||
+      p === "/api/auth/login" || p === "/api/bootstrap/pair" || p === "/api/bootstrap/version" || p === "/api/auth/change-password" ||
       p === "/api/auth/authorize-master" || p === "/api/auth/sessions" ||
       /^\/api\/auth\/sessions\/[^/]+$/.test(p) ||
       p === "/api/platform-state" || p === "/api/hibernation" ||
@@ -968,7 +968,7 @@ export async function registerRoutes(
     // sessão (cardápio/fila do cliente, login, health, download, hibernação).
     const publicApi =
       (method === "GET" && ["/api/health","/api/ready","/api/runtime/status","/api/download/app","/api/hibernation","/api/services","/api/queue/state","/api/categories","/api/menu-items"].includes(pathOnly)) ||
-      (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
+      (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/bootstrap/pair","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
     if (pathOnly.startsWith("/api/") && publicApi) return next();
     if (!req.user) {
       if (pathOnly.startsWith("/api/")) return res.status(401).json({code:"UNAUTHENTICATED",message:"Unauthorized"});

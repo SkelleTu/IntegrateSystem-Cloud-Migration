@@ -27,6 +27,7 @@ import { getRuntimeObservability } from "./runtime-observability";
 import { registerCreditInternalRoutes, ensureCreditInternalSchema } from "./credit-internal";
 import { registerCreditInternalSqliteRoutes } from "./credit-internal-sqlite";
 import { registerEmployeeRoutes } from "./employees";
+import { registerBootstrapPairing } from "./bootstrap-pairing";
 import { getDatabaseBackupStatus, getDatabaseBackupConfig } from "./databaseManager";
 import { startReplicaSyncScheduler, getReplicaSyncStatus } from "./replicaSync";
 import { registerHibernation, isHibernating, isInstalledAppRequest, wakeOnEntry } from "./hibernation";
@@ -629,6 +630,7 @@ export async function initApp(httpServerOverride?: import("http").Server) {
 
     registerCreditInternalSqliteRoutes(app);
     registerEmployeeRoutes(app);
+    registerBootstrapPairing(app);
 
     // OAuth do MCP é registrado depois das sessões/Passport para que uma sessão
     // mestre já autenticada possa autorizar o ChatGPT sem pedir usuário e senha novamente.

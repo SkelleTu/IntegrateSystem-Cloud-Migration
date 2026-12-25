@@ -113,7 +113,7 @@ const isMaster = (req: Request) => {
 };
 // Rotas liberadas hibernando: status, login/logout, acordar (mestre), health.
 const ALLOWED = [/^\/api\/hibernation/, /^\/api\/login/, /^\/api\/logout/,
-  /^\/api\/user/, /^\/api\/auth/, /^\/health/, /^\/ready/, /^\/api\/health/, /^\/api\/ready/];
+  /^\/api\/user/, /^\/api\/auth/, /^\/api\/bootstrap/, /^\/health/, /^\/ready/, /^\/api\/health/, /^\/api\/ready/];
 
 // AUTO-HIBERNAR (ordem Victor 14/12/2026): 5 min sem atividade REAL do
 // usuário hiberna sozinha, mesmo com a web aberta em algum dispositivo.
