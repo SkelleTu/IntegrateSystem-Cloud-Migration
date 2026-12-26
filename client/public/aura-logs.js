@@ -6,7 +6,7 @@
 (function () {
   "use strict";
   if (window.AuraLogs) return;
-  var APP_VERSION = "1.1.32";
+  var APP_VERSION = "1.1.33";
   var LS_QUEUE = "aura.logs.queue", LS_DEVICE = "aura.logs.deviceId", LS_BASE = "aura.apiBase";
   var MAX_QUEUE = 300, flushing = false, failures = 0;
 
