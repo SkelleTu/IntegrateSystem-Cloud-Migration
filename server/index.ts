@@ -86,6 +86,35 @@ let realApp: Express | null = null;
 
 function buildBootstrapApp(): Express {
   const bootstrap = express();
+  // CORS do bootstrap (25/12/2026, abertura branca/travada no Lenovo):
+  // o front embutido (https://localhost) sonda /api/health no backend
+  // local com headers x-aura-* ja durante o restore; sem CORS aqui o
+  // preflight morria e o fetch virava "Failed to fetch" mesmo com a
+  // porta aberta — a barra parava em 10% sem o sistema responder.
+  // Mesma regra do app real: so origens loopback do proprio app.
+  bootstrap.use((req, res, next) => {
+    const origin = String(req.headers.origin || "");
+    let allowed = !origin;
+    try {
+      const parsed = new URL(origin);
+      allowed = allowed || (["localhost", "127.0.0.1"].includes(parsed.hostname) &&
+        ["http:", "https:"].includes(parsed.protocol));
+    } catch { /* origem invalida: nao libera */ }
+    if (origin && allowed) {
+      res.header("Access-Control-Allow-Origin", origin);
+      res.header("Access-Control-Allow-Credentials", "true");
+      res.header("Access-Control-Expose-Headers", "X-Trace-Id, X-Request-Id, X-Aura-Session");
+    }
+    if (req.method === "OPTIONS") {
+      if (!allowed) return res.sendStatus(403);
+      res.header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
+      res.header("Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Requested-With, X-Trace-Id, X-Request-Id, X-Aurora-Operator-Mode, X-Aura-Client, X-Aura-Native");
+      res.header("Access-Control-Max-Age", "600");
+      return res.sendStatus(204);
+    }
+    next();
+  });
   const startingPayload = () => ({
     status: "starting",
     ready: false,

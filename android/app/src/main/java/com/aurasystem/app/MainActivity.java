@@ -50,6 +50,14 @@ public class MainActivity extends Activity {
     private native int startNode(String script);
     private static boolean backendStarted = false;
     private static final int AURA_BG = Color.parseColor("#05070A");
+    private final StringBuilder nativeLog = new StringBuilder();
+    private void nlog(String msg) {
+        Log.i("AuraNode", msg);
+        synchronized (nativeLog) {
+            nativeLog.append(new java.util.Date()).append(" ").append(msg).append("\n");
+            if (nativeLog.length() > 20000) nativeLog.delete(0, nativeLog.length() - 20000);
+        }
+    }
 
     private void startEmbeddedBackend() {
         if (backendStarted) return;
@@ -92,7 +100,7 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    Log.i("AuraNode", "env carregado de aura-env.properties");
+                    nlog("env carregado de aura-env.properties");
                 }
                 Os.setenv("AURA_LOCAL_MODE", "1", true);
                 Os.setenv("AURA_LOCAL_BOOTSTRAP_EMPTY", "1", true);
@@ -117,14 +125,16 @@ public class MainActivity extends Activity {
                 for (String k : new String[]{"VERCEL", "VERCEL_ENV", "K_SERVICE", "K_REVISION"}) {
                     try { Os.unsetenv(k); } catch (Throwable ignored) {}
                 }
-                Log.i("AuraNode", "Pastas e dependencias locais prontas.");
-                Log.i("AuraNode", "Subindo o motor interno e conectando aos bancos (Drive principal)...");
+                nlog("Pastas e dependencias locais prontas.");
+                nlog("Subindo o motor interno e conectando aos bancos (Drive principal)...");
                 System.loadLibrary("c++_shared");
                 System.loadLibrary("auranode");
+                nlog("startNode chamando Node embutido");
                 int code = startNode(new File(dir, "aura-backend.mjs").getAbsolutePath());
-                Log.e("AuraNode", "backend encerrou code=" + code);
+                nlog("backend encerrou code=" + code);
                 backendStarted = false;
             } catch (Throwable e) {
+                nlog("falha backend embutido: " + e);
                 Log.e("AuraNode", "falha backend embutido", e);
                 backendStarted = false;
             }
@@ -217,6 +227,12 @@ public class MainActivity extends Activity {
                 Uri uri = request.getUrl();
                 if ("localhost".equals(uri.getHost())) {
                     String path = uri.getPath();
+                    if ("/__aura_native_log".equals(path)) {
+                        String body;
+                        synchronized (nativeLog) { body = nativeLog.toString(); }
+                        return new WebResourceResponse("text/plain", "utf-8", 200, "OK", null,
+                                new ByteArrayInputStream(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                    }
                     if (path == null || path.equals("/")) path = "/index.html";
                     WebResourceResponse r = asset(path);
                     if (r != null) return r;
@@ -243,6 +259,9 @@ public class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Sem barra branca nativa no topo (action bar do tema splash
+        // aparecia com titulo branco sobre branco e logo achatada).
+        try { if (getActionBar() != null) getActionBar().hide(); } catch (Throwable ignored) {}
         getWindow().setBackgroundDrawable(new ColorDrawable(AURA_BG));
         startApp();
     }

@@ -228,10 +228,9 @@
   }, true);
 
   if (native && !stored) {
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", configure);
-    } else {
-      configure();
-    }
+    // Backend embutido neste aparelho e o padrao: primeira abertura NAO
+    // pede endereco (instalacao sem senha/configuracao manual). A tela
+    // de configurar continua nos 3 toques no canto superior esquerdo.
+    try { localStorage.setItem(LS_BASE, DEFAULT_BASE); } catch (e) {}
   }
 })();
