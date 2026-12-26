@@ -35,7 +35,7 @@ import {
   Car
 } from "lucide-react"
 import { useLocation } from "wouter"
-import { useUser } from "@/hooks/use-auth"
+import { useUser, useLogout } from "@/hooks/use-auth"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { apiRequest, queryClient } from "@/lib/queryClient"
 import { useToast } from "@/hooks/use-toast"
@@ -204,23 +204,11 @@ export function AppSidebar({ side = "right" }: { side?: "left" | "right" }) {
     }
   });
 
-  const logoutMutation = useMutation({
-    mutationFn: async () => {
-      await apiRequest("POST", "/api/auth/logout");
-    },
-    onSuccess: () => {
-      queryClient.setQueryData(["/api/user"], null);
-      queryClient.clear();
-      setLocation("/login");
-    },
-    onError: (error: any) => {
-      toast({
-        title: "Falha ao sair",
-        description: error?.message || "Não foi possível encerrar a sessão. Tente novamente.",
-        variant: "destructive",
-      });
-    },
-  });
+  // Mesmo logout do Navbar (useLogout): flush do platform-state, só
+  // navega com confirmação do servidor e recarrega limpo em /login.
+  // O caminho antigo (clear + setLocation sem reload) deixava a sessão
+  // viva voltar para a interface logada (bug PC 23/12 15:21).
+  const logoutMutation = useLogout();
 
   const { data: timeClockStatus, refetch: refetchStatus } = useQuery<any>({
     queryKey: ["/api/time-clock/status"],

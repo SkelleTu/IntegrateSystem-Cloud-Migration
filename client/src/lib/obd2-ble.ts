@@ -199,7 +199,7 @@ export class Obd2BleClient {
     for (const cmd of ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"]) {
       await this.command(cmd, 4000).catch(() => "");
     }
-    return this.deviceName;
+    return this.deviceName ?? "Adaptador OBD2 BLE";
   }
 
   disconnect() {

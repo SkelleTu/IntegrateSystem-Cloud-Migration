@@ -31,6 +31,9 @@ const roleLabel = (role?: string) => ({ barber: "Funcionário", admin: "Administ
 
 interface GoogleDriveStatus {
   available: boolean;
+  localMode?: boolean;
+  driveRequired?: boolean;
+  message?: string;
   lastSuccessfulBackupAt: number | null;
   lastErrorMessage: string | null;
 }
@@ -54,10 +57,11 @@ export function StatusBar() {
     // Instável/erro: repoll em 10s até verde — 60s fazia o amarelo
     // parecer congelado no Android mesmo após o checkpoint confirmar
     // (21/12 17:15). Online: 60s basta.
-    refetchInterval: (query: { state: { status: string; data?: { status?: string } } }) =>
+    refetchInterval: (query: { state: { status: string; data?: unknown } }) =>
       document.hidden ? false
         : query.state.status === "error" ? 10000
-        : query.state.data?.status && query.state.data.status !== "online" ? 10000
+        : (query.state.data as { status?: string } | undefined)?.status
+          && (query.state.data as { status?: string }).status !== "online" ? 10000
         : 60000,
     refetchIntervalInBackground: false,
   } as const;
@@ -107,6 +111,8 @@ export function StatusBar() {
     ? "offline"
     : dbStatus?.status === "degraded" ? "unstable" : dbStatus?.status;
   const driveChecking = !googleDriveStatus && !googleDriveError;
+  // Drive é o banco principal em todos (Victor 23/12 11:33): indisponível
+  // nunca vira verde "sync via Neon" — Neon é só contingência.
   const driveUnavailable = !googleDriveStatus || googleDriveStatus.available === false;
   const driveError = googleDriveStatus?.lastErrorMessage
     || (googleDriveError ? "Não foi possível consultar a integração do Google Drive." : "Google Drive ainda não foi verificado.");
@@ -116,7 +122,7 @@ export function StatusBar() {
       ? driveError
       : googleDriveStatus.lastSuccessfulBackupAt
         ? `Último backup confirmado em ${format(new Date(googleDriveStatus.lastSuccessfulBackupAt), "dd/MM/yyyy HH:mm", { locale: ptBR })}.`
-        : "Integração conectada, mas ainda não há backup concluído confirmado.";
+        : "Drive (banco principal) conectado, mas ainda não há checkpoint concluído confirmado.";
 
   return (
     <div className="fixed bottom-0 left-0 w-full h-8 bg-black/80 backdrop-blur-md border-t border-white/10 z-[10000] px-2 md:px-4 flex items-center justify-between text-[10px] uppercase tracking-widest font-bold text-zinc-400 select-none overflow-visible">
@@ -165,7 +171,7 @@ export function StatusBar() {
             <TooltipTrigger asChild>
               <div className={cn(
                 "hidden sm:flex items-center gap-2 border-l pl-3 md:pl-6 overflow-hidden min-w-0 cursor-help",
-                driveUnavailable ? "border-red-500/20" : "border-white/5"
+                driveUnavailable ? "border-amber-500/20" : "border-white/5"
               )}>
                 {driveChecking ? (
                   <>
@@ -174,8 +180,8 @@ export function StatusBar() {
                   </>
                 ) : driveUnavailable ? (
                   <>
-                    <CloudOff className="w-3 h-3 text-red-400 shrink-0" />
-                    <span className="text-[9px] text-red-400 truncate">GOOGLE DRIVE INDISPONÍVEL</span>
+                    <CloudOff className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span className="text-[9px] text-amber-400 truncate">DRIVE PRINCIPAL INDISPONÍVEL · CONTINGÊNCIA NEON</span>
                   </>
                 ) : (
                   <>

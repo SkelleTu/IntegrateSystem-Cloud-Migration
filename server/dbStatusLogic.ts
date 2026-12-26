@@ -68,6 +68,17 @@ export type DbStatusInput = {
   deferredAt?: number | null;
   /** Há escrita durável ainda não checkpointada (informação nova). */
   durableCheckpointPending?: boolean;
+  /** CONTINGÊNCIA (Victor, 23/12/2026 11:33): o Google Drive é o banco
+   *  PRINCIPAL em todos os dispositivos/aplicativos; Neon/Turso/SQLite
+   *  local são contingência/espelho. Sync Neon recente sem pendência =
+   *  contingência saudável, NUNCA verde perfeito nem "Drive não exigido":
+   *  sem Drive provisionado/sincronizando o status é instável (amarelo
+   *  honesto) até o principal conectar. */
+  localNeonSync?: {
+    configured: boolean;
+    lastSyncAt: number | null;
+    pending: number;
+  } | null;
 };
 
 export type DbStatusComputed = {
@@ -82,6 +93,10 @@ export type DbStatusComputed = {
   /** Parado e íntegro: checkpoint confirmado, sem escrita pendente. */
   idleHealthy: boolean;
   errorCurrent: boolean;
+  /** Contingência Neon sincronizada (não substitui o Drive principal). */
+  localSyncHealthy: boolean;
+  /** Operando só na contingência: Neon ok, Drive principal ausente. */
+  contingencyOnly: boolean;
   online: boolean;
 };
 
@@ -145,6 +160,12 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     confirmedAt !== null &&
     !input.durableCheckpointPending &&
     !errorCurrent;
+  const localSyncHealthy = Boolean(
+    input.localNeonSync?.configured &&
+    input.localNeonSync.pending === 0 &&
+    input.localNeonSync.lastSyncAt !== null &&
+    now - input.localNeonSync.lastSyncAt <= 3 * 30_000 + 15_000,
+  );
   return {
     confirmedAt,
     confirmedSource,
@@ -156,6 +177,9 @@ export function computeDbStatus(input: DbStatusInput): DbStatusComputed {
     exporting,
     idleHealthy,
     errorCurrent,
+    localSyncHealthy,
+    contingencyOnly: localSyncHealthy && !driveAvailable,
+    // Verde perfeito só com o Drive principal saudável/operando.
     online: checkpointHealthy || bootGrace || wakeGrace || exporting || idleHealthy,
   };
 }

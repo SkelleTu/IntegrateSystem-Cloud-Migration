@@ -11,7 +11,9 @@ assert(routes.includes('status: computed.online ? "online" : "unstable"')
   && routes.includes("computeDbStatus({"),
   "subordinada vê online/unstable real (fresco, saudável ou graça), não offline falso");
 const subBlock = routes.slice(routes.indexOf("if (!fullStatus)"), routes.indexOf("if (!fullStatus)") + 700);
-for (const leak of ["replicas", "durableWriteGeneration", "lastError", "fileId"])
+// errorStage (enum da etapa) é estado operacional intencional; o que não
+// pode vazar é o objeto/mensagem do erro nem metadado administrativo.
+for (const leak of ["replicas", "durableWriteGeneration", "fileId", "lastError:", "lastError?.message", "lastError.message"])
   assert(!subBlock.includes(leak), `status subordinada não vaza ${leak}`);
 assert(routes.includes('p.startsWith("/api/database") || p.startsWith("/api/db")'),
   "admin/backup seguem master-only fora do GET exato");

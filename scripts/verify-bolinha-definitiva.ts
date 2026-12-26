@@ -81,6 +81,11 @@ assert.equal(st.online, false, "erro na 1a tentativa = amarelo honesto");
 //    Graça expira: passado o limite sem sucesso novo, amarelo.
 st = computeDbStatus({ ...boot, schedulerStartedAt: NOW - BOOT_GRACE_MS - MIN });
 assert.equal(st.bootGrace, false);
+// 22/12: parado e íntegro (checkpoint confirmado, sem pendência/erro)
+// segue verde mesmo velho; com escrita pendente, amarelo honesto.
+assert.equal(st.idleHealthy, true);
+assert.equal(st.online, true);
+st = computeDbStatus({ ...boot, schedulerStartedAt: NOW - BOOT_GRACE_MS - MIN, durableCheckpointPending: true });
 assert.equal(st.online, false);
 //    Sem restore não há graça de BOOT, mas scheduler recém-(re)iniciado
 //    sem erro = operando (graça de wake), sem fingir durable.
@@ -130,7 +135,7 @@ st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlig
 assert.equal(st.exporting, true);
 assert.equal(st.online, true, "exportando sem erro = verde");
 //    Export travado há >30min: amarelo.
-st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 31 * MIN });
+st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, exportInFlight: true, lastAttemptAt: NOW - 31 * MIN, durableCheckpointPending: true });
 assert.equal(st.online, false, "export travado = amarelo");
 //    Deferred recente (RSS/lock, retry curto): verde operando.
 st = computeDbStatus({ ...wake, schedulerStartedAt: NOW - 60 * MIN, deferredAt: NOW - 2 * MIN });
@@ -144,6 +149,22 @@ for (const phase of [
 ]) {
   assert.equal(computeDbStatus(phase).online, true, "ciclo wake/export/confirmação sempre verde");
 }
+
+// 8) DRIVE PRINCIPAL (Victor 23/12 11:33): Neon é contingência em todos
+//    os dispositivos; sync Neon sem Drive = amarelo honesto, nunca verde.
+const localBase = { ...base, driveAvailable: false };
+st = computeDbStatus({ ...localBase, localNeonSync: { configured: true, lastSyncAt: NOW - 20_000, pending: 0 } });
+assert.equal(st.localSyncHealthy, true, "contingência Neon saudável");
+assert.equal(st.contingencyOnly, true);
+assert.equal(st.online, false, "sem Drive principal nunca é verde perfeito");
+st = computeDbStatus({ ...localBase, localNeonSync: { configured: true, lastSyncAt: NOW - 20_000, pending: 2 } });
+assert.equal(st.online, false, "escrita pendente local = amarelo honesto");
+st = computeDbStatus({ ...localBase, localNeonSync: { configured: true, lastSyncAt: NOW - 10 * MIN, pending: 0 } });
+assert.equal(st.online, false, "sync Neon velha (sem rede) = amarelo honesto");
+st = computeDbStatus({ ...localBase, localNeonSync: { configured: false, lastSyncAt: NOW, pending: 0 } });
+assert.equal(st.online, false, "Neon não configurado = amarelo honesto");
+st = computeDbStatus({ ...localBase });
+assert.equal(st.online, false, "sem Drive e sem sync local = amarelo (nuvem inalterada)");
 
 console.log("verify-bolinha-definitiva comportamento OK");
 
@@ -166,7 +187,7 @@ assert(backup.indexOf("lastSuccessfulBackupAt = Date.now()") < backup.indexOf("s
   "sucesso canônico antes do diário");
 assert(backup.includes("listingError = null; // sucesso da listagem limpa o erro DELA"), "sucesso da listagem limpa erro dela");
 assert(backup.includes('lastDeferred = { reason: "maintenance-lock"'), "lock = deferred");
-assert(backup.includes("Export adiado: rss=") || backup.includes("lastDeferred = { reason: `rss="), "RSS = deferred");
+assert(backup.includes("Export adiado: "), "adiamento = deferred, nao erro");
 // Metadado Drive cache/single-flight.
 assert(backup.includes("refreshDriveCheckpointMetadata"), "metadado Drive");
 assert(backup.includes("DRIVE_METADATA_CACHE_MS = 45_000"), "cache metadado 45s");
@@ -193,7 +214,7 @@ assert(statusBar.includes("__AURA_BUILD__"), "build visível na StatusBar");
 assert(!statusBar.includes('hidden sm:inline text-[8px] text-zinc-600'), "versão visível também no celular");
 assert(statusBar.includes('!== "online" ? 10000'), "repoll 10s até verde");
 // SW v9 + registro imediato guard em memória.
-assert(/aura-system-pwa-v(9|10|11)/.test(sw), "SW v9+");
+assert(/aura-system-pwa-v([9]|[1-9][0-9]+)/.test(sw), "SW v9+");
 assert(sw.includes("response.ok"), "SW só cacheia ok");
 assert(sw.includes('cache: "no-store"'), "navegação no-store");
 assert(sw.includes("HASHED_ASSET"), "sem-hash fora do cache-first");

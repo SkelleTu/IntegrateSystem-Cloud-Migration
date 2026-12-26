@@ -41,7 +41,7 @@ const clock = read("client/src/pages/TimeClock.tsx");
 check("painel do ponto reutilizável por funcionário",
   clock.includes("export function TimeClockPanel") && clock.includes("fixedEmployeeId"));
 
-check("sw v18 força troca de shell", read("client/public/sw.js").includes("aura-system-pwa-v18"));
+check("sw v18 força troca de shell", /aura-system-pwa-v(1[89]|[2-9][0-9]+)/.test(read("client/public/sw.js")));
 
 if (fails) { console.error(`${fails} verificação(ões) falharam`); process.exit(1); }
 console.log("menu-funcionario-unico: tudo OK");

@@ -3,6 +3,7 @@ import {
   PlatformState, PlatformStateEnvelope, defaultPlatformState,
   mergePlatformStates, sanitizePlatformState, touchSection,
 } from "@/features/cashier/platform-state";
+import { takeBootPlatformEnvelope } from "@/lib/boot-progress";
 
 export type SaveStatus = "loading" | "saved" | "saving" | "dirty" | "error" | "conflict-resolved";
 type Section = keyof PlatformState["sectionUpdatedAt"];
@@ -37,6 +38,7 @@ export function usePlatformState(enabled: boolean, identityKey = "") {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryRef = useRef(0);
   const hydratedRef = useRef(false);
+  const bootstrapTriedRef = useRef(false);
   const identityRef = useRef(identityKey);
   stateRef.current = state;
 
@@ -50,6 +52,7 @@ export function usePlatformState(enabled: boolean, identityKey = "") {
     dirtyRef.current = false;
     revisionRef.current = 0;
     retryRef.current = 0;
+    bootstrapTriedRef.current = false;
     const fresh = defaultPlatformState();
     stateRef.current = fresh;
     setState(fresh);
@@ -94,8 +97,13 @@ export function usePlatformState(enabled: boolean, identityKey = "") {
     })();
     savingRef.current = run;
     await run;
-    if (dirtyRef.current && status !== "error") await put(keepalive);
-  }, [status]);
+    // Correção 23/12/2026: `status` aqui é closure velha (nunca
+    // "error" na mesma chamada) — em falha de rede o put recursava
+    // na hora, sem backoff, gerando milhares de PUTs/erros por
+    // segundo no caixa do tablet. Só recursar se a última tentativa
+    // NÃO falhou (retryRef>0 = falhou; o timer de backoff cuida).
+    if (dirtyRef.current && retryRef.current === 0) await put(keepalive);
+  }, []);
 
   const scheduleSave = useCallback(() => {
     dirtyRef.current = true;
@@ -110,8 +118,31 @@ export function usePlatformState(enabled: boolean, identityKey = "") {
     let cancelled = false;
     (async () => {
       try {
+        // Abertura com barra real já buscou o envelope (etapa "estado"):
+        // hidrata dele, sem segundo GET/spinner depois dos 100%.
+        const seeded = takeBootPlatformEnvelope(identityKey) as PlatformStateEnvelope | null;
+        if (seeded) {
+          revisionRef.current = seeded.revision;
+          hydratedRef.current = true;
+          const restored = sanitizePlatformState(seeded.state);
+          stateRef.current = restored; setState(restored);
+          setReady(true); setStatus("saved");
+          return;
+        }
         const res = await fetch("/api/platform-state", { credentials: "include", cache: "no-store" });
-        if (res.status === 401) return; // sem sessão: App.tsx já redireciona p/ login
+        if (res.status === 401) {
+          // NUNCA retornar em silencio: ready ficava false para sempre e
+          // a tela prendia em "Restaurando seu estado..." (v1.1.29).
+          // Aparelho local sem fontes: re-bootstrap uma vez (o header
+          // X-Aura-Session salva o token) e tenta de novo; persistindo
+          // 401, cai no retry com espera do catch abaixo.
+          if (!bootstrapTriedRef.current) {
+            bootstrapTriedRef.current = true;
+            const boot = await fetch("/api/local/bootstrap-session", { method: "POST", credentials: "include", cache: "no-store" }).catch(() => null);
+            if (boot?.ok && !cancelled) { setAttempt((a) => a + 1); return; }
+          }
+          throw new Error("platform-state 401");
+        }
         if (!res.ok) throw new Error(`platform-state ${res.status}`);
         const envelope = (await res.json()) as PlatformStateEnvelope;
         if (cancelled) return;

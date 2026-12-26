@@ -18,6 +18,8 @@ import {
   getLocalBootSource,
   setLocalBootSource,
   writeLocalCacheMeta,
+  auraTmpDir,
+  ensureLocalDns,
 } from "./local-mode.js";
 
 // ─── 1. SQLite canônico no Google Drive; banco de trabalho em memória ────────
@@ -28,6 +30,7 @@ import {
 // valem; a fonte segue sendo o banco existente (Neon/Turso/checkpoint
 // Drive via env) e AURA_CACHE_PATH é só cache operacional.
 const localMode = isLocalMode();
+ensureLocalDns();
 const isProductionRuntime = !localMode && (process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE));
 const localDevelopmentFile = localMode
   ? localCachePath()
@@ -40,7 +43,7 @@ export let lastRestoredDriveCheckpointAt: number | null = null;
 const sqlJsPromise = initSqlJs();
 export let lastRestoredDriveFileName: string | null = null;
 
-async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
+async function loadCanonicalSqliteFromGoogleDrive(dirtyCacheBytes = 0): Promise<any | null> {
   const clientId = process.env.GOOGLE_DRIVE_CLIENT_ID?.trim();
   const clientSecret = process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim();
   const refreshToken = process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim();
@@ -111,31 +114,99 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
   // checkpoints sequencialmente estourava a janela de startup do Cloud Run
   // (container sem escutar a porta / revisão morta pela probe).
   console.log("[DB RESTORE] Candidatos:", candidates.slice(0, 8).map((c: any) => c.name + "(" + (c.size ?? "?") + ")").join(", "));
+  // Linhagem do cache dirty (23/12/2026, deadlock provado no tablet):
+  // cache dirty de tamanho CHEIO (>=50% do checkpoint) vence o restore
+  // (escrita offline sobre o principal). Cache dirty SUBCONJUNTO
+  // (<50%) nunca derivou do principal: ele não pode bloquear o restore
+  // para sempre nem checkpointar por cima (anti-clobber) — o principal
+  // vence e o merge durável do Neon reaplica caixa/venda commitados.
+  if (dirtyCacheBytes > 0) {
+    const principalBytes = Number(candidates[0]?.size || 0);
+    if (principalBytes > 0 && dirtyCacheBytes >= principalBytes * 0.5) {
+      throw new Error("cache dirty de linhagem cheia (" + dirtyCacheBytes + " bytes) vence o checkpoint; restore adiado p/ não apagar escrita offline");
+    }
+    console.log("[DB RESTORE] Cache dirty subconjunto (" + dirtyCacheBytes + " bytes) não bloqueia o principal (" + principalBytes + " bytes); restaurando checkpoint.");
+  }
   for (const candidate of candidates.slice(0, 6)) {
     console.log("[DB RESTORE] Tentando checkpoint:", candidate.name, candidate.size ?? "?", "bytes");
     try {
-      const download = await fetch(
-        "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
-        { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(900000) },
-      );
-      if (!download.ok || !download.body) throw new Error("download HTTP " + download.status);
-      // Stream p/ arquivo: arrayBuffer de ~310MB duplicava memoria no pico
-      // (chunks + concatenacao + copia WASM) e derrubava a revisao no boot.
-      // os.tmpdir(): "/tmp" fixo não existe no Windows do app local.
-      const tmpPath = path.join(os.tmpdir(), "aura-restore-" + process.pid + ".db");
-      const hash = createHash("md5");
-      let downloadedBytes = 0;
-      const ws = fs.createWriteStream(tmpPath);
-      for await (const chunk of download.body as any) {
-        const buf = Buffer.from(chunk);
-        hash.update(buf); downloadedBytes += buf.byteLength;
-        if (!ws.write(buf)) await new Promise<void>((r) => ws.once("drain", () => r()));
-      }
-      await new Promise<void>((resolve, reject) => ws.end((e: any) => e ? reject(e) : resolve()));
-      let bytes: Buffer | null = fs.readFileSync(tmpPath);
+      const tmpPath = path.join(auraTmpDir(), "aura-restore-" + process.pid + ".db");
+      // Restore leve + retomável (23/12/2026): GC antes do pico, download
+      // em streaming direto p/ arquivo (sem cópia por chunk), retry com
+      // Range a partir do parcial (rede do tablet derrubava o download
+      // com "terminated" em ~2s e os candidatos seguintes com
+      // "fetch failed"), MD5/header validados em streaming do ARQUIVO
+      // antes de ler p/ RAM. A única cópia em RAM é a leitura final que
+      // o sql.js exige, soltada logo após a cópia WASM.
+      try { (globalThis as any).gc?.(); } catch {}
       try { fs.unlinkSync(tmpPath); } catch {}
+      const expectedBytes = Number(candidate.size || 0);
+      let downloadedBytes = 0;
+      let lastDownloadError: any = null;
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        try {
+          const headers: Record<string, string> = { Authorization: "Bearer " + token };
+          if (downloadedBytes > 0) headers.Range = "bytes=" + downloadedBytes + "-";
+          const download = await fetch(
+            "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(candidate.id) + "?alt=media",
+            { headers, signal: AbortSignal.timeout(900000) },
+          );
+          if (!download.ok || !download.body) throw new Error("download HTTP " + download.status);
+          // Servidor ignorou o Range (200 com parcial): recomeça do zero.
+          const append = downloadedBytes > 0 && download.status === 206;
+          if (!append) downloadedBytes = 0;
+          const ws = fs.createWriteStream(tmpPath, { flags: append ? "a" : "w" });
+          // Handler ANTES de escrever: erro de stream sem listener é
+          // unhandled e derruba o processo inteiro (EACCES /tmp, 23/12).
+          let wsError: Error | null = null;
+          ws.on("error", (e: any) => { wsError = e; });
+          try {
+            for await (const chunk of download.body as any) {
+              const view = chunk as Uint8Array;
+              downloadedBytes += view.byteLength;
+              if (!ws.write(view)) await new Promise<void>((r) => ws.once("drain", () => r()));
+              if (wsError) throw wsError;
+            }
+            await new Promise<void>((resolve, reject) => ws.end((e: any) => e ? reject(e) : resolve()));
+            if (wsError) throw wsError;
+          } catch (streamError) {
+            try { ws.destroy(); } catch {}
+            // Retomada parte do que está NO DISCO, não do contador em
+            // RAM (chunk bufferizado e perdido no destroy furaria o
+            // arquivo e o MD5 reprovaria o candidato inteiro).
+            await new Promise((r) => setTimeout(r, 250));
+            try { downloadedBytes = fs.statSync(tmpPath).size; } catch { downloadedBytes = 0; }
+            throw streamError;
+          }
+          lastDownloadError = null;
+          break;
+        } catch (downloadError: any) {
+          lastDownloadError = downloadError;
+          const cause = downloadError?.cause?.message || downloadError?.cause?.code || "";
+          console.warn("[DB RESTORE] Download tentativa " + attempt + "/6 falhou em " +
+            downloadedBytes + " bytes: " + (downloadError?.message || downloadError) +
+            (cause ? " (causa: " + cause + ")" : ""));
+          if (expectedBytes > 0 && downloadedBytes >= expectedBytes) break;
+          if (attempt < 6) await new Promise((r) => setTimeout(r, Math.min(15000, attempt * 3000)));
+        }
+      }
+      if (lastDownloadError && (expectedBytes === 0 || downloadedBytes < expectedBytes)) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw lastDownloadError;
+      }
+      // MD5 + header em streaming do arquivo (sem Buffer do banco inteiro).
+      const hash = createHash("md5");
+      let header = Buffer.alloc(0);
+      for await (const chunk of fs.createReadStream(tmpPath, { highWaterMark: 1024 * 1024 }) as any) {
+        const view = chunk as Uint8Array;
+        hash.update(view);
+        if (header.byteLength < 16) {
+          header = Buffer.concat([header, Buffer.from(view.subarray(0, 16 - header.byteLength))]);
+        }
+      }
       const streamedMd5 = hash.digest("hex");
-      if (bytes.byteLength < 100 || bytes.subarray(0, 16).toString("binary") !== "SQLite format 3\u0000") {
+      if (downloadedBytes < 100 || header.toString("binary") !== "SQLite format 3\u0000") {
+        try { fs.unlinkSync(tmpPath); } catch {}
         throw new Error("assinatura SQLite inválida");
       }
       // The upload path already verifies size+MD5 in Drive after writing.
@@ -145,15 +216,21 @@ async function loadCanonicalSqliteFromGoogleDrive(): Promise<any | null> {
       // was CPU-bound and, under request-based throttling, could keep the
       // instance in "starting" indefinitely). If Drive gives no MD5, keep
       // the old full quick_check as the fallback.
-      const downloadedSize = bytes.byteLength;
+      const downloadedSize = downloadedBytes;
       const expectedSize = Number(candidate.size || 0);
-      if (expectedSize > 0 && bytes.byteLength !== expectedSize) {
-        throw new Error(`tamanho divergente: ${bytes.byteLength} != ${expectedSize}`);
+      if (expectedSize > 0 && downloadedBytes !== expectedSize) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw new Error(`tamanho divergente: ${downloadedBytes} != ${expectedSize}`);
       }
       const expectedMd5 = String(candidate.md5Checksum || "").toLowerCase();
       if (expectedMd5 && streamedMd5 !== expectedMd5) {
+        try { fs.unlinkSync(tmpPath); } catch {}
         throw new Error("md5Checksum divergente do checkpoint verificado");
       }
+      // Validado em streaming: agora sim a única leitura p/ RAM.
+      try { (globalThis as any).gc?.(); } catch {}
+      let bytes: Buffer | null = fs.readFileSync(tmpPath);
+      try { fs.unlinkSync(tmpPath); } catch {}
       const SQL = await sqlJsPromise;
       const restoredDatabase = new SQL.Database(bytes);
       // sql.js copied the checkpoint into its WASM heap; release the JS-side
@@ -255,9 +332,11 @@ if (localMode) {
   const cacheExists = fs.existsSync(localDevelopmentFile) && fs.statSync(localDevelopmentFile).size > 0;
   const cacheMeta = readLocalCacheMeta();
   let driveError: string | null = null;
-  if (sources.drive && !(cacheExists && cacheMeta.dirty)) {
+  if (sources.drive) {
     try {
-      initialSqliteDatabase = await loadCanonicalSqliteFromGoogleDrive();
+      const dirtyCacheBytes = cacheExists && cacheMeta.dirty
+        ? fs.statSync(localDevelopmentFile).size : 0;
+      initialSqliteDatabase = await loadCanonicalSqliteFromGoogleDrive(dirtyCacheBytes);
     } catch (error: any) {
       driveError = error?.message || String(error);
       console.error(`[LOCAL] Checkpoint do Drive indisponível (${driveError}); ${cacheExists ? "seguindo com o cache operacional" : "sem cache local"}.`);
@@ -302,9 +381,22 @@ try {
   // Keep one sql.js instance instead of importing the 50+ MiB Buffer twice.
   sqlJsDb = initialSqliteDatabase || (initialSqliteBytes ? new SQL.Database(initialSqliteBytes) : new SQL.Database());
   if (initialSqliteBytes) {
-    const integrity = sqlJsDb.exec("PRAGMA quick_check");
-    const result = String(integrity[0]?.values?.[0]?.[0] || "");
-    if (result !== "ok") throw new Error("SQLite quick_check: " + result);
+    // Cache grande (checkpoint cheio ~180MB): quick_check varre o banco
+    // inteiro no boot e pesava no tablet; header+schema bastam aqui (o
+    // checkpoint do Drive já é validado por MD5 em streaming). Cache
+    // pequeno mantém o quick_check completo.
+    if (initialSqliteBytes.byteLength > 32 * 1024 * 1024) {
+      const tables = sqlJsDb.exec("SELECT count(*) FROM sqlite_master WHERE type='table'");
+      const tableCount = Number(tables[0]?.values?.[0]?.[0] || 0);
+      if (!Number.isFinite(tableCount) || tableCount < 10) {
+        throw new Error("schema SQLite inesperado no cache: " + tableCount + " tabelas");
+      }
+    } else {
+      const integrity = sqlJsDb.exec("PRAGMA quick_check");
+      const result = String(integrity[0]?.values?.[0]?.[0] || "");
+      if (result !== "ok") throw new Error("SQLite quick_check: " + result);
+    }
+    try { (globalThis as any).gc?.(); } catch {}
   }
   initialSqliteBytes = null;
   initialSqliteDatabase = null;
@@ -342,7 +434,23 @@ export function flushLocalSqliteCache(): void {
   localCachePersistPending = false;
   fs.mkdirSync(path.dirname(localDevelopmentFile), { recursive: true });
   const tmpPath = localDevelopmentFile + ".tmp-" + process.pid;
-  fs.writeFileSync(tmpPath, sqlJsDb.export());
+  // Export em chunks (views, sem cópia extra) + GC depois: cache de
+  // checkpoint cheio tem ~180MB e o flush roda logo após o restore.
+  let exported: Uint8Array | null = sqlJsDb.export();
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    const CHUNK = 8 * 1024 * 1024;
+    for (let offset = 0; offset < exported!.byteLength; offset += CHUNK) {
+      const view = exported!.subarray(offset, Math.min(exported!.byteLength, offset + CHUNK));
+      let written = 0;
+      while (written < view.byteLength) written += fs.writeSync(fd, view, written, view.byteLength - written);
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+    exported = null;
+    try { (globalThis as any).gc?.(); } catch {}
+  }
   fs.renameSync(tmpPath, localDevelopmentFile);
   // Toda gravação do cache é escrita ainda não confirmada no checkpoint:
   // dirty até o backup do Drive confirmar (markLocalCacheSynced). Sem Drive
@@ -572,7 +680,11 @@ export let tursoClient: any = null;
 // checkpoint Drive); fora dele, Turso segue legado só sem DATABASE_URL.
 if ((localMode || !process.env.DATABASE_URL) && process.env.TURSO_DATABASE_URL && process.env.TURSO_AUTH_TOKEN) {
   try {
-    const { createClient } = await import("@libsql/client");
+    // Android (nodejs-mobile) não tem @libsql/android-arm64: cliente
+    // web/hrana puro JS conecta igual (23/12/2026, logs tablet).
+    const { createClient } = localMode
+      ? await import("@libsql/client/web")
+      : await import("@libsql/client");
     const { drizzle: drizzleLibsql } = await import("drizzle-orm/libsql");
     tursoClient = createClient({
       url: process.env.TURSO_DATABASE_URL,
@@ -1380,6 +1492,20 @@ export async function setupDatabase() {
     "ALTER TABLE transactions ADD COLUMN source_id INTEGER",
     "ALTER TABLE transactions ADD COLUMN method TEXT",
     "ALTER TABLE transactions ADD COLUMN affects_result INTEGER NOT NULL DEFAULT 1",
+    // Paridade shared/schema.ts (verify-db-schema, runs 23/12): colunas que
+    // só existiam no schema/fiscal-store e faltavam na migração local/Turso.
+    "ALTER TABLE sales ADD COLUMN idempotency_key TEXT",
+    "ALTER TABLE sales ADD COLUMN idempotency_request_hash TEXT",
+    "ALTER TABLE inventory ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE inventory_logs ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE inventory_restocks ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE products ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE batches ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE batch_logs ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE stock_snapshots ADD COLUMN enterprise_id INTEGER",
+    "ALTER TABLE fiscal_events ADD COLUMN sequencia INTEGER",
+    "ALTER TABLE fiscal_events ADD COLUMN c_stat TEXT",
+    "ALTER TABLE fiscal_events ADD COLUMN status TEXT",
   ];
   for (const migration of localMigrations) {
     try {
@@ -1559,10 +1685,27 @@ export async function setupExternalMirrors(): Promise<void> {
     );
   }
 
+  // Turso users legado (id TEXT, password_hash/nome_completo/...): é a
+  // tabela de auth antiga, incompatível com users INTEGER canônico.
+  // Hidratar dela falhava datatype mismatch a cada boot e o alinhamento
+  // do espelho poluía o log com 30 colunas (logs PC 23/12). Identidade
+  // canônica vem do merge Neon; Turso segue fonte das demais tabelas.
+  let tursoLegacyUsers = false;
+  if (tursoClient) {
+    try {
+      const info = await tursoClient.execute(`PRAGMA table_info("users")`);
+      const idCol = (info.rows as any[]).find((c) => String(c.name) === "id");
+      tursoLegacyUsers = String(idCol?.type || "").toUpperCase().includes("TEXT");
+      if (tursoLegacyUsers) {
+        console.log("[DB] Turso users legado (id TEXT) incompatível com o canônico; hidratação/espelho do Turso ignorados, merge Neon é a fonte de identidade.");
+      }
+    } catch { /* sem leitura do schema, segue o caminho anterior */ }
+  }
+
   // Bring the local SQLite mirror up to the remote Turso column shape before hydration.
   // Legacy local files may predate fields added to Turso (for example users.email).
   // Add missing columns as nullable locally; preserve safe literal defaults where possible.
-  if (isRemoteEnabled && tursoClient) {
+  if (isRemoteEnabled && tursoClient && !tursoLegacyUsers) {
     const mirrorSchemaTables = [...new Set(TABLE_DEFINITIONS
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
       .filter((table): table is string => Boolean(table)))];
@@ -1615,7 +1758,7 @@ export async function setupExternalMirrors(): Promise<void> {
   // do app é production). Com cache/checkpoint, só com opt-in explícito,
   // para nunca sobrescrever escrita offline ainda não sincronizada.
   const localRemoteMergeBoot = localMode && getLocalBootSource() === "remote-merge";
-  if (tursoClient && (localRemoteMergeBoot ||
+  if (tursoClient && !tursoLegacyUsers && (localRemoteMergeBoot ||
       (isRemoteEnabled && process.env.NODE_ENV !== "production" && process.env.AURA_SYNC_LOCAL_MIRROR_FROM_TURSO === "true"))) {
     const mirrorTables = [...new Set(TABLE_DEFINITIONS
       .map((statement) => statement.match(/CREATE TABLE IF NOT EXISTS\s+(\w+)/i)?.[1])
@@ -1821,6 +1964,64 @@ export async function verifyNeonInBackground(): Promise<void> {
         ADD COLUMN IF NOT EXISTS package_quantity NUMERIC(12,3) DEFAULT 1;
     `);
 
+
+    // Alinhamento aditivo genérico (23/12/2026, logs tablet): colunas novas
+    // do schema PG (fiscais de products/fiscal_settings/nfce etc.) nunca
+    // eram criadas no Neon — a paridade reprovava e o DB FAILOVER derrubava
+    // o Neon operacional a cada boot. ADD COLUMN IF NOT EXISTS de todas as
+    // colunas do schema em tabelas existentes; tabela ausente segue erro
+    // honesto da paridade abaixo. Nada é removido/alterado de tipo.
+    {
+      const alignTables = [
+        pgSchema.auraSessions, pgSchema.runtimeEvents, pgSchema.userSessions, pgSchema.users,
+        pgSchema.services, pgSchema.tickets, pgSchema.queueState, pgSchema.categories,
+        pgSchema.menuItems, pgSchema.cashRegisters, pgSchema.sales, pgSchema.saleItems,
+        pgSchema.payments, pgSchema.transactions, pgSchema.timeClock, pgSchema.enterprises,
+        pgSchema.settings, pgSchema.inventory, pgSchema.inventoryLogs, pgSchema.inventoryRestocks,
+        pgSchema.products, pgSchema.batches, pgSchema.batchLogs, pgSchema.stockSnapshots,
+        pgSchema.fiscalSettings, pgSchema.nfce,
+      ];
+      const existing = new Set(((await neonPool.query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows as any[])
+        .map((r) => String(r.table_name)));
+      const actualTypes = new Map<string, string>(((await neonPool.query(
+        "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='public'")).rows as any[])
+        .map((r) => [`${r.table_name}.${r.column_name}`, String(r.data_type).toLowerCase()]));
+      let aligned = 0;
+      for (const table of alignTables) {
+        const config = getTableConfig(table);
+        if (!existing.has(config.name)) continue;
+        const clauses = config.columns.map((column: any) => {
+          let type = String(column.getSQLType()).toLowerCase();
+          if (type === "serial") type = "integer";
+          if (type === "timestamp") type = "timestamp without time zone";
+          let clause = `ADD COLUMN IF NOT EXISTS "${column.name}" ${type}`;
+          const dflt = column.default;
+          if (typeof dflt === "string") clause += ` DEFAULT '${dflt.replace(/'/g, "''")}'`;
+          else if (typeof dflt === "number" && Number.isFinite(dflt)) clause += ` DEFAULT ${dflt}`;
+          else if (typeof dflt === "boolean") clause += ` DEFAULT ${dflt}`;
+          else if (column.notNull) return clause; // sem default: nullable (warning de paridade, nao falha)
+          if (column.notNull) clause += " NOT NULL";
+          return clause;
+        });
+        await neonPool.query(`ALTER TABLE "${config.name}" ${clauses.join(", ")}`);
+        // Alíquotas fiscais nasceram REAL no Neon e o schema PG pede
+        // DOUBLE PRECISION (logs PC 23/12: paridade reprovava menu_items e
+        // derrubava o Neon operacional). Alargar real->double é seguro
+        // (superconjunto, sem perda) e só nessa direção.
+        for (const column of config.columns as any[]) {
+          const expected = String(column.getSQLType()).toLowerCase();
+          if (expected === "double precision"
+              && actualTypes.get(`${config.name}.${column.name}`) === "real") {
+            await neonPool.query(
+              `ALTER TABLE "${config.name}" ALTER COLUMN "${column.name}" TYPE double precision`);
+          }
+        }
+        aligned += 1;
+      }
+      console.log(`[DB] Alinhamento aditivo Neon: ${aligned} tabelas conferidas (colunas do schema garantidas).`);
+    }
+
     const report = await auditDatabaseParity();
     if (!report.ok) throw new Error(JSON.stringify(report.mismatches));
     // neonOperational nunca virava true: credito interno, runtime_events
@@ -1895,6 +2096,13 @@ export async function auditDatabaseParity() {
         // centavos/IDs): bigint é superconjunto compatível de integer e
         // não é divergência — era o que derrubava o MCP audit (run #68).
         if (column.type === "integer" && actualColumn.type === "bigint") return [];
+        // Alíquotas fiscais criadas double precision no Neon: superconjunto
+        // compatível de real (JS number), mesmo critério bigint/integer.
+        if (column.type === "real" && actualColumn.type === "double precision") return [];
+        // Direção inversa (menu_items fiscal): o alinhamento alarga
+        // real->double no boot; se uma coluna nova nascer real, JS number
+        // lê igual e não derruba o Neon operacional por precisão de alíquota.
+        if (column.type === "double precision" && actualColumn.type === "real") return [];
         return [{ column: column.name, expected: column.type, actual: actualColumn.type }];
       });
       const nullabilityMismatches = definition.columns.flatMap((column) => {

@@ -30,9 +30,10 @@ import path from "path";
 import fs from "fs";
 import { verifyMcpAccessToken } from "./mcp-oauth";
 import { neonPool } from "./neon-db.js";
-import { isLocalMode, ensureLocalSessionSecret } from "./local-mode.js";
+import { isLocalMode, ensureLocalSessionSecret, localSourceConfig, localCachePath } from "./local-mode.js";
 import { ensureAuditTriggers, localSqlite } from "./db.js";
 import { NeonSessionStore } from "./neon-session-store.js";
+import { revokeSession, isSessionRevoked } from "./session-revocation.js";
 import { registerMarketingAIRoutes } from "./marketing-ai.js";
 import { registerTerminalRoutes } from "./terminal/index.js";
 import { registerAccountBranchesSqliteRoutes } from "./account-branches-sqlite";
@@ -161,7 +162,7 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   const m = String(method || "GET").toUpperCase();
   // Self-service explícito (sessão, sem módulo): nunca prefixo genérico.
   if (p === "/api/user" || p === "/api/auth/me" || p === "/api/auth/logout" ||
-      p === "/api/auth/login" || p === "/api/bootstrap/pair" || p === "/api/bootstrap/version" || p === "/api/auth/change-password" ||
+      p === "/api/auth/login" || p === "/api/local/bootstrap-session" || p === "/api/local/activate" || p === "/api/bootstrap/pair" || p === "/api/bootstrap/version" || p === "/api/auth/change-password" ||
       p === "/api/auth/authorize-master" || p === "/api/auth/sessions" ||
       /^\/api\/auth\/sessions\/[^/]+$/.test(p) ||
       p === "/api/platform-state" || p === "/api/hibernation" ||
@@ -206,6 +207,10 @@ function moduleForApiPath(pathname: string, method = "GET"): string | null {
   if (p.startsWith("/api/inventory") || p.startsWith("/api/products") || p.startsWith("/api/batches")) return "inventory";
   if (p.startsWith("/api/cash-register") || p.startsWith("/api/cash-registers") || p.startsWith("/api/sales") || p.startsWith("/api/services") || p.startsWith("/api/tickets") || p.startsWith("/api/queue") || p.startsWith("/api/menu-items") || p.startsWith("/api/categories")) return "cashier";
   if (p.startsWith("/api/settings") || p.startsWith("/api/profile") || p.startsWith("/api/enterprise")) return "settings";
+  // Formatar/limpar + checkpoints: owner/admin da empresa alcança a rota
+  // (módulo settings) e a guarda da rota valida owner/admin/mestre com 403
+  // p/ subordinada; resto de /api/database segue só dono do sistema.
+  if (p.startsWith("/api/database/format") || p.startsWith("/api/database/checkpoints")) return "settings";
   if (p.startsWith("/api/database") || p.startsWith("/api/db") || p.startsWith("/api/backup") || p.startsWith("/api/google-drive")) return "master";
   if (p.startsWith("/api/runtime") || p.startsWith("/api/observability") || p.startsWith("/api/audit")) return "monitoring";
   if (p.startsWith("/api/admin")) return "master";
@@ -403,6 +408,7 @@ class SqliteSessionStore extends session.Store {
   }
 
   get(sid: string, callback: (err?: any, sess?: any) => void): void {
+    if (isSessionRevoked(sid)) return callback(null, null);
     try {
       const result = this.sqlite.exec(
         "SELECT sess, expire FROM aura_sessions WHERE sid = ? LIMIT 1",
@@ -429,6 +435,8 @@ class SqliteSessionStore extends session.Store {
   }
 
   set(sid: string, sess: any, callback?: (err?: any) => void): void {
+    // Requisição em voo durante o logout não ressuscita a sessão.
+    if (isSessionRevoked(sid)) return callback?.(null);
     try {
       this.sqlite.run(
         "INSERT INTO aura_sessions (sid, sess, expire) VALUES (?, ?, ?) ON CONFLICT(sid) DO UPDATE SET sess = excluded.sess, expire = excluded.expire",
@@ -452,6 +460,7 @@ class SqliteSessionStore extends session.Store {
   }
 
   touch(sid: string, sess: any, callback?: (err?: any) => void): void {
+    if (isSessionRevoked(sid)) return callback?.(null);
     try {
       // Touch may refresh an existing session but must never recreate a revoked one.
       this.sqlite.run(
@@ -882,12 +891,20 @@ export async function registerRoutes(
   // Browser authentication must use the same authoritative SQLite database as user records.
   // Remote replicas (Neon/Turso) are deliberately excluded from the session hot path:
   // their quota, latency, or outages must never invalidate a valid browser login.
-  const sessionStore = neonSessionStoreReady && neonPool
-    ? new NeonSessionStore(neonPool)
+  // MODO LOCAL (PC/APK, backend no aparelho, Drive principal): a sessão
+  // é do SQLite local, NUNCA do Neon. Bug 23/12 15:21: com a store no
+  // Neon, o timeout de conexão do pool travou hibernation/activity por
+  // 20,7s, o logout nunca confirmou o destroy e a Nataly voltou logada.
+  // Neon é contingência/espelho — não pode travar login/logout/user.
+  const useNeonSessions = !isLocalMode() && neonSessionStoreReady && Boolean(neonPool);
+  const sessionStore = useNeonSessions
+    ? new NeonSessionStore(neonPool!)
     : new SqliteSessionStore(localSqlite, persistLocalSqlite);
-  console.log(neonSessionStoreReady && neonPool
+  console.log(useNeonSessions
     ? "[SESSION] Shared persistent session store: Neon PostgreSQL."
-    : "[SESSION] Local SQLite session store active; Neon session store unavailable.");
+    : isLocalMode()
+      ? "[SESSION] Local SQLite session store active (modo local: sessão no aparelho, Neon fora do caminho de auth)."
+      : "[SESSION] Local SQLite session store active; Neon session store unavailable.");
   // Ponte de sessão do app nativo local (APK Capacitor, 21/12/2026): a
   // origem https://localhost do frontend embutido é cross-site para o
   // backend local (ex.: http://192.168.x.x:5010), então o cookie de sessão
@@ -939,6 +956,22 @@ export async function registerRoutes(
   app.use(passport.initialize());
   app.use(passport.session());
 
+  // Sid revogado por logout: 401 imediato em qualquer rota da API,
+  // mesmo que o DELETE na store tenha atrasado/falhado ou uma escrita
+  // concorrente tenha recriado a linha. Logout repetido continua 200
+  // (idempotente) e login novo gera sid novo, nunca reusado.
+  app.use((req: any, res: any, next: any) => {
+    if (!req.sessionID || !isSessionRevoked(req.sessionID)) return next();
+    if (req.path === api.auth.logout.path || req.path === api.auth.login.path) return next();
+    try { req.session?.destroy?.(() => {}); } catch {}
+    res.clearCookie("connect.sid", { path: "/", httpOnly: true, sameSite: "lax" });
+    if (String(req.path || "").startsWith("/api/")) {
+      return res.status(401).json({ code: "UNAUTHENTICATED", message: "Unauthorized" });
+    }
+    req.user = undefined;
+    return next();
+  });
+
   // A successful master-password authorization grants temporary privileged access
   // without changing the user's real account role in the database.
   app.use((req: any, _res, next) => {
@@ -968,7 +1001,7 @@ export async function registerRoutes(
     // sessão (cardápio/fila do cliente, login, health, download, hibernação).
     const publicApi =
       (method === "GET" && ["/api/health","/api/ready","/api/runtime/status","/api/download/app","/api/bootstrap/version","/api/hibernation","/api/services","/api/queue/state","/api/categories","/api/menu-items"].includes(pathOnly)) ||
-      (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/bootstrap/pair","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
+      (method === "POST" && ["/api/auth/login","/api/auth/logout","/api/local/bootstrap-session","/api/local/activate","/api/bootstrap/pair","/api/public/register","/api/public/upload","/api/tickets"].includes(pathOnly));
     if (pathOnly.startsWith("/api/") && publicApi) return next();
     if (!req.user) {
       if (pathOnly.startsWith("/api/")) return res.status(401).json({code:"UNAUTHENTICATED",message:"Unauthorized"});
@@ -1298,8 +1331,15 @@ export async function registerRoutes(
       await refreshDriveCheckpointMetadata().catch(() => null);
       driveBackup = getGoogleDriveBackupStatus();
     }
+    const durability = getDurabilityStatus();
     const computed = computeDbStatus({
       now: Date.now(),
+      // Drive é o principal em todos; Neon é só contingência (11:33).
+      localNeonSync: isLocalMode() ? {
+        configured: durability.durableNeonConfigured,
+        lastSyncAt: Math.max(durability.durableLastPullAt ?? 0, durability.durableLastWriteAt ?? 0) || null,
+        pending: durability.durablePending,
+      } : null,
       driveAvailable: driveBackup.available,
       localConfirmedAt,
       driveConfirmedAt: driveBackup.driveConfirmedAt,
@@ -1311,11 +1351,15 @@ export async function registerRoutes(
       deferredAt: driveBackup.deferred?.at ?? null,
       durableCheckpointPending: driveBackup.durableCheckpointPending,
     });
-    const { getReplicaSyncStatus } = await import("./replicaSync.js");
-    const replicas = getReplicaSyncStatus();
+    const { getReplicaDisplayStatus } = await import("./replicaSync.js");
+    const replicas = await getReplicaDisplayStatus();
     const fullStatus = isMasterAccount((req as any).user) || Boolean((req as any).auroraOperator || (req as any).mcpClaims);
     const serverBuild = (process.env.AURA_BUILD_SHA && process.env.AURA_BUILD_SHA !== "dev" ? process.env.AURA_BUILD_SHA : process.env.K_REVISION) || "dev";
-    const message = computed.checkpointFresh
+    const message = computed.contingencyOnly
+      ? "Drive (banco principal) não provisionado/sincronizando neste aparelho; operando em contingência via Neon até o Drive conectar."
+      : isLocalMode() && !driveBackup.available
+        ? "Drive (banco principal) indisponível neste aparelho; contingência Neon aguardando confirmação (rede ou escrita pendente)."
+        : computed.checkpointFresh
       ? "Banco principal ativo e checkpoint confirmado no Google Drive."
       : computed.bootGrace || computed.wakeGrace || computed.exporting
         ? "Banco principal ativo e sincronização com o Google Drive em andamento."
@@ -1332,7 +1376,10 @@ export async function registerRoutes(
       return res.json({
         status: computed.online ? "online" : "unstable",
         provider: "google-drive-sqlite",
+        primaryDatabase: "google-drive",
+        contingencyOnly: computed.contingencyOnly,
         durable: computed.checkpointFresh,
+        localSyncHealthy: computed.localSyncHealthy,
         bootGrace: computed.bootGrace,
         wakeGrace: computed.wakeGrace,
         exporting: computed.exporting,
@@ -1349,7 +1396,10 @@ export async function registerRoutes(
     return res.json({
       status: computed.online ? "online" : "degraded",
       provider: "google-drive-sqlite",
+      primaryDatabase: "google-drive",
+      contingencyOnly: computed.contingencyOnly,
       durable: computed.checkpointFresh,
+      localSyncHealthy: computed.localSyncHealthy,
       bootGrace: computed.bootGrace,
       errorCurrent: computed.errorCurrent,
       checkpointSource: computed.confirmedSource,
@@ -1400,6 +1450,86 @@ export async function registerRoutes(
       return res.json(item || null);
     }
     res.status(400).json({ message: "codigoBalanca required" });
+  });
+
+
+  // App instalado sem nenhuma fonte configurada (v1.1.28-30): entra na
+  // conta local vazia sem pedir conta mestre na instalação. Só loopback,
+  // só modo local e só quando NENHUMA fonte (Neon/Turso/Drive) está
+  // configurada — com fonte, a entrada é a conta real (login/ativação).
+  // Reconstruído no repo em 25/12/2026 a partir do bundle v1.1.30
+  // (a fonte vivia só na árvore de staging do APK).
+  app.post("/api/local/bootstrap-session", async (req: any, res: any) => {
+    const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(String(req.ip || ""));
+    const sources = localSourceConfig();
+    if (!isLocalMode() || !loopback || sources.neon || sources.turso || sources.drive) {
+      return res.status(403).json({ message: "Bootstrap local indisponível neste aparelho." });
+    }
+    try {
+      let user: any = await storage.getUserByUsername("local");
+      if (!user) {
+        user = await storage.createUser({
+          username: "local",
+          password: await hashPassword(Math.random().toString(36) + Date.now() + Math.random().toString(36)),
+          role: "owner",
+        } as any);
+      }
+      if (!user.enterpriseId) {
+        await storage.createAndActivateEnterprise(user.id, {
+          name: "Minha empresa", slug: "minha-empresa", ownerId: user.id, status: "active",
+        } as any);
+        user = await storage.getUserByUsername("local");
+      }
+      req.login(user, (loginErr: any) => {
+        if (loginErr) return res.status(503).json({ message: "Não foi possível iniciar a sessão local." });
+        req.session.save(() => {
+          // WebView nativo sem cookie jar: token só via header (v1.1.30).
+          if (String(req.get("x-aura-native") || "") === "1" && req.sessionID) {
+            res.setHeader("X-Aura-Session", req.sessionID);
+          }
+          res.json(toPublicUser(user));
+        });
+      });
+    } catch (error: any) {
+      console.error("[LOCAL] bootstrap-session falhou:", error?.message || error);
+      return res.status(503).json({ message: "Não foi possível iniciar a Aura local." });
+    }
+  });
+
+  // Ativação pós-instalação (v1.1.29-30): login com a conta real num
+  // aparelho sem bancos pareia na frente canônica, grava o env privado
+  // ao lado do cache e preserva o cache vazio como .pre-activation.bak;
+  // fechar/abrir restaura do Drive. Só loopback + modo local.
+  app.post("/api/local/activate", async (req: any, res: any) => {
+    const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(String(req.ip || ""));
+    if (!isLocalMode() || !loopback) {
+      return res.status(403).json({ message: "Ativação indisponível neste aparelho." });
+    }
+    try {
+      const pairRes = await fetch("https://integratesystem-cloud-migration.onrender.com/api/bootstrap/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-aura-client": "installed-app" },
+        body: JSON.stringify({
+          username: String(req.body?.username || ""),
+          password: String(req.body?.password || ""),
+        }),
+        signal: AbortSignal.timeout(120000),
+      });
+      const data: any = await pairRes.json().catch(() => ({}));
+      if (!pairRes.ok || !data.ok || !data.config) {
+        return res.status(pairRes.status || 502).json({ message: data.message || "Não consegui ativar agora." });
+      }
+      const cachePath = localCachePath();
+      const dir = path.dirname(cachePath);
+      const envText = Object.entries(data.config).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+      fs.writeFileSync(path.join(dir, "aura-env.properties"), envText, { mode: 0o600 });
+      if (fs.existsSync(cachePath)) fs.renameSync(cachePath, cachePath + ".pre-activation.bak");
+      try { fs.unlinkSync(cachePath + ".meta.json"); } catch {}
+      return res.json({ ok: true, restartRequired: true, message: "Conta ativada e bancos reconectados. Feche e abra a Aura para sincronizar." });
+    } catch (error: any) {
+      console.error("[LOCAL] ativacao falhou:", error?.message || error);
+      return res.status(503).json({ message: "Não consegui ativar agora. Confira a internet e tente de novo." });
+    }
   });
 
   // Auth Routes
@@ -1608,6 +1738,10 @@ export async function registerRoutes(
 
   app.post(api.auth.logout.path, async (req, res) => {
     const user = req.user as any;
+    // Revoga já: a partir daqui nenhuma store lê/grava este sid e
+    // qualquer /api/user com ele responde 401, mesmo que o destroy
+    // abaixo atrase (Neon) ou uma escrita concorrente recrie a linha.
+    revokeSession(req.sessionID);
 
     // Audit must never be allowed to block the security-critical logout path.
     if (user) {
@@ -1620,7 +1754,7 @@ export async function registerRoutes(
         console.error("[AUTH] Logout session audit failed:", error?.message || error);
       });
 
-      if (neonPool && neonOperational) {
+      if (!isLocalMode() && neonPool && neonOperational) {
         void neonPool.query(
           "INSERT INTO aura_account_audit (actor_user_id,target_user_id,action,details,ip_address,user_agent) VALUES ($1,$1,'account.logout','{}'::jsonb,$2,$3)",
           [Number(user.id), String(req.ip || "").slice(0,200), String(req.get("user-agent") || "").slice(0,500)],
@@ -1640,8 +1774,10 @@ export async function registerRoutes(
 
     req.logout((logoutError) => {
       if (logoutError) {
+        // Sid já revogado: logout vale mesmo se o passport reclamar.
+        console.error("[AUTH] req.logout falhou (sid revogado, logout válido):", logoutError?.message || logoutError);
         clearSessionCookie();
-        return res.status(500).json({ message: "Não foi possível encerrar a autenticação." });
+        return res.json({ message: "Logout successful" });
       }
 
       if (!req.session) {
@@ -1649,13 +1785,24 @@ export async function registerRoutes(
         return res.json({ message: "Logout successful" });
       }
 
-      req.session.destroy((destroyError: any) => {
+      // Destroy com teto de 2,5s: logout não fica refém de store lenta
+      // (Neon). O sid já está revogado acima, então mesmo se o DELETE
+      // confirmar depois, /api/user com esse cookie é 401 na hora.
+      let answered = false;
+      const answer = (destroyError?: any) => {
+        if (answered) return;
+        answered = true;
         clearSessionCookie();
         if (destroyError) {
-          console.error("[AUTH] Session destruction failed during logout:", destroyError?.message || destroyError);
-          return res.status(500).json({ message: "A autenticação foi removida do navegador, mas não foi possível confirmar a exclusão da sessão no servidor." });
+          console.error("[AUTH] Session destruction failed during logout (sid revogado, logout válido):", destroyError?.message || destroyError);
         }
         return res.json({ message: "Logout successful" });
+      };
+      const destroyTimer = setTimeout(() => answer(new Error("destroy timeout")), 2500);
+      destroyTimer.unref?.();
+      req.session.destroy((destroyError: any) => {
+        clearTimeout(destroyTimer);
+        answer(destroyError);
       });
     });
   });
@@ -1723,9 +1870,18 @@ export async function registerRoutes(
     }
   });
 
+  const lastAccessLogAt = new Map<number, number>();
   app.get(api.auth.me.path, isAuthenticated, async (req, res) => {
     const user: any = req.user;
-    const _now=Date.now(); if(_now-Number((req.session as any).lastSeenTouch||0)>300000){(req.session as any).lastSeenTouch=_now; void storage.logUserSession({userId:user.id,type:"access",ipAddress:req.ip,userAgent:req.get("user-agent")}).catch(()=>{});}
+    // Throttle em memória, NUNCA na sessão: gravar lastSeenTouch na
+    // sessão fazia o express-session chamar store.set() no fim da
+    // resposta — ressuscitando sessão destruída por logout concorrente
+    // e reemitindo o cookie connect.sid depois do clearCookie.
+    const _now = Date.now();
+    if (_now - Number(lastAccessLogAt.get(Number(user.id)) || 0) > 300000) {
+      lastAccessLogAt.set(Number(user.id), _now);
+      void storage.logUserSession({ userId: user.id, type: "access", ipAddress: req.ip, userAgent: req.get("user-agent") }).catch(() => {});
+    }
     const publicUser: any = toPublicUser(user);
     publicUser.masterAccessAuthorized = user.__masterAccessAuthorized === true;
     publicUser.masterAccessExpiresAt = user.__masterAccessAuthorized === true ? Number((req.session as any)?.masterAccessUntil || 0) : null;
@@ -1900,7 +2056,7 @@ export async function registerRoutes(
       if (currentSlug.length >= 3 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(currentSlug)) continue;
       const canonical = String(enterprise.name || "")
         .normalize("NFD")
-        .replace(/\p{Diacritic}/gu, "")
+        .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
@@ -1928,7 +2084,7 @@ export async function registerRoutes(
       const normalizedName = name.trim();
       const baseSlug = normalizedName
         .normalize("NFD")
-        .replace(/\p{Diacritic}/gu, "")
+        .replace(/[\u0300-\u036f]/g, "")
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
@@ -5498,7 +5654,7 @@ export async function registerRoutes(
   app.get("/api/backup/status", async (req: any, res: any) => {
     if (!requireBackupOwner(req, res)) return;
     try {
-      const [{ getDatabaseBackupStatus }, { getReplicaSyncStatus }] = await Promise.all([
+      const [{ getDatabaseBackupStatus }, { getReplicaDisplayStatus }] = await Promise.all([
         import("./databaseManager"),
         import("./replicaSync"),
       ]);
@@ -5530,7 +5686,7 @@ export async function registerRoutes(
           remote: Boolean(neonPool),
           authoritativeCount: 1,
         },
-        replicas: getReplicaSyncStatus(),
+        replicas: await getReplicaDisplayStatus(),
       });
     } catch (error: any) {
       res.status(503).json({

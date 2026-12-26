@@ -30,6 +30,7 @@ function saoPauloDateKey(value: Date | string | number) {
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import luxuryBg from "@assets/stock_images/professional_busines_cc21c314.jpg";
+import { DatabaseFormatPanel } from "./DatabaseManager";
 
 export default function MasterControl() {
   const [currentPassword, setCurrentPassword] = useState("");
@@ -142,6 +143,9 @@ export default function MasterControl() {
             </TabsTrigger>
             <TabsTrigger value="security" className="data-[state=active]:bg-primary data-[state=active]:text-black font-bold uppercase tracking-widest text-[10px]">
               Segurança da Conta
+            </TabsTrigger>
+            <TabsTrigger value="database" className="data-[state=active]:bg-primary data-[state=active]:text-black font-bold uppercase tracking-widest text-[10px]">
+              Banco de Dados
             </TabsTrigger>
           </TabsList>
 
@@ -288,6 +292,10 @@ export default function MasterControl() {
                 </Button>
               </CardContent>
             </Card>
+          </TabsContent>
+
+          <TabsContent value="database" className="space-y-6">
+            <DatabaseFormatPanel />
           </TabsContent>
 
           <TabsContent value="documents" className="space-y-6">

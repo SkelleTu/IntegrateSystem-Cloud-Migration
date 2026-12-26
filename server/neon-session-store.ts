@@ -1,5 +1,6 @@
 import session from "express-session";
 import type { Pool } from "pg";
+import { isSessionRevoked } from "./session-revocation.js";
 
 export class NeonSessionStore extends session.Store {
   private cleanupTimer: NodeJS.Timeout;
@@ -21,6 +22,9 @@ export class NeonSessionStore extends session.Store {
   }
 
   get(sid: string, callback: (err?: any, sess?: any) => void): void {
+    // Logout revogou este sid: nunca devolver a sessão, mesmo que uma
+    // escrita concorrente tenha recriado a linha depois do destroy.
+    if (isSessionRevoked(sid)) return callback(null, null);
     void this.pool.query("SELECT sess, expire FROM public.aura_sessions WHERE sid = $1 LIMIT 1", [sid])
       .then(async ({ rows }) => {
         const row = rows[0];
@@ -41,6 +45,8 @@ export class NeonSessionStore extends session.Store {
   }
 
   set(sid: string, sess: any, callback?: (err?: any) => void): void {
+    // Requisição em voo durante o logout não ressuscita a sessão.
+    if (isSessionRevoked(sid)) return callback?.(null);
     void this.pool.query(
       "INSERT INTO public.aura_sessions (sid, sess, expire) VALUES ($1, $2, $3) ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expire = EXCLUDED.expire",
       [sid, JSON.stringify(sess), this.expiry(sess)],
@@ -53,6 +59,7 @@ export class NeonSessionStore extends session.Store {
   }
 
   touch(sid: string, sess: any, callback?: (err?: any) => void): void {
+    if (isSessionRevoked(sid)) return callback?.(null);
     void this.pool.query(
       "UPDATE public.aura_sessions SET sess = $1, expire = $2 WHERE sid = $3",
       [JSON.stringify(sess), this.expiry(sess), sid],

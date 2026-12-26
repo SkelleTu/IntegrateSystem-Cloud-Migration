@@ -77,8 +77,10 @@ assert.equal(isProofRow("Bit Action", {}), false);
 assert.match(RISK_GUARD_EXCLUDE_PROOF_SQL, /demoProof/);
 assert.match(RISK_GUARD_EXCLUDE_PROOF_SQL, /excludeFromRiskGuard/);
 const exclusions = engine.match(/RISK_GUARD_EXCLUDE_PROOF_SQL/g) ?? [];
-// import + ops + pnl + losses + recentes (pausa) = pelo menos 5 usos.
-assert.ok(exclusions.length >= 5, `exclusões no guarda: ${exclusions.length}`);
+// Refatoração guardCounting (22/12/2026): import + linhas do dia +
+// recentes = 3 usos; ops/pnl/losses/pausa derivam dessas 2 consultas
+// (prova em verify-terminal-guard-counting), sem consulta sem exclusão.
+assert.ok(exclusions.length >= 3, `exclusões no guarda: ${exclusions.length}`);
 
 // 5) Parcial só com liquidação (regressão PR #85 continua valendo).
 assert.equal(partialLiquidationConfirmed({}), false);

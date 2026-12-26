@@ -86,7 +86,18 @@
         var headers = decorate(init && init.headers ? init.headers
           : (typeof input === "object" && "headers" in input ? input.headers : undefined));
         var isLogout = /\/api\/auth\/logout(\?|$)/.test(target);
-        return originalFetch(target, Object.assign({}, init, { headers: headers, credentials: "include" }))
+        // Correção 23/12/2026: wrappers externos (master-access) chamam
+        // fetch(Request) sem init; sem preservar o Request, método/corpo
+        // se perdiam e todo POST da tela virava GET vazio no backend
+        // interno (login "credenciais inválidas", runtime/event 401).
+        var forwarded;
+        if (typeof Request !== "undefined" && input instanceof Request && !init) {
+          forwarded = new Request(target, input);
+          headers.forEach(function (v, k) { forwarded.headers.set(k, v); });
+        } else {
+          forwarded = new Request(target, Object.assign({}, init, { headers: headers, credentials: "include" }));
+        }
+        return originalFetch(forwarded)
           .then(function (res) {
             var issued = res.headers.get("x-aura-session");
             if (issued) saveToken(issued);
