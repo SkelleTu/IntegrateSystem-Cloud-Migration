@@ -31,11 +31,18 @@ export default function Login() {
     } catch (err: any) {
       // Só 401 é credencial inválida; boot/indisponibilidade tem texto próprio.
       if (err?.status === 401) {
+        // Aparelho recem-instalado sem bancos: a mesma conta ativa e
+        // reconecta Drive/Neon/Supabase (instalacao nao pede senha).
+        try {
+          const act = await fetch("/api/local/activate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }), credentials: "include" });
+          const data = await act.json().catch(() => ({}));
+          if (act.ok && data.ok) { setError(data.message || "Conta ativada. Feche e abra a Aura."); return; }
+        } catch {}
         setError("Credenciais inválidas. Tente novamente.");
       } else if (err?.status === 403 || err?.status === 429) {
         setError(err.message || "Acesso não liberado. Tente novamente.");
       } else {
-        setError("Servidor iniciando. Aguarde alguns segundos e tente de novo.");
+        setError("Não foi possível entrar agora. Confira a conexão e tente de novo.");
       }
     }
   };

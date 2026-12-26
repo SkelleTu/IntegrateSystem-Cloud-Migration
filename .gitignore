@@ -16,3 +16,7 @@ attached_assets/backups/*.json
 attached_assets/*log-export*.json
 attached_assets/uploads/
 private_registration_uploads/
+
+logs/
+release/
+*.db.meta.json

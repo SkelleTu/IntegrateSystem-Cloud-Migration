@@ -39,7 +39,8 @@
     "start:local": "AURA_LOCAL_MODE=1 node dist/index.js",
     "test:local-mode": "node scripts/verify-local-mode.mjs",
     "test:render-aura": "tsx scripts/verify-render-aura.ts",
-    "test:backup-so-com-mudanca": "tsx scripts/verify-backup-so-com-mudanca.ts"
+    "test:backup-so-com-mudanca": "tsx scripts/verify-backup-so-com-mudanca.ts",
+    "test:replica-heartbeat": "tsx scripts/verify-replica-heartbeat.ts"
   },
   "dependencies": {
     "@capacitor/core": "^7.6.11",

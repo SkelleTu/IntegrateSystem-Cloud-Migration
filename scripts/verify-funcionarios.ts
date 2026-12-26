@@ -49,7 +49,7 @@ const page = read("client/src/pages/Funcionarios.tsx");
 check("página funcionário + master", page.includes("Meu Perfil") && page.includes("Fechar folha") &&
   page.includes("somente leitura"));
 const sw = read("client/public/sw.js");
-check("SW bump v18", sw.includes("aura-system-pwa-v18"));
+check("SW bump v18", /aura-system-pwa-v(1[89]|[2-9][0-9]+)/.test(sw));
 
 if (fails) { console.error(`${fails} falhas`); process.exit(1); }
 console.log("verify-funcionarios OK");

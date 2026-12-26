@@ -11,7 +11,8 @@ import {
 import { shouldExportBackup } from "./backup-trigger.js";
 import { localSqlite, lastRestoredDriveCheckpointAt, tryAcquireMaintenanceLock, releaseMaintenanceLock, isMaintenanceLocked } from "./db";
 import { assertDurableCheckpointWriter } from "./durability.js";
-import { isLocalMode, markLocalCacheSynced } from "./local-mode.js";
+import { isLocalMode, markLocalCacheSynced, getLocalBootSource, readLocalCacheMeta, auraTmpDir } from "./local-mode.js";
+import { antiClobberDecision } from "./backup-anti-clobber.js";
 import { isCurrentBackupError, type BackupErrorInfo } from "./dbStatusLogic.js";
 
 const DEFAULT_BACKUP_DIR = "G:\\Meu Drive\\Aura System - Backups\\Banco de Dados\\sqlite";
@@ -86,6 +87,8 @@ function confirmedAtLocal(): number | null {
     (v): v is number => typeof v === "number" && Number.isFinite(v));
   return c.length ? Math.max(...c) : null;
 }
+let antiClobberBlocked = false;
+let antiClobberReason: string | null = null;
 let lastDriveFileId: string | null = null;
 let lastDriveFileModifiedTime: string | null = null;
 let lastDriveFileSize: string | null = null;
@@ -170,6 +173,12 @@ export type GoogleDriveBackupStatus = {
   durableCheckpointPending: boolean;
   lastDurableWriteAt: number | null;
   lastDurableWriteReason: string | null;
+  /** Guarda anti-clobber (23/12/2026): true = este aparelho NÃO pode
+   *  subir checkpoint por cima do principal (subconjunto/sem linhagem). */
+  antiClobberBlocked: boolean;
+  antiClobberReason: string | null;
+  /** Drive principal utilizável como fonte/checkpoint neste aparelho. */
+  drivePrincipalAvailable: boolean;
 };
 
 function configured() {
@@ -182,6 +191,7 @@ async function accessToken(): Promise<string> {
   }
 
   const response = await fetch("https://oauth2.googleapis.com/token", {
+    signal: AbortSignal.timeout(10_000),
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -201,6 +211,9 @@ async function accessToken(): Promise<string> {
 
 async function driveRequest(urlPath: string, init: RequestInit, token: string) {
   const response = await fetch(`https://www.googleapis.com/drive/v3${urlPath}`, {
+    // Só metadados passam por aqui (upload de mídia é outro fetch):
+    // teto de 15s, nunca prender status/backup por minutos.
+    signal: init.signal ?? AbortSignal.timeout(15_000),
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -350,15 +363,15 @@ type ExportedSqliteFile = {
  */
 function exportSqliteToTempFile(): ExportedSqliteFile {
   let exportedBytes: Uint8Array | null = localSqlite.export();
-  const size = exportedBytes.byteLength;
+  const size = exportedBytes!.byteLength;
   if (size < 100) {
     throw new Error("SQLite exportado está vazio ou inválido.");
   }
   const headerOk =
-    Buffer.from(exportedBytes.subarray(0, 16)).toString("binary") ===
+    Buffer.from(exportedBytes!.subarray(0, 16)).toString("binary") ===
     "SQLite format 3\u0000";
   const filePath = path.join(
-    os.tmpdir(),
+    auraTmpDir(),
     "aura-backup-" + process.pid + "-" + Date.now() + ".db",
   );
   const hash = createHash("md5");
@@ -366,7 +379,7 @@ function exportSqliteToTempFile(): ExportedSqliteFile {
   try {
     const CHUNK = 8 * 1024 * 1024;
     for (let offset = 0; offset < size; offset += CHUNK) {
-      const view = exportedBytes.subarray(offset, Math.min(size, offset + CHUNK));
+      const view = exportedBytes!.subarray(offset, Math.min(size, offset + CHUNK));
       hash.update(view);
       let written = 0;
       while (written < view.byteLength) {
@@ -387,7 +400,7 @@ function exportSqliteToTempFile(): ExportedSqliteFile {
   return { filePath, size, md5: hash.digest("hex"), headerOk };
 }
 
-async function uploadSqliteBackup(filePath: string, size: number, token: string) {
+async function uploadSqliteBackup(filePath: string, size: number, token: string, opts: { intentionalFormat?: boolean } = {}) {
   if (!driveConfig.folderId) throw new Error("GOOGLE_DRIVE_BACKUP_FOLDER_ID não configurado.");
 
   const query = `'${driveConfig.folderId.replace(/'/g, "\\'")}' in parents and name = '${BACKUP_FILENAME}' and trashed = false`;
@@ -397,6 +410,16 @@ async function uploadSqliteBackup(filePath: string, size: number, token: string)
     token,
   );
   const files = ((await listResponse.json()) as any).files || [];
+  // Última linha anti-clobber (23/12/2026): mesmo que um chamador pule a
+  // guarda de linhagem, nunca PATCH por cima de canônico muito maior.
+  const existingSize = Number(files[0]?.size || 0);
+  // Formatação intencional do mestre (checkpoint nomeado já verificado +
+  // linhagem provada antes de formatar): o canônico PRECISA encolher, senão
+  // o boot restaura o pré-formatação e ressuscita o dado formatado.
+  if (!opts.intentionalFormat && existingSize > 0 && size < existingSize * 0.5) {
+    throw new Error(
+      `anti-clobber: upload de ${size} bytes recusado; canônico no Drive tem ${existingSize} bytes (subconjunto não sobrescreve o principal).`);
+  }
   const targetId = files[0]?.id
     ? String(files[0].id)
     : await createDriveFile(BACKUP_FILENAME, token);
@@ -458,24 +481,48 @@ export function getGoogleDriveBackupStatus(): GoogleDriveBackupStatus {
     durableCheckpointPending: checkpointedGeneration < durableWriteGeneration,
     lastDurableWriteAt,
     lastDurableWriteReason,
+    antiClobberBlocked,
+    antiClobberReason,
+    drivePrincipalAvailable: configured() && !antiClobberBlocked,
   };
 }
 
+// Status detalhado NUNCA espera a rede (logs PC 23/12: polling da
+// barrinha levava 3,5–40s porque cada chamada listava os arquivos no
+// Drive). Responde na hora com o estado local + última listagem
+// conhecida e refresca a listagem em background, single-flight,
+// no máximo a cada 25s. Erro de listagem não envenena o canônico.
+let dailyArchivesCache: Awaited<ReturnType<typeof listDailyArchives>> = [];
+let dailyArchivesCacheAt = 0;
+let dailyArchivesInFlight: Promise<void> | null = null;
+const DAILY_ARCHIVES_REFRESH_MS = 25_000;
+
+function refreshDailyArchivesInBackground(): void {
+  if (!configured() || dailyArchivesInFlight) return;
+  if (Date.now() - dailyArchivesCacheAt < DAILY_ARCHIVES_REFRESH_MS) return;
+  dailyArchivesCacheAt = Date.now();
+  dailyArchivesInFlight = (async () => {
+    try {
+      const archives = await listDailyArchives(await accessToken());
+      dailyArchivesCache = archives;
+      dailyArchiveCount = archives.length;
+      listingError = null; // sucesso da listagem limpa o erro DELA
+    } catch (error: any) {
+      listingError = { message: error?.message || String(error), at: Date.now(), stage: "list-daily" };
+    } finally {
+      dailyArchivesInFlight = null;
+    }
+  })();
+}
+
 export async function getGoogleDriveBackupStatusDetailed(): Promise<GoogleDriveBackupStatus> {
-  if (!configured()) return getGoogleDriveBackupStatus();
-  try {
-    const archives = await listDailyArchives(await accessToken());
-    dailyArchiveCount = archives.length;
-    listingError = null; // sucesso da listagem limpa o erro DELA
-    const status = getGoogleDriveBackupStatus();
-    status.dailyArchiveCount = archives.length;
-    status.dailyArchives = archives.slice(0, DAILY_ARCHIVE_LIMIT);
-    return status;
-  } catch (error: any) {
-    // Erro de listagem NÃO envenena o canônico (21/12/2026).
-    listingError = { message: error?.message || String(error), at: Date.now(), stage: "list-daily" };
-    return getGoogleDriveBackupStatus();
+  refreshDailyArchivesInBackground();
+  const status = getGoogleDriveBackupStatus();
+  if (dailyArchivesCache.length) {
+    status.dailyArchiveCount = dailyArchivesCache.length;
+    status.dailyArchives = dailyArchivesCache.slice(0, DAILY_ARCHIVE_LIMIT);
   }
+  return status;
 }
 
 // Metadado do canônico no Drive (cache 45s, single-flight): a servidora
@@ -518,7 +565,7 @@ export async function refreshDriveCheckpointMetadata(): Promise<number | null> {
 }
 
 export function backupSqliteToGoogleDrive(
-  options: { force?: boolean } = {},
+  options: { force?: boolean; intentionalFormatCheckpointId?: string } = {},
 ): Promise<string | null> {
   // Single-flight rastreável: quem hiberna/acorda sabe se há export ativo
   // e pode esperar/retomar em vez de deixar export preso sem CPU.
@@ -526,7 +573,7 @@ export function backupSqliteToGoogleDrive(
   // Cooldown do adiamento (memoria/lock): tick de 5s nao martela fencing
   // nem token; force (rota manual do admin) reavalia a guarda na hora.
   if (!options.force && Date.now() < deferredUntil) return Promise.resolve(null);
-  exportInFlight = runBackupSqliteToGoogleDrive().finally(() => { exportInFlight = null; });
+  exportInFlight = runBackupSqliteToGoogleDrive(options.intentionalFormatCheckpointId).finally(() => { exportInFlight = null; });
   return exportInFlight;
 }
 
@@ -540,7 +587,7 @@ function estimatedExportMb(): number {
   return known > 0 ? known / 1048576 : 0;
 }
 
-async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
+async function runBackupSqliteToGoogleDrive(intentionalFormatCheckpointId?: string): Promise<string | null> {
   if (!tryAcquireMaintenanceLock("google-drive-backup")) {
     lastDeferred = { reason: "maintenance-lock", at: Date.now() };
     deferredUntil = Date.now() + 60_000;
@@ -584,7 +631,37 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     for (const t of ["sales","products","transactions","financial_transactions","inventory","batches","inventory_batches","customers"]) {
       try { const r = localSqlite.exec(`SELECT count(*) FROM "${t}"`); bizRows += Number(r[0]?.values?.[0]?.[0] || 0); } catch {}
     }
-    if (bizRows === 0) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
+    if (bizRows === 0 && !intentionalFormatCheckpointId) throw new Error("Backup recusado: banco local sem registros de negócio; checkpoint do Drive preservado.");
+
+    // Guarda anti-clobber (Victor, 23/12/2026 12:28) ANTES de qualquer
+    // claim de fencing ou upload: cache-subconjunto de aparelho local
+    // (boot cache/cache-dirty/remote-merge sem linhagem do principal) ou
+    // export <50% do canônico nunca sobe por cima do checkpoint de
+    // ~180MB. Metadado do Drive é lido aqui (token de leitura não é
+    // fencing); bloqueio é deferred honesto com status de contingência,
+    // nunca erro canônico nem sucesso fingido.
+    stage = "anti-clobber";
+    await refreshDriveCheckpointMetadata().catch(() => null);
+    const localBytes = Math.round(estimatedExportMb() * 1048576);
+    const driveBytes = Number(lastDriveFileSize || 0) > 0 ? Number(lastDriveFileSize) : null;
+    const guard = antiClobberDecision({
+      localMode: isLocalMode(),
+      bootSource: isLocalMode() ? getLocalBootSource() : null,
+      localBytes,
+      // Formatação intencional: encolhimento é o objetivo e o checkpoint
+      // nomeado pré-formatação já está verificado no Drive; a linhagem do
+      // aparelho continua exigida (cacheDriveCheckpointAt/bootSource).
+      driveBytes: intentionalFormatCheckpointId ? localBytes : driveBytes,
+      cacheDriveCheckpointAt: isLocalMode() ? readLocalCacheMeta().driveCheckpointAt : null,
+    });
+    antiClobberBlocked = !guard.allow;
+    antiClobberReason = guard.allow ? null : guard.reason;
+    if (!guard.allow) {
+      lastDeferred = { reason: guard.reason, at: Date.now() };
+      deferredUntil = Date.now() + 5 * 60_000;
+      console.warn("[GOOGLE DRIVE BACKUP] Checkpoint recusado (anti-clobber): " + guard.reason);
+      return null;
+    }
 
     stage = "fencing";
     await assertDurableCheckpointWriter();
@@ -597,7 +674,7 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     stage = "fencing";
     await assertDurableCheckpointWriter(); // fencing de novo: export demorou
     stage = "upload";
-    const uploaded = await uploadSqliteBackup(exportedFile.filePath, exportedFile.size, token);
+    const uploaded = await uploadSqliteBackup(exportedFile.filePath, exportedFile.size, token, { intentionalFormat: Boolean(intentionalFormatCheckpointId) });
     if (!uploaded?.id || Number(uploaded.size || exportedFile.size) <= 0) {
       throw new Error("Google Drive não confirmou o arquivo SQLite.");
     }
@@ -617,11 +694,18 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     lastDriveFileSize = String(exportedFile.size);
     lastDeferred = null;
     deferredUntil = 0;
+    antiClobberBlocked = false;
+    antiClobberReason = null;
     driveWasUnavailable = false;
     console.log(`[GOOGLE DRIVE BACKUP] SQLite sincronizado em ${BACKUP_FILENAME} (${exportedFile.size} bytes).`);
 
     const today = dateKeySP();
-    if (lastDailyArchiveDate !== today) {
+    if (intentionalFormatCheckpointId) {
+      // Não tocar no arquivo diário: ele é o checkpoint do dia no estado
+      // pré-formatação. O canônico já reflete o formatado; o diário de
+      // amanhã nasce do estado novo.
+      console.log("[GOOGLE DRIVE ARCHIVE] Formatação intencional: arquivo diário preservado (pré-formatação).");
+    } else if (lastDailyArchiveDate !== today) {
       try {
         const daily = await saveDailyArchive(uploaded.id, exportedFile.size, exportedFile.md5, token, today);
         if (!daily?.id || Number(daily.size || exportedFile.size) <= 0) throw new Error("Google Drive não confirmou o arquivo diário SQLite.");
@@ -666,6 +750,119 @@ async function runBackupSqliteToGoogleDrive(): Promise<string | null> {
     }
     releaseMaintenanceLock("google-drive-backup");
   }
+}
+
+// ─── Checkpoints nomeados (formatar/limpar banco, Victor 25/12/2026) ─────
+// Arquivo NOVO a cada checkpoint (aura-checkpoint-AAAA-MM-DD-HHmmss-*.db),
+// nunca sobrescrito: a retenção diária só enxerga sqlite-v2-DD-MM-YYYY.db e
+// o canônico é sqlite-backup-v2.db, então checkpoint nomeado não é clobber
+// de sync nenhum. Só sai por exclusão explícita do mestre.
+export function driveCheckpointConfigured(): boolean {
+  return configured();
+}
+
+export async function createNamedDriveCheckpoint(name: string): Promise<{
+  storage: string; ref: string; sizeBytes: number; sha256: string | null;
+}> {
+  if (!/^aura-checkpoint-[A-Za-z0-9-]+\.db$/.test(name)) {
+    throw new Error("Nome de checkpoint inválido: " + name);
+  }
+  if (!configured()) throw new Error("Google Drive não configurado para checkpoint.");
+  // Linhagem antes de tudo: aparelho-subconjunto não cria checkpoint que
+  // finja ser o principal (mesma guarda anti-clobber do canônico).
+  await refreshDriveCheckpointMetadata().catch(() => null);
+  const localBytes = Math.round(estimatedExportMb() * 1048576);
+  const driveBytes = Number(lastDriveFileSize || 0) > 0 ? Number(lastDriveFileSize) : null;
+  const guard = antiClobberDecision({
+    localMode: isLocalMode(),
+    bootSource: isLocalMode() ? getLocalBootSource() : null,
+    localBytes,
+    driveBytes,
+    cacheDriveCheckpointAt: isLocalMode() ? readLocalCacheMeta().driveCheckpointAt : null,
+  });
+  if (!guard.allow) {
+    antiClobberBlocked = true;
+    antiClobberReason = guard.reason;
+    throw new Error(guard.reason);
+  }
+  await assertDurableCheckpointWriter();
+  const token = await accessToken();
+  const exportedFile = exportSqliteToTempFile();
+  try {
+    await assertDurableCheckpointWriter();
+    const fileId = await createDriveFile(name, token);
+    const response = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,size,md5Checksum`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(exportedFile.size),
+        },
+        body: fs.createReadStream(exportedFile.filePath, { highWaterMark: 1024 * 1024 }) as unknown as BodyInit,
+        // @ts-expect-error duplex e exigido pelo undici p/ body stream
+        duplex: "half",
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`Google Drive upload HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
+    }
+    const uploaded: any = await response.json();
+    await verifyUploadedSqlite(fileId, exportedFile.size, exportedFile.md5, exportedFile.headerOk, token, name);
+    if (String(uploaded?.name || name) !== name) {
+      throw new Error("Google Drive não confirmou o nome do checkpoint " + name);
+    }
+    console.log(`[GOOGLE DRIVE CHECKPOINT] ${name} criado (${exportedFile.size} bytes, id ${fileId}).`);
+    return { storage: "google-drive", ref: fileId, sizeBytes: exportedFile.size, sha256: null };
+  } finally {
+    try { fs.unlinkSync(exportedFile.filePath); } catch {}
+  }
+}
+
+export async function downloadNamedDriveCheckpoint(ref: string): Promise<Uint8Array> {
+  if (!configured()) throw new Error("Google Drive não configurado para restaurar checkpoint.");
+  const token = await accessToken();
+  const metaResponse = await driveRequest(
+    "/files/" + encodeURIComponent(ref) + "?fields=id,name,size,md5Checksum,parents", {}, token);
+  const meta: any = await metaResponse.json();
+  if (!/^aura-checkpoint-[A-Za-z0-9-]+\.db$/.test(String(meta?.name || ""))) {
+    throw new Error("Arquivo do Drive não é um checkpoint nomeado Aura; restauração recusada.");
+  }
+  if (!(meta.parents || []).includes(driveConfig.folderId)) {
+    throw new Error("Checkpoint fora da pasta de backup configurada; restauração recusada.");
+  }
+  const response = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(ref)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (!response.ok) {
+    throw new Error(`Google Drive download HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (Number(meta.size || 0) > 0 && bytes.byteLength !== Number(meta.size)) {
+    throw new Error("Checkpoint baixado com tamanho divergente do metadado do Drive.");
+  }
+  if (meta.md5Checksum) {
+    const md5 = createHash("md5").update(bytes).digest("hex");
+    if (md5 !== String(meta.md5Checksum).toLowerCase()) {
+      throw new Error("MD5 do checkpoint baixado não confere com o Drive.");
+    }
+  }
+  return bytes;
+}
+
+export async function deleteNamedDriveCheckpoint(ref: string): Promise<void> {
+  if (!configured()) throw new Error("Google Drive não configurado para apagar checkpoint.");
+  const token = await accessToken();
+  const metaResponse = await driveRequest(
+    "/files/" + encodeURIComponent(ref) + "?fields=id,name,parents", {}, token);
+  const meta: any = await metaResponse.json();
+  if (!/^aura-checkpoint-[A-Za-z0-9-]+\.db$/.test(String(meta?.name || "")) ||
+      !(meta.parents || []).includes(driveConfig.folderId)) {
+    throw new Error("Arquivo não é checkpoint nomeado da pasta de backup; exclusão recusada.");
+  }
+  await driveRequest("/files/" + encodeURIComponent(ref), { method: "DELETE" }, token);
 }
 
 export function stopGoogleDriveBackupScheduler() {

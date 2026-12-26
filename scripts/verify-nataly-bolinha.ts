@@ -27,8 +27,12 @@ const subordinate = statusFn.slice(statusFn.indexOf("if (!fullStatus)"),
   statusFn.indexOf("return res.json({\n      status: computed.online"));
 assert(!subordinate.includes("durableCheckpointPending"),
   "pendência transitória fora do status subordinado (abertura não repinta amarelo)");
-assert(backup.includes("nextBackupNotBefore = Date.now() + 120_000"), "1ª exportação em 120s");
-assert(!backup.includes("300_000"), "sem espera de 300s pós-boot");
+// 22/12/2026: delay virou firstExportDelayMs() (backup-memory): 120s no
+// normal/PC, 300s só sob teto de memória <=512MiB (Render Free).
+assert(backup.includes("nextBackupNotBefore = Date.now() + firstDelayMs"), "1ª exportação agendada pelo delay calculado");
+const backupMemory = readFileSync("server/backup-memory.ts", "utf8");
+assert(/firstExportDelayMs[\s\S]*?<= 512 \? 300_000 : 120_000/.test(backupMemory),
+  "1ª exportação em 120s (300s só no teto de memória do Free)");
 
 // 2) Impressão abertura: offline tipado, message extraída, sem fila, toast único.
 assert(printSystem.includes("class PrintTransportOfflineError"), "erro offline tipado");
@@ -83,8 +87,11 @@ assert(runtimeMonitor.includes('path === "/api/cash-register/open"'), "404 open 
 assert(openFn.includes("INSERT OR IGNORE INTO cashier_movements"), "movement de abertura gravado");
 assert(openFn.includes("'abertura', ?, 0,"), "drawer_sign 0 (não duplica opening_amount)");
 assert(openFn.includes('"register_opened"'), "cashier_audit register_opened");
-assert(db.includes("ALTER TABLE menu_items"), "ensure colunas menu_items no Neon");
-assert(db.includes("ADD COLUMN IF NOT EXISTS cest TEXT"), "coluna fiscal cest garantida");
+assert(db.includes("ALTER TABLE menu_items ADD COLUMN cest TEXT"), "ensure cest no SQLite local");
+// Neon: alinhamento aditivo genérico 23/12 cobre todas as colunas do
+// schema PG (menuItems incl. cest) com ADD COLUMN IF NOT EXISTS.
+assert(db.includes("pgSchema.menuItems") && db.includes('ADD COLUMN IF NOT EXISTS "${column.name}"'),
+  "coluna fiscal cest garantida no Neon pelo alinhamento genérico");
 
 console.log("verify-nataly-bolinha OK");
 
@@ -93,7 +100,7 @@ const staticTs = readFileSync("server/static.ts", "utf8");
 const sw = readFileSync("client/public/sw.js", "utf8");
 const mainTsx = readFileSync("client/src/main.tsx", "utf8");
 assert(staticTs.includes('urlPath === "/sw.js"'), "sw.js sem cache HTTP");
-assert(sw.includes("aura-system-pwa-v9"), "cache PWA v9");
+assert(/aura-system-pwa-v([9]|[1-9][0-9]+)/.test(sw), "cache PWA v9+");
 assert(mainTsx.includes('updateViaCache: "none"'), "SW update sem cache");
 assert(mainTsx.includes("registration.update()"), "SW update na abertura");
 assert(mainTsx.includes("controllerchange"), "troca de shell recarrega uma vez");

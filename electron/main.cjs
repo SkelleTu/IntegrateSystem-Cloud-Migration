@@ -11,7 +11,7 @@
  * junto. Nenhuma URL de nuvem é carregada (AURA_APP_URL só como override
  * explícito de desenvolvimento).
  */
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const http = require('http');
@@ -29,6 +29,7 @@ const BACKEND_ENTRY = path.join(PROJECT_ROOT, 'dist', 'index.js');
 // sem isso o userData herdaria o "name" do package.json (rest-express) em
 // vez de %APPDATA%/Aura System.
 app.setName('Aura System');
+const APP_TITLE = `Aura System ${app.getVersion()}`;
 const USER_DATA_DIR = app.getPath('userData');
 const CACHE_DIR = path.join(USER_DATA_DIR, 'cache');
 const RUNTIME_DIR = path.resolve(
@@ -479,7 +480,7 @@ function createWindow() {
     height: 800,
     minWidth: 900,
     minHeight: 600,
-    title: 'Aura System',
+    title: APP_TITLE,
     icon: path.join(PROJECT_ROOT, 'ico.ico'),
     frame: true,
     titleBarStyle: 'default',
@@ -557,6 +558,21 @@ function createWindow() {
 
 async function boot() {
   const win = createWindow();
+  // Cold start sem shell velho (regra bolinha 21/12/2026): limpa cache HTTP
+  // e service worker/cache storage da origem anterior; cookies e
+  // localStorage ficam (login preservado). O backend local serve o build
+  // atual, então a interface nunca abre de uma versão cacheada.
+  try {
+    await session.defaultSession.clearCache();
+    await session.defaultSession.clearStorageData({
+      storages: ['serviceworkers', 'cachestorage'],
+    });
+  } catch (err) {
+    writeLocalRuntime('electron-cache-clear-failed', 'Limpeza de cache/SW no cold start falhou; seguindo com no-cache', {
+      phase: 'electron',
+      error: String(err?.message || err),
+    });
+  }
   await win.loadURL(LOADING_PAGE).catch(() => {});
 
   // Override explícito só para desenvolvimento; o padrão é o backend local.
@@ -565,7 +581,7 @@ async function boot() {
       phase: 'electron',
       url: process.env.AURA_APP_URL,
     });
-    await win.loadURL(process.env.AURA_APP_URL);
+    await win.loadURL(process.env.AURA_APP_URL, { extraHeaders: 'Cache-Control: no-cache\n' });
     return;
   }
 
@@ -583,7 +599,7 @@ async function boot() {
     progress: 95,
     url: localUrl,
   });
-  await win.loadURL(localUrl);
+  await win.loadURL(localUrl, { extraHeaders: 'Cache-Control: no-cache\n' });
 }
 
 if (process.platform === 'win32') app.setAppUserModelId('com.aurasystem.app');

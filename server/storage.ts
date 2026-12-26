@@ -20,6 +20,7 @@ import type {
 } from "../shared/schema.js";
 import { eq, desc, asc, and, isNull, gte, lte, or, sql, like, gt, ne, getTableName } from "drizzle-orm";
 import { runtimeEvent } from "./runtimeMonitor";
+import { isLocalMode } from "./local-mode.js";
 import { queueDurableRow, queueDurableRows, flushDurableRows } from "./durability.js";
 
 // Identidade durável (22/12/2026): empresa/usuário alterado aqui confirma
@@ -371,6 +372,10 @@ export class DatabaseStorage implements IStorage {
 
   private logAction(action: string) {
     this.lastAction = `${action} em ${new Date().toLocaleTimeString('pt-BR')}`;
+    // Leitura de rotina (Consulta usuário a cada poll de status) não é
+    // log nem evento persistido — enchia o painel e gravava no banco a
+    // cada 11s (logs PC 23/12). Escrita/login seguem auditados.
+    if (/^Consulta\b/.test(action)) return;
     console.log(`[DB ACTION]: ${this.lastAction}`);
     runtimeEvent("db-action", action, { phase: "database", operation: action });
   }
@@ -1780,7 +1785,7 @@ export class DatabaseStorage implements IStorage {
   // User Sessions
   async logUserSession(data: { userId: number; type: string; ipAddress?: string; userAgent?: string }): Promise<UserSession> {
     const [session] = await db.insert(userSessions).values({ ...data, createdAt: new Date() }).returning();
-    if (neonPool) void neonPool.query("INSERT INTO user_sessions (user_id,type,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,NOW())",[data.userId,data.type,data.ipAddress??null,data.userAgent??null]).catch((e:any)=>console.error("[AUTH] user_sessions Neon falhou:",e?.message||e));
+    if (!isLocalMode() && neonPool) void neonPool.query("INSERT INTO user_sessions (user_id,type,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,NOW())",[data.userId,data.type,data.ipAddress??null,data.userAgent??null]).catch((e:any)=>console.error("[AUTH] user_sessions Neon falhou:",e?.message||e));
     return session;
   }
 

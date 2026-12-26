@@ -20,14 +20,34 @@ function normalizeUser(data: any): any {
   return out;
 }
 
+// App instalado (APK): backend interno ainda subindo, a validação de
+// sessão NÃO pode prender a abertura em "Restaurando seu estado..."
+// (v1.0.6 no tablet, 22/12/2026: retry 12x com espera crescente segurava
+// a tela por ~1 min ou mais). No nativo: timeout curto e poucas
+// tentativas; esgotou, cai para a tela de login/offline útil.
+// Na web o comportamento de boot (503 transitório) fica intacto.
+export function isNativeApp(): boolean {
+  try {
+    const local = (window as any).AuraLocal;
+    if (local && typeof local.isNative === "boolean") return local.isNative;
+  } catch {}
+  return window.location.protocol === "https:" && window.location.hostname === "localhost" && !window.location.port;
+}
+
 export function useUser() {
+  const native = isNativeApp();
   return useQuery({
     queryKey: [api.auth.me.path],
     queryFn: async () => {
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 15000);
+      const timeout = window.setTimeout(() => controller.abort(), native ? 25000 : 15000);
       try {
         const res = await fetch(api.auth.me.path, { credentials: "include", signal: controller.signal, cache: "no-store" });
+        if (res.status === 401 && native) {
+          const boot = await fetch("/api/local/bootstrap-session", { method: "POST", credentials: "include", cache: "no-store" }).catch(() => null);
+          if (boot?.ok) return normalizeUser(await boot.json());
+          return null;
+        }
         if (res.status === 401) return null;
         if (!res.ok) {
           const err: any = new Error("Falha ao validar a sessão.");
@@ -50,10 +70,10 @@ export function useUser() {
     retry: (failureCount: number, error: any) => {
       const status = error?.status;
       const transient = status === 503 || status === 502 || status === 504 || status === undefined;
-      return transient && failureCount < 12;
+      return transient && failureCount < (native ? 6 : 12);
     },
-    retryDelay: (attempt: number) => Math.min(1000 * 2 ** attempt, 5000),
-    staleTime: 30000,
+    retryDelay: (attempt: number) => (native ? 2000 : Math.min(1000 * 2 ** attempt, 5000)),
+    staleTime: 120000,
   });
 }
 
@@ -89,7 +109,7 @@ export function useLogin() {
           lastError = error;
         }
       }
-      throw lastError || new Error("Servidor iniciando. Tente de novo em instantes.");
+      throw lastError || new Error("Não foi possível concluir o login agora. Tente de novo em instantes.");
     },
     onSuccess: (data: any) => {
       queryClient.setQueryData([api.auth.me.path], normalizeUser(data));
@@ -101,13 +121,38 @@ export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async () => {
-      await Promise.race([flushPlatformState(), new Promise(r=>setTimeout(r,5000))]);
-      await fetch(api.auth.logout.path, { method: api.auth.logout.method, credentials: "include", signal: AbortSignal.timeout(5000) }).catch(()=>{});
+      await Promise.race([flushPlatformState(), new Promise(r=>setTimeout(r,3000))]);
+      // Logout honesto (bug PC 23/12 15:21): antes qualquer falha/timeout
+      // era engolido e a tela ia para /login com a sessão VIVA no
+      // servidor — segundos depois /api/user respondia 200 e o menu
+      // logado voltava. Agora só sai com confirmação do servidor;
+      // logout é idempotente, então tenta 2x antes de desistir.
+      let lastError: any = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(api.auth.logout.path, {
+            method: api.auth.logout.method,
+            credentials: "include",
+            cache: "no-store",
+            signal: AbortSignal.timeout(10000),
+          });
+          if (res.ok) return;
+          lastError = new Error(`Logout recusado pelo servidor (${res.status}).`);
+        } catch (error) {
+          lastError = error;
+        }
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+      }
+      throw lastError || new Error("Não foi possível encerrar a sessão.");
     },
     onSuccess: () => {
       queryClient.setQueryData([api.auth.me.path], null);
       queryClient.removeQueries({ predicate: (q:any) => q.queryKey[0] !== api.auth.me.path });
       window.location.replace("/login");
+    },
+    onError: () => {
+      // Continua logado de verdade: avisa em vez de fingir que saiu.
+      window.alert("Não foi possível sair agora (servidor não confirmou). Você continua conectado — tente sair de novo em instantes.");
     },
   });
 }

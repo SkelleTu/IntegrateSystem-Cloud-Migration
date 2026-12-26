@@ -27,7 +27,9 @@ if (!monitor.includes('queueRuntimeEventPersistence(record)')) {
 }
 
 const obs = fs.readFileSync("server/runtime-observability.ts", "utf8");
-if (!obs.includes(".orderBy(asc(runtimeEvents.id))") || !obs.includes(".limit(limit + 1)")) {
+// Paginação durável: com cursor (sinceSequence>0) ascendente a partir dele;
+// sem cursor, descendente p/ pegar os mais recentes e reverter p/ exibição.
+if (!obs.includes(".orderBy(sinceSequence > 0 ? asc(runtimeEvents.id) : desc(runtimeEvents.id))") || !obs.includes(".limit(limit + 1)")) {
   throw new Error("Durable observability pagination contract is missing.");
 }
 

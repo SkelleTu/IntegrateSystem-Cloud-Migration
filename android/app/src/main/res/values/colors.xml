@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Referenciadas por styles.xml; faltavam na árvore (só existiam
+         após o cap sync), o que quebrava o build limpo do Android. -->
+    <color name="colorPrimary">#05070A</color>
+    <color name="colorPrimaryDark">#05070A</color>
+    <color name="colorAccent">#22D3EE</color>
+</resources>

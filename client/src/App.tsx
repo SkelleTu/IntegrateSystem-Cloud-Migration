@@ -8,6 +8,7 @@ import { useUser } from "@/hooks/use-auth";
 import { PlatformStateProvider } from "@/components/cashier/PlatformStateProvider";
 import { Loader2 } from "lucide-react";
 import { HibernationOverlay } from "@/components/Hibernation";
+import { BootGate } from "@/components/BootSplash";
 
 import LandingPage from "@/pages/LandingPage";
 
@@ -319,13 +320,13 @@ function AppContent() {
       <div className="flex flex-col w-full bg-transparent relative z-10 min-h-screen">
         <main className={`flex-1 relative bg-transparent flex flex-col ${!isLandingPage && !isImmersivePage && !isAuthPage ? "mb-12 sm:mb-0" : ""}`}>
           <LandingNavigation />
-          {user && !isLandingPage && location !== "/setup" && <Navbar />}
+          {user && !isLandingPage && !isAuthPage && location !== "/setup" && <Navbar />}
           <Router />
         </main>
       </div>
       <Toaster />
       <MasterAuthorizationDialog />
-      {user && <StatusBar />}
+      {user && !isAuthPage && <StatusBar />}
       {user && !isLandingPage && !isAuthPage && <InstallAppBanner />}
       <div className="fixed bottom-6 right-6 z-[9999] pointer-events-none opacity-20 hover:opacity-40 transition-opacity duration-500 hidden sm:block">
         <img src={auraLogo} alt="Aura Logo Overlay" className="w-12 h-auto grayscale brightness-200" />
@@ -337,17 +338,22 @@ function AppContent() {
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
-        <TourProvider>
-          {/* Overlay fora do PlatformStateProvider/Router: hibernando, o restore
-              de estado fica em RECONECTANDO e o ACORDAR precisa aparecer mesmo assim. */}
-          <HibernationOverlay />
-          <PlatformStateProvider>
-            <AppContent />
-          </PlatformStateProvider>
-          <TourEngine />
-        </TourProvider>
-      </TooltipProvider>
+      {/* Barra real de abertura (app instalado/local): o app só entra a
+          100%, com sessão/estado já semeados — sem spinner em sequência.
+          Na web pública o gate é transparente. */}
+      <BootGate>
+        <TooltipProvider>
+          <TourProvider>
+            {/* Overlay fora do PlatformStateProvider/Router: hibernando, o restore
+                de estado fica em RECONECTANDO e o ACORDAR precisa aparecer mesmo assim. */}
+            <HibernationOverlay />
+            <PlatformStateProvider>
+              <AppContent />
+            </PlatformStateProvider>
+            <TourEngine />
+          </TourProvider>
+        </TooltipProvider>
+      </BootGate>
     </QueryClientProvider>
   );
 }

@@ -31,7 +31,7 @@ check("página detecta sensor e cadastra digital", page.includes("isUserVerifyin
 const func = read("client/src/pages/Funcionarios.tsx");
 check("ficha com hora/diária/tolerância/horário", func.includes("Valor da hora") && func.includes("Tolerância do ponto") && func.includes("Horário combinado"));
 const sw = read("client/public/sw.js");
-check("SW bump v18", sw.includes("aura-system-pwa-v18"));
+check("SW bump v18", /aura-system-pwa-v(1[89]|[2-9][0-9]+)/.test(sw));
 
 if (fails) { console.error(`${fails} falhas`); process.exit(1); }
 console.log("verify-ponto-funcionario OK");

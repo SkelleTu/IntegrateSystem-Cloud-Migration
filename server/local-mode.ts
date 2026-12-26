@@ -20,6 +20,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import * as dnsModule from "node:dns";
 
 const truthy = (value: string | undefined): boolean =>
   /^(1|true|yes)$/i.test(String(value || "").trim());
@@ -126,6 +127,14 @@ export function writeLocalCacheMeta(patch: Partial<LocalCacheMeta>): LocalCacheM
 }
 
 /** Checkpoint do Drive confirmado: cache deixa de estar dirty. */
+/** Sync via Neon (contingência) NÃO limpa o dirty: o Drive é o banco
+ *  principal (Victor, 23/12/2026 11:33) e só o checkpoint dele confirma
+ *  a escrita no principal. Dirty protege a escrita local do restore até
+ *  o Drive provisionar/sincronizar neste aparelho. */
+export function markLocalCacheNeonSynced(): void {
+  // Intencionalmente sem limpar dirty — ver comentário acima.
+}
+
 export function markLocalCacheSynced(driveCheckpointAt = Date.now()): void {
   if (!isLocalMode()) return;
   writeLocalCacheMeta({ dirty: false, driveCheckpointAt });
@@ -184,6 +193,48 @@ export function ensureLocalSessionSecret(): void {
     console.warn("[LOCAL] Segredo de sessão não persistido (sessões caem no restart):", error?.message || String(error));
   }
   process.env.SESSION_SECRET = generated;
+}
+
+
+/** Diretório temporário GRAVÁVEL do backend (23/12/2026, causa raiz do
+ *  SIGABRT no tablet): os.tmpdir() no Node embutido do Android devolve
+ *  "/tmp", que não é gravável no sandbox do app — o restore do
+ *  checkpoint morria com EACCES sem handler no WriteStream, o Node
+ *  saía e as threads GPU/WebView abortavam na teardown (FORTIFY
+ *  mutex). Nunca usar "/tmp" em modo local/Android: TMPDIR explícito
+ *  do app (cache/tmp) ou tmp ao lado do cache operacional. */
+export function auraTmpDir(): string {
+  const candidates: string[] = [];
+  const envTmp = String(process.env.AURA_TMP_DIR || process.env.TMPDIR || "").trim();
+  if (envTmp && envTmp !== "/tmp") candidates.push(envTmp);
+  if (isLocalMode()) candidates.push(path.join(path.dirname(localCachePath()), "tmp"));
+  if (envTmp) candidates.push(envTmp);
+  candidates.push(process.platform === "win32" ? envTmp || "." : "/tmp");
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, ".aura-tmp-probe-" + process.pid);
+      fs.writeFileSync(probe, "ok");
+      fs.unlinkSync(probe);
+      return dir;
+    } catch { /* próximo candidato */ }
+  }
+  return path.dirname(localCachePath());
+}
+
+
+/** DNS do Node embutido no Android é instável (23/12/2026: ENOTFOUND
+ *  intermitente p/ Neon/Drive no tablet, shell resolvia normal).
+ *  Modo local usa resolvedores públicos explícitos; AURA_DNS_SERVERS
+ *  (separado por vírgula) sobrescreve. Fora do modo local, não toca. */
+export function ensureLocalDns(): void {
+  if (!isLocalMode()) return;
+  try {
+    const { setServers } = dnsModule;
+    const configured = String(process.env.AURA_DNS_SERVERS || "").split(",").map((s) => s.trim()).filter(Boolean);
+    setServers(configured.length ? configured : ["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
+  } catch { /* resolvedor padrão segue */ }
 }
 
 /** Status público do modo local p/ /health (loopback): sem segredos. */

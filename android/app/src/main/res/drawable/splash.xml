@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Splash nativo da abertura: fundo escuro estático, SEM texto e SEM
+     barra. A barra real de abertura (etapas/pesos/percentual) tem uma
+     única fonte de verdade no front (client/src/lib/boot-progress.ts +
+     components/BootSplash.tsx), que sonda os endpoints reais. Barra
+     nativa paralela com timer/polling próprio era fonte de
+     inconstância (dois percentuais brigando); mensagem de
+     carregamento do servidor não entra aqui. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#05070A" />
+        </shape>
+    </item>
+</layer-list>

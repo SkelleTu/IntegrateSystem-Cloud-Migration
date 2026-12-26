@@ -1,0 +1,14 @@
+import assert from "node:assert";
+import { runtimeEvent, runtimeError, runtimeLogOnly, getRuntimeLogs, subscribeRuntimeLogs } from "../server/runtimeMonitor.ts";
+let seen=0; const unsub=subscribeRuntimeLogs(()=>seen++);
+runtimeLogOnly("http-route","GET /api/user 200 3ms",{method:"GET",path:"/api/user",statusCode:200,durationMs:3});
+runtimeLogOnly("http-route","POST /api/auth/login 401 9ms",{method:"POST",path:"/api/auth/login",statusCode:401,durationMs:9});
+runtimeError(new Error("furo teste"),"Erro acusado teste");
+runtimeEvent("console","log console teste",{phase:"console",level:"error"});
+const all=getRuntimeLogs(0,100);
+assert(all.length>=4); assert(seen>=4);
+assert(all.some(r=>r.event==="http-route"&&r.level==="info"));
+assert(all.some(r=>r.level==="warn"));
+assert(all.some(r=>r.level==="error"&&/furo teste|Erro acusado/.test(JSON.stringify(r))));
+assert(getRuntimeLogs(all[all.length-1].sequence).length===0);
+unsub(); console.log("verify-logs-live OK", all.length, "linhas, erros", all.filter(r=>r.level==="error").length);

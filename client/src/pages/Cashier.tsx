@@ -204,7 +204,10 @@ export default function Cashier() {
       return res.json();
     },
     enabled: !!user,
-    retry: false,
+    // Backend interno ainda restaurando (primeiro uso/cold start) responde
+    // 500/503 transitório: repetir com espera em vez de tela de erro.
+    retry: 12,
+    retryDelay: (attempt: number) => Math.min(15000, 2000 * (attempt + 1)),
     staleTime: 30000,
   });
 

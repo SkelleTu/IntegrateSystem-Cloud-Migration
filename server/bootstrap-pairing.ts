@@ -102,11 +102,15 @@ export function registerBootstrapPairing(app: Express) {
   // Versão vigente para auto-atualização do app (sem segredo).
   app.get("/api/bootstrap/version", (_req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
+    // Env do Render pode ficar velho (1.1.22/32 em 25/12): nunca anunciar
+    // versão menor que a embutida neste build.
+    const envCode = Number(process.env.AURA_ANDROID_VERSION_CODE || 0);
+    const useEnv = Number.isFinite(envCode) && envCode >= 42;
     res.json({
       ok: true,
       android: {
-        versionName: process.env.AURA_ANDROID_VERSION_NAME || "1.1.22",
-        versionCode: Number(process.env.AURA_ANDROID_VERSION_CODE || 32),
+        versionName: useEnv ? (process.env.AURA_ANDROID_VERSION_NAME || "1.1.32") : "1.1.32",
+        versionCode: useEnv ? envCode : 42,
         apkUrl: "https://drive.google.com/uc?id=12AcycyvuYz3Vjb08TaeLKmF0fHcJxPvc&export=download",
       },
     });
