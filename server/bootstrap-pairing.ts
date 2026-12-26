@@ -105,12 +105,12 @@ export function registerBootstrapPairing(app: Express) {
     // Env do Render pode ficar velho (1.1.22/32 em 25/12): nunca anunciar
     // versão menor que a embutida neste build.
     const envCode = Number(process.env.AURA_ANDROID_VERSION_CODE || 0);
-    const useEnv = Number.isFinite(envCode) && envCode >= 43;
+    const useEnv = Number.isFinite(envCode) && envCode >= 44;
     res.json({
       ok: true,
       android: {
-        versionName: useEnv ? (process.env.AURA_ANDROID_VERSION_NAME || "1.1.33") : "1.1.33",
-        versionCode: useEnv ? envCode : 43,
+        versionName: useEnv ? (process.env.AURA_ANDROID_VERSION_NAME || "1.1.34") : "1.1.34",
+        versionCode: useEnv ? envCode : 44,
         apkUrl: "https://drive.google.com/uc?id=12AcycyvuYz3Vjb08TaeLKmF0fHcJxPvc&export=download",
       },
     });
